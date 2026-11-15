@@ -1,0 +1,658 @@
+{
+  "completed_utc": "2026-11-15T14:33:17.807128+00:00",
+  "retirement": {
+    "removed": "C:\\Users\\Jerry\\llama.cpp\\Qwenox-qwen27",
+    "retained": "C:\\Users\\Jerry\\llama.cpp\\Qwenox",
+    "backup": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\backups\\retire-qwen27-20261115T142402Z",
+    "removed_utc": "2026-11-15T14:26:39.1713598Z",
+    "runtime_files_verified": 261
+  },
+  "architecture": "One deployment, one launcher, one active model; three profiles share API 18861",
+  "backup": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\backups\\retire-qwen27-20261115T142402Z",
+  "duplicate_runtime_files_verified": 261,
+  "duplicate_runtime_bytes": 211704649,
+  "components": [
+    {
+      "relative": "build/gdec-win.exe",
+      "unchanged": true,
+      "sha256": "fa2673d142393f8ce8d19120baf2fccf11f83cd5b2775f929b5b7e2294231990"
+    },
+    {
+      "relative": "build/gdec-api-win.exe",
+      "unchanged": true,
+      "sha256": "10ed272329652c571490bcfc4e7e9ac2cedd9ac6d422b693fd74b3de895f6fee"
+    },
+    {
+      "relative": "start_win.exe",
+      "unchanged": true,
+      "sha256": "c30a62b2f22ea1231b0fa1a840d90a6d2b07d14cf7730a98dc148aa9c6f9d74e"
+    },
+    {
+      "relative": "launcher_settings.exe",
+      "unchanged": true,
+      "sha256": "4e71cf7229e3607749e46e5b2805bd089a4ee80acdecf22143db83d6b17d87f7"
+    },
+    {
+      "relative": "data/launcher-profiles.json",
+      "unchanged": true,
+      "sha256": "15ce76537a29c2e1688ea69ebd503a499099af516b5f5a6eb8ee9b04d22739f8"
+    }
+  ],
+  "history": {
+    "existing_records_preserved": true,
+    "original_records": 1578,
+    "new_validation_records": 18
+  },
+  "tests": [
+    {
+      "label": "flash-hgn",
+      "startup_seconds": 31.2,
+      "health": {
+        "status": "ok",
+        "model": "qwen3.8-flash-next",
+        "endpoints": [
+          "/v1/chat/completions",
+          "/v1/completions",
+          "/v1/models",
+          "/v1/messages",
+          "/v1/messages/count_tokens",
+          "/v1/tokenize",
+          "/v1/detokenize",
+          "/v1/responses",
+          "/dashboard",
+          "/reqstat/summary",
+          "/reqstat/tail",
+          "/metrics/live"
+        ],
+        "rope_scaling": null,
+        "context": 262144,
+        "slot_ctx": 262144,
+        "slots": 2,
+        "kv_pool": 524288,
+        "engine_info_ready": true,
+        "queued": 0,
+        "busy": false,
+        "in_flight": 0,
+        "busy_for_s": 0,
+        "decode": "greedy at explicit temperature 0; Qwen-default sampling (temp 1.0, top_k 20, top_p 0.95) when temperature is omitted; sampled at temperature > 0",
+        "prompt_cache": {
+          "enabled": false,
+          "cap_mb": 0
+        },
+        "tool_calls": {
+          "parsed": true,
+          "template_injection": true,
+          "wire_format": "qwen-xml (<function=>/<parameter=>)",
+          "streaming": true,
+          "tool_choice": [
+            "auto",
+            "none",
+            "required",
+            "named"
+          ],
+          "parallel_tool_calls": true,
+          "constrained_decoding": false
+        },
+        "vision": {
+          "accepted": true,
+          "chat_content_type": "image_url",
+          "responses_content_type": "input_image",
+          "inline_data_url": true,
+          "bare_base64": true,
+          "http_urls": false,
+          "formats": [
+            "png",
+            "jpeg",
+            "webp"
+          ],
+          "animated_webp": false,
+          "webp_decoder": "libwebp",
+          "webp_decoder_version": "1.6.0",
+          "max_images": 32,
+          "max_total_patches": 262144,
+          "max_visual_tokens": 65536,
+          "video": false,
+          "runtime": "native-cpp"
+        },
+        "supported": [
+          "reasoning_effort",
+          "enable_thinking",
+          "preserve_thinking",
+          "stop",
+          "max_tokens",
+          "max_completion_tokens",
+          "max_output_tokens",
+          "stream",
+          "seed",
+          "temperature",
+          "top_p",
+          "top_k",
+          "min_p",
+          "presence_penalty",
+          "frequency_penalty",
+          "logit_bias",
+          "logprobs",
+          "tools",
+          "tool_choice",
+          "parallel_tool_calls",
+          "image_url",
+          "input_image",
+          "add_vision_id"
+        ],
+        "token_budget_aliases": [
+          "max_tokens",
+          "max_completion_tokens",
+          "max_output_tokens"
+        ],
+        "max_tokens_default": "unbounded (budget = context minus prompt length)",
+        "error_format": "openai",
+        "accepted_but_ignored": [
+          "n",
+          "drafter"
+        ],
+        "partial": [],
+        "sampling": {
+          "implemented": [
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "seed",
+            "presence_penalty",
+            "frequency_penalty",
+            "logit_bias",
+            "logprobs"
+          ]
+        },
+        "max_tokens_cap": null,
+        "reasoning_effort_values": [
+          "high",
+          "low",
+          "medium",
+          "minimal",
+          "xhigh"
+        ],
+        "server_overrides": {}
+      },
+      "arithmetic_pass": 2,
+      "tool_call_pass": true,
+      "fixed_seed_identical": true,
+      "fixed_seed_repetitions": 3,
+      "processes": [
+        {
+          "ProcessId": 35560,
+          "Name": "launcher_settings.exe",
+          "ExecutablePath": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\launcher_settings.exe"
+        },
+        {
+          "ProcessId": 20160,
+          "Name": "start_win.exe",
+          "ExecutablePath": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\start_win.exe"
+        },
+        {
+          "ProcessId": 33436,
+          "Name": "gdec-win.exe",
+          "ExecutablePath": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\qwenox-engine-win.exe"
+        },
+        {
+          "ProcessId": 46052,
+          "Name": "gdec-api-win.exe",
+          "ExecutablePath": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\qwenox-win.exe"
+        }
+      ],
+      "modules": [
+        {
+          "ModuleName": "amdhip64_7.dll",
+          "FileName": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\amdhip64_7.dll"
+        },
+        {
+          "ModuleName": "libhipblaslt.dll",
+          "FileName": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\libhipblaslt.dll"
+        },
+        {
+          "ModuleName": "rocblas.dll",
+          "FileName": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\rocblas.dll"
+        }
+      ],
+      "live_metrics_available": true,
+      "history_available": true
+    },
+    {
+      "label": "qwen27-hgn",
+      "startup_seconds": 30.2,
+      "health": {
+        "status": "ok",
+        "model": "qwen3.8-27b-hgn",
+        "endpoints": [
+          "/v1/chat/completions",
+          "/v1/completions",
+          "/v1/models",
+          "/v1/messages",
+          "/v1/messages/count_tokens",
+          "/v1/tokenize",
+          "/v1/detokenize",
+          "/v1/responses",
+          "/dashboard",
+          "/reqstat/summary",
+          "/reqstat/tail",
+          "/metrics/live"
+        ],
+        "rope_scaling": null,
+        "context": 8192,
+        "slot_ctx": 8192,
+        "slots": 1,
+        "kv_pool": 8192,
+        "engine_info_ready": true,
+        "queued": 0,
+        "busy": false,
+        "in_flight": 0,
+        "busy_for_s": 0,
+        "decode": "greedy at explicit temperature 0; Qwen-default sampling (temp 1.0, top_k 20, top_p 0.95) when temperature is omitted; sampled at temperature > 0",
+        "prompt_cache": {
+          "enabled": false,
+          "cap_mb": 0
+        },
+        "tool_calls": {
+          "parsed": true,
+          "template_injection": true,
+          "wire_format": "qwen-xml (<function=>/<parameter=>)",
+          "streaming": true,
+          "tool_choice": [
+            "auto",
+            "none",
+            "required",
+            "named"
+          ],
+          "parallel_tool_calls": true,
+          "constrained_decoding": false
+        },
+        "vision": {
+          "accepted": false,
+          "chat_content_type": "image_url",
+          "responses_content_type": "input_image",
+          "inline_data_url": true,
+          "bare_base64": true,
+          "http_urls": false,
+          "formats": [
+            "png",
+            "jpeg",
+            "webp"
+          ],
+          "animated_webp": false,
+          "webp_decoder": "libwebp",
+          "webp_decoder_version": "1.6.0",
+          "max_images": 32,
+          "max_total_patches": 262144,
+          "max_visual_tokens": 65536,
+          "video": false,
+          "runtime": "native-cpp"
+        },
+        "supported": [
+          "reasoning_effort",
+          "enable_thinking",
+          "preserve_thinking",
+          "stop",
+          "max_tokens",
+          "max_completion_tokens",
+          "max_output_tokens",
+          "stream",
+          "seed",
+          "temperature",
+          "top_p",
+          "top_k",
+          "min_p",
+          "presence_penalty",
+          "frequency_penalty",
+          "logit_bias",
+          "logprobs",
+          "tools",
+          "tool_choice",
+          "parallel_tool_calls"
+        ],
+        "token_budget_aliases": [
+          "max_tokens",
+          "max_completion_tokens",
+          "max_output_tokens"
+        ],
+        "max_tokens_default": "unbounded (budget = context minus prompt length)",
+        "error_format": "openai",
+        "accepted_but_ignored": [
+          "n",
+          "drafter"
+        ],
+        "partial": [],
+        "sampling": {
+          "implemented": [
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "seed",
+            "presence_penalty",
+            "frequency_penalty",
+            "logit_bias",
+            "logprobs"
+          ]
+        },
+        "max_tokens_cap": null,
+        "reasoning_effort_values": [
+          "high",
+          "low",
+          "medium",
+          "minimal",
+          "xhigh"
+        ],
+        "server_overrides": {}
+      },
+      "arithmetic_pass": 2,
+      "tool_call_pass": true,
+      "fixed_seed_identical": true,
+      "fixed_seed_repetitions": 3,
+      "processes": [
+        {
+          "ProcessId": 35560,
+          "Name": "launcher_settings.exe",
+          "ExecutablePath": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\launcher_settings.exe"
+        },
+        {
+          "ProcessId": 28572,
+          "Name": "start_win.exe",
+          "ExecutablePath": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\start_win.exe"
+        },
+        {
+          "ProcessId": 45724,
+          "Name": "gdec-win.exe",
+          "ExecutablePath": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\qwenox-engine-win.exe"
+        },
+        {
+          "ProcessId": 4008,
+          "Name": "gdec-api-win.exe",
+          "ExecutablePath": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\qwenox-win.exe"
+        }
+      ],
+      "modules": [
+        {
+          "ModuleName": "amdhip64_7.dll",
+          "FileName": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\amdhip64_7.dll"
+        },
+        {
+          "ModuleName": "libhipblaslt.dll",
+          "FileName": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\libhipblaslt.dll"
+        },
+        {
+          "ModuleName": "rocblas.dll",
+          "FileName": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\rocblas.dll"
+        }
+      ],
+      "live_metrics_available": true,
+      "history_available": true
+    },
+    {
+      "label": "flash-gguf",
+      "startup_seconds": 26.2,
+      "health": {
+        "status": "ok",
+        "model": "qwen3.8-flash-next-gguf",
+        "endpoints": [
+          "/v1/chat/completions",
+          "/v1/completions",
+          "/v1/models",
+          "/v1/messages",
+          "/v1/messages/count_tokens",
+          "/v1/tokenize",
+          "/v1/detokenize",
+          "/v1/responses",
+          "/dashboard",
+          "/reqstat/summary",
+          "/reqstat/tail",
+          "/metrics/live"
+        ],
+        "rope_scaling": null,
+        "context": 8192,
+        "slot_ctx": 8192,
+        "slots": 2,
+        "kv_pool": 16384,
+        "engine_info_ready": true,
+        "queued": 0,
+        "busy": false,
+        "in_flight": 0,
+        "busy_for_s": 0,
+        "decode": "greedy at explicit temperature 0; Qwen-default sampling (temp 1.0, top_k 20, top_p 0.95) when temperature is omitted; sampled at temperature > 0",
+        "prompt_cache": {
+          "enabled": false,
+          "cap_mb": 0
+        },
+        "tool_calls": {
+          "parsed": true,
+          "template_injection": true,
+          "wire_format": "qwen-xml (<function=>/<parameter=>)",
+          "streaming": true,
+          "tool_choice": [
+            "auto",
+            "none",
+            "required",
+            "named"
+          ],
+          "parallel_tool_calls": true,
+          "constrained_decoding": false
+        },
+        "vision": {
+          "accepted": false,
+          "chat_content_type": "image_url",
+          "responses_content_type": "input_image",
+          "inline_data_url": true,
+          "bare_base64": true,
+          "http_urls": false,
+          "formats": [
+            "png",
+            "jpeg",
+            "webp"
+          ],
+          "animated_webp": false,
+          "webp_decoder": "libwebp",
+          "webp_decoder_version": "1.6.0",
+          "max_images": 32,
+          "max_total_patches": 262144,
+          "max_visual_tokens": 65536,
+          "video": false,
+          "runtime": "native-cpp"
+        },
+        "supported": [
+          "reasoning_effort",
+          "enable_thinking",
+          "preserve_thinking",
+          "stop",
+          "max_tokens",
+          "max_completion_tokens",
+          "max_output_tokens",
+          "stream",
+          "seed",
+          "temperature",
+          "top_p",
+          "top_k",
+          "min_p",
+          "presence_penalty",
+          "frequency_penalty",
+          "logit_bias",
+          "logprobs",
+          "tools",
+          "tool_choice",
+          "parallel_tool_calls"
+        ],
+        "token_budget_aliases": [
+          "max_tokens",
+          "max_completion_tokens",
+          "max_output_tokens"
+        ],
+        "max_tokens_default": "unbounded (budget = context minus prompt length)",
+        "error_format": "openai",
+        "accepted_but_ignored": [
+          "n",
+          "drafter"
+        ],
+        "partial": [],
+        "sampling": {
+          "implemented": [
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "seed",
+            "presence_penalty",
+            "frequency_penalty",
+            "logit_bias",
+            "logprobs"
+          ]
+        },
+        "max_tokens_cap": null,
+        "reasoning_effort_values": [
+          "high",
+          "low",
+          "medium",
+          "minimal",
+          "xhigh"
+        ],
+        "server_overrides": {}
+      },
+      "arithmetic_pass": 2,
+      "tool_call_pass": true,
+      "fixed_seed_identical": true,
+      "fixed_seed_repetitions": 3,
+      "processes": [
+        {
+          "ProcessId": 35560,
+          "Name": "launcher_settings.exe",
+          "ExecutablePath": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\launcher_settings.exe"
+        },
+        {
+          "ProcessId": 28532,
+          "Name": "start_win.exe",
+          "ExecutablePath": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\start_win.exe"
+        },
+        {
+          "ProcessId": 700,
+          "Name": "gdec-win.exe",
+          "ExecutablePath": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\qwenox-engine-win.exe"
+        },
+        {
+          "ProcessId": 38572,
+          "Name": "gdec-api-win.exe",
+          "ExecutablePath": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\qwenox-win.exe"
+        }
+      ],
+      "modules": [
+        {
+          "ModuleName": "amdhip64_7.dll",
+          "FileName": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\amdhip64_7.dll"
+        },
+        {
+          "ModuleName": "libhipblaslt.dll",
+          "FileName": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\libhipblaslt.dll"
+        },
+        {
+          "ModuleName": "rocblas.dll",
+          "FileName": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\rocblas.dll"
+        }
+      ],
+      "live_metrics_available": true,
+      "history_available": true
+    }
+  ],
+  "harness": [
+    {
+      "client": "DeepSeek Harness",
+      "file": "C:\\Users\\Jerry\\.dsh\\profiles\\desktop\\cordis.patch.yml",
+      "added_models": [
+        "qwen3.8-27b-hgn",
+        "qwen3.8-flash-next-gguf"
+      ],
+      "existing_values_preserved": true,
+      "sha256": "348f3be7491c10441f51eab3c23ccd694c64aca46d9f3ff48aa97d7ab45f6591"
+    },
+    {
+      "client": "OpenCode",
+      "file": "C:\\Users\\Jerry\\.config\\opencode\\opencode.json",
+      "added_models": [
+        "qwen3.8-27b-hgn",
+        "qwen3.8-flash-next-gguf"
+      ],
+      "existing_values_preserved": true,
+      "sha256": "dd2d3d5e83cba67674f2c46a4337afd27c9afa6b2173332bd188d2ea06dcb6fa",
+      "cli_model_listing_verified": true
+    },
+    {
+      "client": "Hermes",
+      "file": "C:\\Users\\Jerry\\AppData\\Local\\hermes\\config.yaml",
+      "added_models": [
+        "qwen3.8-27b-hgn",
+        "qwen3.8-flash-next-gguf"
+      ],
+      "existing_values_preserved": true,
+      "sha256": "57a5796aed6a586bfdc8c19afb04675c500c64813d8861ad5d8d179dbb3550a2"
+    },
+    {
+      "client": "ZCode",
+      "file": "C:\\Users\\Jerry\\.zcode\\v2\\provider_config.json",
+      "added_models": [
+        "qwen3.8-27b-hgn",
+        "qwen3.8-flash-next-gguf"
+      ],
+      "existing_values_preserved": true,
+      "sha256": "7bbc092c0dbd2afcf01b62c162608c83849662d3e1904fc0c4502ffa2cea3429"
+    },
+    {
+      "client": "WorkBuddy AI",
+      "file": "C:\\Users\\Jerry\\.workbuddy-ai\\models.json",
+      "added_models": [
+        "qwen3.8-27b-hgn",
+        "qwen3.8-flash-next-gguf"
+      ],
+      "existing_values_preserved": true,
+      "sha256": "35f5b15db760f2c3db603790f2809d2ecc34c061b6cd9b2b2f28dd4dc7a4abac"
+    },
+    {
+      "client": "Octop",
+      "file": "C:\\Users\\Jerry\\.octop\\octop.db",
+      "added_models": [
+        "qwen3.8-27b-hgn",
+        "qwen3.8-flash-next-gguf"
+      ],
+      "other_rows_and_tables_preserved": true,
+      "quick_check": "ok"
+    },
+    {
+      "client": "GitHub Copilot",
+      "file": "C:\\Users\\Jerry\\.copilot\\data.db",
+      "added_models": [
+        "qwen3.8-27b-hgn",
+        "qwen3.8-flash-next-gguf"
+      ],
+      "existing_rows_and_credentials_preserved": true,
+      "quick_check": "ok"
+    },
+    {
+      "client": "Cursor",
+      "changed": false,
+      "base_url": "http://127.0.0.1:18861/v1",
+      "obsolete_directory_references": 0,
+      "registered_qwenox_model_found": false,
+      "native_inference_tested": false
+    }
+  ],
+  "final_state": {
+    "web_pid": 31188,
+    "web_port": 8729,
+    "model_state": "idle",
+    "default_model": "qwen3.8-flash-next",
+    "context": "262144",
+    "api_port": "18861",
+    "service_conf_sha256": "d5202a2c2e2e5e95ac6468d30b8bb14a375b2ecf29c890f613d3ddbb74f33536",
+    "restored_utc": "2026-11-15T14:31:38.6751915Z"
+  },
+  "limits": [
+    "Short inference smoke tests; not a full long-context or performance evaluation.",
+    "Client files and SQLite state validated; OpenCode CLI lists all three. No end-to-end GUI agent session was run for each Harness.",
+    "Cursor already uses port 18861. No registered Qwenox model was found; Cursor settings were preserved."
+  ],
+  "secrets_in_report": false
+}
