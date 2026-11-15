@@ -15,6 +15,8 @@
 
 容量计算不等同于长上下文质量或速度保证。27B 的 FP32 KV 按最大窗口预分配；256K 主模型 KV 约32 GiB，启用 MTP 后再增加约2 GiB，另需权重、状态和工作区。27B 的 MTP 草稿长度支持 1–3，预填充速度与生成速度分别评估。
 
+“首次输出等待上限”对应 `GDEC_API_FIRST_TOKEN_TIMEOUT_S`，默认 1800 秒，允许 1–86400 秒。API 对从请求发送给引擎到第一个输出 token 的等待设定此上限；进度消息和心跳不会延长它。首个输出之后仍使用原有 300 秒 token 间隔超时。长预填充方案需要设置足够的等待时间；客户端自身的总时限、读取超时及排队等待不由此项控制。`/health` 的 `timeouts` 字段可核对生效值。
+
 ## 客户端同步
 
 在推理页点击“保存并检查客户端容量”，或先保存配置，再打开“客户端同步”：
@@ -50,7 +52,7 @@ python -m pip install -r tools/harness-sync-requirements.txt
 python tools/build_harness_sync.py
 ```
 
-将生成的 `build/qwenox-harness-sync.exe` 随启动器部署，运行同步功能无需目标机器另装 Python。缺少组件时界面提示安装完整更新。`launcher_settings.exe --no-browser --no-tray` 可用于隔离测试，不增加托盘图标；日常启动不使用 `--no-tray`。
+将生成的 `build/qwenox-harness-sync.exe` 随启动器部署，运行同步功能无需目标机器另装 Python。缺少组件时界面提示安装完整更新。首次输出等待设置还需要使用当前源码构建的 API（`build_win.sh api`）；旧 API 不读取该设置。`launcher_settings.exe --no-browser --no-tray` 可用于隔离测试，不增加托盘图标；日常启动不使用 `--no-tray`。
 
 ## 验证入口
 
@@ -61,6 +63,7 @@ python tools/harness_sync_test.py
 python tools/harness_sync_http_test.py --launcher PATH/launcher_settings.exe --helper PATH/qwenox-harness-sync.exe
 node tools/launcher_telemetry_test.cjs
 python tools/launcher_metrics_test.py --launcher PATH/launcher_settings.exe
+python tools/api_first_token_timeout_test.py --api PATH/qwenox-win.exe
 ```
 
 客户端测试使用合成用户目录；不读取或改写实际 Harness 配置。模型256K的实际资格与部署记录另行记录，不能用上述CPU检查代替真实推理验证。

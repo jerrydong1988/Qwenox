@@ -71,11 +71,13 @@ def main():
                     if name=='GGUF':check(v.get('GDEC_QWEN27_MTP','')=='','stale 27B flag cleared')
                     code,j=request('/api/profiles',{'name':name+' 中文','data':data});check(code==200 and all(j['profiles'][name+' 中文'].get(k)==v for k,v in data.items()) and j['profiles'][name+' 中文']['KV_POOL_MODE']=='auto','profile roundtrip '+name)
                     code,j=request('/api/profiles/delete',{'name':name+' 中文'});check(code==200 and name+' 中文' not in j['profiles'],'profile deletion '+name)
-                for key,value in [('GDEC_QWEN27_MTP_GAMMA','4'),('GDEC_QWEN27_MTP_GAMMA','99'),('GDEC_QWEN27_PREFILL_MODE','bad'),('GDEC_GR_COMBINE_SIG','bad'),('API_PORT',str(ep)),('API_MODEL','bad\nvalue'),('MODEL_FILE','$(bad)')]:
+                for key,value in [('GDEC_API_FIRST_TOKEN_TIMEOUT_S','0'),('GDEC_API_FIRST_TOKEN_TIMEOUT_S','86401'),('GDEC_QWEN27_MTP_GAMMA','4'),('GDEC_QWEN27_MTP_GAMMA','99'),('GDEC_QWEN27_PREFILL_MODE','bad'),('GDEC_GR_COMBINE_SIG','bad'),('API_PORT',str(ep)),('API_MODEL','bad\nvalue'),('MODEL_FILE','$(bad)')]:
                     before=(root/'service.conf').read_bytes()
                     code,_=request('/api/config',{'values':{key:value}})
                     check(code==400,'reject invalid '+key);check((root/'service.conf').read_bytes()==before,'preserve invalid '+key)
                 # Capacity policy is enforced by the server, independently of UI.
+                code,_=request('/api/config',{'values':{'GDEC_API_FIRST_TOKEN_TIMEOUT_S':'86400'}})
+                check(code==200 and request('/api/config')[1]['values']['GDEC_API_FIRST_TOKEN_TIMEOUT_S']=='86400','long prefill API wait budget')
                 code,_=request('/api/config',{'values':{'MAX_CONTEXT':'262144','PARALLEL':'2','KV_POOL_MODE':'auto','KV_POOL_TOKENS':'0'}})
                 check(code==200 and request('/api/config')[1]['values']['KV_POOL_TOKENS']=='524288','auto full pool')
                 before=(root/'service.conf').read_bytes()

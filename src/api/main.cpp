@@ -68,6 +68,7 @@ struct Config {
     std::string model = "qwen3.8-flash-next";
     bool text_only = false;
     int context = 262144;
+    int first_token_timeout_s = 1800;
     RopeConfig rope;
     // Server-side sampling/thinking overrides (see apply_overrides). Relative
     // to the working directory, which every launcher sets to the repo root.
@@ -1946,6 +1947,8 @@ void handle_health(const http::Request&, http::Response* r, http::Stream*) {
         "greedy at explicit temperature 0; Qwen-default sampling (temp 1.0, top_k 20, "
         "top_p 0.95) when temperature is omitted; sampled at temperature > 0");
     j["prompt_cache"] = {{"enabled", false}, {"cap_mb", 0}};
+    j["timeouts"] = {{"first_token_s", g_cfg.first_token_timeout_s},
+                     {"between_tokens_s", 300}};
     j["tool_calls"] = {{"parsed", true},
                        {"template_injection", true},
                        {"wire_format", "qwen-xml (<function=>/<parameter=>)"},
@@ -2888,6 +2891,7 @@ void apply_engine_info(const EngineCapacity& capacity, bool ready) {
         const int target = std::max(g_slots, capacity.slots);
         for (int i = (int)g_pool.size(); i < target; ++i) {
             g_pool.push_back(std::make_unique<gdec::EngineClient>());
+            g_pool.back()->set_timeouts(g_cfg.first_token_timeout_s, 300.0);
             g_pool_free.push_back(g_pool.back().get());
         }
         g_slots = target;
@@ -2976,6 +2980,17 @@ int main(int argc, char** argv) {
                     "[--overrides FILE] [--text-only]\n",
                     argv[0]);
             return 2;
+        }
+    }
+    if (const char* timeout = std::getenv("GDEC_API_FIRST_TOKEN_TIMEOUT_S")) {
+        if (*timeout) {
+            const char* end = timeout + std::strlen(timeout);
+            const auto parsed = std::from_chars(timeout, end, g_cfg.first_token_timeout_s);
+            if (parsed.ec != std::errc() || parsed.ptr != end ||
+                g_cfg.first_token_timeout_s < 1 || g_cfg.first_token_timeout_s > 86400) {
+                fprintf(stderr, "qwenox: GDEC_API_FIRST_TOKEN_TIMEOUT_S must be an integer in [1, 86400]\n");
+                return 2;
+            }
         }
     }
     std::string rope_error;

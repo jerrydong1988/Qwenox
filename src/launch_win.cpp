@@ -979,6 +979,7 @@ int main(int argc, char** argv) {
     // （8192≈6.9 GiB，4096≈3.5 GiB）。0 = 引擎内置默认（Windows 8192）。
     const int prefill_chunk = cfg_int("PREFILL_CHUNK", 0, 0, 1 << 20);
     const int start_timeout = cfg_int("START_TIMEOUT", 1800, 30, 86400);
+    const int first_token_timeout = cfg_int("GDEC_API_FIRST_TOKEN_TIMEOUT_S", 1800, 1, 86400);
 
     sockaddr_in engine_addr{};
     if (!engine_net::address(engine_host, engine_port, &engine_addr))
@@ -1071,6 +1072,7 @@ int main(int argc, char** argv) {
                                 : nullptr);
     SetEnvironmentVariableA("GDEC_PARALLEL", std::to_string(parallel).c_str());
     SetEnvironmentVariableA("GDEC_API_MAX_IMAGES", std::to_string(max_images).c_str());
+    SetEnvironmentVariableA("GDEC_API_FIRST_TOKEN_TIMEOUT_S", std::to_string(first_token_timeout).c_str());
     // R19 arithmetic policy is explicit and opt-in; absent keys preserve the
     // engine/environment defaults. Do not overwrite a user's precision choice.
     for (const char* key : {"SPEC_PRECISION", "SPEC_SERIAL_ORDER_MR", "V2_MOE",

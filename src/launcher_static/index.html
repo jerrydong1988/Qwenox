@@ -255,6 +255,8 @@ const FIELDS = [
   {k:"MEMORY_CAP_GB", tab:"i", grp:"guard", type:"int", unit:"GiB", plat:"linux", nameZh:"内存上限（cgroup）", nameEn:"Memory cap (cgroup)"},
   {k:"MIN_AVAILABLE_GB", tab:"i", grp:"guard", type:"int", unit:"GiB", plat:"linux", nameZh:"启动前可用内存下限", nameEn:"Min free RAM to start"},
   {k:"START_TIMEOUT", tab:"i", grp:"guard", type:"int", unit:"s", nameZh:"启动超时", nameEn:"Start timeout"},
+  {k:"GDEC_API_FIRST_TOKEN_TIMEOUT_S", tab:"i", grp:"guard", type:"int", unit:"s", nameZh:"首次输出等待上限", nameEn:"First output timeout",
+   helpZh:"从引擎接收请求起计时。长输入可调大；客户端自身的超时需另行设置。", helpEn:"Starts when the engine receives the request. Increase for long inputs; client timeouts are configured separately."},
   {k:"STALL_TIMEOUT", tab:"i", grp:"guard", type:"int", unit:"s", plat:"linux", nameZh:"加载停滞超时", nameEn:"Load stall timeout"},
   // ---- 本机：网络 ----
   {k:"API_HOST", tab:"m", grp:"net", type:"text", nameZh:"API 监听地址", nameEn:"API bind address",
@@ -274,14 +276,14 @@ const FIELDS = [
 });
 const GROUPS = {
   ctx:["上下文与并发","Context & concurrency"], cache:["SSD prompt 缓存","SSD prompt cache"],
-  misc:["推理选项","Inference options"], guard:["启动保护","Startup guards"],
+  misc:["推理选项","Inference options"], guard:["启动与等待","Startup and timeouts"],
   net:["网络与端口","Network & ports"], reqlog:["请求日志（注意隐私）","Request logging (privacy)"],
 };
 const FMAP = Object.fromEntries(FIELDS.map(f => [f.k, f]));
 const RANGES = {MTP_GAMMA:[0,8], RCKPT_MAX:[0,1024], GDEC_QWEN27_MTP_GAMMA:[1,3],ENGINE_PORT:[1,65535], API_PORT:[1,65535], MAX_CONTEXT:[1024,1048576], PARALLEL:[1,8],
   KV_POOL_TOKENS:[0,16777216], PREFILL_CHUNK:[0,1048576], CONC_PREFILL_CHUNK:[0,1048576],
   KVSNAP_MAX_GB:[0,65536], MAX_IMAGES:[1,256], REQLOG_LEVEL:[0,9], MEMORY_CAP_GB:[1,2048],
-  MIN_AVAILABLE_GB:[1,4096], START_TIMEOUT:[30,86400], STALL_TIMEOUT:[5,3600]};
+  MIN_AVAILABLE_GB:[1,4096], START_TIMEOUT:[30,86400], STALL_TIMEOUT:[5,3600], GDEC_API_FIRST_TOKEN_TIMEOUT_S:[1,86400]};
 // 方案收哪些键（与后端 kProfileKeys 一致；网络/请求日志属本机，不进方案）
 const PF_WKEYS = {
   v1:["MODEL_FILE","OVERLAY_FILE","MTP_FILE","VISION_FILE","TOKENIZER_DIR"],

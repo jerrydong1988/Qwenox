@@ -170,6 +170,7 @@ const std::pair<const char*, const char*> kDefaults[] = {
     {"API_MODEL", "qwen3.8-flash-next"},
     {"GDEC_QWEN27_MTP", "0"}, {"GDEC_QWEN27_MTP_GAMMA", "3"},
     {"GDEC_QWEN27_PREFILL_MODE", "compensated"}, {"GDEC_V2_HT_DEQ_EXACT", "1"},
+    {"GDEC_API_FIRST_TOKEN_TIMEOUT_S", "1800"},
     {"GDEC_GR_COMBINE_SIG", "0"}, {"GDEC_AXPY_SG_OUT", "0"}, {"GDEC_LT_BUCKET", "0"},
     {"QWENOX_GG_WMMA", "1"},
     {"MODEL_DIR", "./models"},
@@ -1500,6 +1501,7 @@ bool extra_validate(const svcconf::Conf& conf, std::string* err) {
     }
     if (!int_range("MTP_GAMMA", "0", 0, 8)) return false;
     if (!int_range("GDEC_QWEN27_MTP_GAMMA", "3", 1, 3)) return false;
+    if (!int_range("GDEC_API_FIRST_TOKEN_TIMEOUT_S", "1800", 1, 86400)) return false;
     for (const char* key : {"GDEC_QWEN27_MTP", "GDEC_GR_COMBINE_SIG", "GDEC_AXPY_SG_OUT", "GDEC_LT_BUCKET", "GDEC_V2_HT_DEQ_EXACT", "QWENOX_GG_WMMA"}) {
         const auto it = conf.find(key);
         if (it != conf.end() && !it->second.empty() && !int_range(key, "0", 0, 1)) return false;
