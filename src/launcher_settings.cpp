@@ -49,6 +49,7 @@
 #include "api/http.h"
 #include "engine_net.h"
 #include "service_conf.h"
+#include "launcher_capacity.h"
 #include "version.h"
 #include "launcher_static_gen.inc"  // 生成物：build 脚本由 src/launcher_static/ 生成
 
@@ -58,6 +59,7 @@ namespace {
 
 // ---- 小工具 -----------------------------------------------------------------
 
+std::mutex g_harness_mtx;
 std::string g_root;       // 项目根（exe 所在目录；启动时 chdir 到这里）
 std::string g_conf_path;  // <root>/service.conf
 
@@ -145,7 +147,7 @@ const char* kExtraKeys[] = {
     "MODEL_DIR",       "MTP_GAMMA",     "RCKPT_MAX",     "MAX_IMAGES",
     "VIZ",             "REQLOG",        "REQLOG_DIR",    "REQLOG_LEVEL",
     "CONC_PREFILL_CHUNK", "PLE_URING",  "MEMORY_CAP_GB", "MIN_AVAILABLE_GB",
-    "START_TIMEOUT",   "STALL_TIMEOUT",
+    "START_TIMEOUT",   "STALL_TIMEOUT", "KV_POOL_MODE",
 };
 
 bool is_model_key(const std::string& key) {
@@ -182,8 +184,8 @@ const std::pair<const char*, const char*> kDefaults[] = {
     {"GGUF_VISION_FILE", "./models/mmproj-BF16.gguf"},
     {"ENGINE_HOST", "127.0.0.1"}, {"ENGINE_PORT", "8730"},
     {"API_HOST", "0.0.0.0"}, {"API_PORT", "8731"},
-    {"MAX_CONTEXT", "262144"}, {"PARALLEL", "4"},
-    {"KV_PAGED", "1"}, {"KV_POOL_TOKENS", "0"},
+    {"MAX_CONTEXT", "262144"}, {"PARALLEL", "1"},
+    {"KV_PAGED", "1"}, {"KV_POOL_TOKENS", "0"}, {"KV_POOL_MODE", "auto"},
     {"PREFILL_CHUNK", "0"}, {"CONC_PREFILL_CHUNK", "8192"},
     {"ROPE_FACTOR", "1"}, {"QSA_INDEXER_BUDGET", "0"},
     {"KVSNAP_MAX_GB", "20"}, {"KVSNAP_DIR", ""}, {"RCKPT_MAX", "8"},
@@ -1099,7 +1101,7 @@ const char* kProfileKeys[] = {
     "MODEL_FILE", "NGRAM_FILE", "OVERLAY_FILE", "MTP_FILE", "VISION_FILE",
     "GGUF_FILE", "GGUF_MTP_FILE", "GGUF_VISION_FILE", "TOKENIZER_DIR",
     // 推理设置
-    "MAX_CONTEXT", "PARALLEL", "KV_PAGED", "KV_POOL_TOKENS", "PREFILL_CHUNK",
+    "MAX_CONTEXT", "PARALLEL", "KV_PAGED", "KV_POOL_TOKENS", "KV_POOL_MODE", "PREFILL_CHUNK",
     "CONC_PREFILL_CHUNK", "QSA_INDEXER_BUDGET", "KVSNAP_MAX_GB", "KVSNAP_DIR",
     "MOE_A4", "MAX_IMAGES", "VIZ", "AFFINITY", "PLE_URING", "MEMORY_CAP_GB",
     "MIN_AVAILABLE_GB", "START_TIMEOUT", "STALL_TIMEOUT",
@@ -1160,6 +1162,8 @@ void handle_profiles_get(const http::Request&, http::Response* r, http::Stream*)
     send_json(r, profiles_read());
 }
 
+bool extra_validate(const svcconf::Conf&, std::string*);
+
 void handle_profiles_post(const http::Request& q, http::Response* r, http::Stream*) {
     std::lock_guard<std::mutex> profile_lock(g_profiles_mtx);
     const json body = json::parse(q.body, nullptr, false);
@@ -1182,6 +1186,18 @@ void handle_profiles_post(const http::Request& q, http::Response* r, http::Strea
             http::fail(400, "not a weight key: " + it.key());
         if (!it.value().is_string()) http::fail(400, "value must be a string");
         data[it.key()] = it.value().get<std::string>();
+    }
+    {
+        svcconf::Conf merged;
+        { std::lock_guard<std::mutex> lk(g_conf_mtx); merged = g_conf; }
+        for (auto it=data.begin();it!=data.end();++it) if(it.key()!="weights_ver") merged[it.key()]=it.value().get<std::string>();
+        const auto capacity=launcher_capacity::evaluate(merged,data.value("weights_ver",std::string("v2"))=="gguf"?"":resolved(merged,"MODEL_FILE"));
+        if(!capacity.error.empty())http::fail(400,capacity.error);
+        merged["KV_POOL_TOKENS"]=std::to_string(capacity.pool);
+        std::string error;
+        if(!svcconf::validate_conf(merged,&error)||!extra_validate(merged,&error))http::fail(400,error);
+        data["KV_POOL_TOKENS"]=merged["KV_POOL_TOKENS"];
+        data["KV_POOL_MODE"]=capacity.automatic?"auto":"shared";
     }
     json j = profiles_read();
     j["profiles"][name] = std::move(data);
@@ -1307,6 +1323,11 @@ void handle_check(const http::Request& q, http::Response* r, http::Stream*) {
         const bool ok = !ec;
         e["exists"] = ok && fs::exists(canon, ec) && !ec;
         e["is_dir"] = ok && fs::is_directory(canon, ec) && !ec;
+        // Classify only the explicitly selected model, using its header rather
+        // than its filename. This is read-only and never loads model tensors.
+        if (body.contains("model_path") && body["model_path"].is_string() &&
+            body["model_path"] == p && ok && fs::is_regular_file(canon, ec) && !ec)
+            e["backend"] = launcher_capacity::qwen27(canon.u8string()) ? "qwen27" : "flash";
         out.push_back(std::move(e));
     }
     send_json(r, out);
@@ -1374,7 +1395,8 @@ void handle_config_get(const http::Request&, http::Response* r, http::Stream*) {
 #endif
     j["conf_path"] = g_conf_path;
     j["lang"] = current_lang();
-    j["weights_ver"] = weights_ver();
+    const std::string config_wv = weights_ver();
+    j["weights_ver"] = config_wv;
     json vals = json::object(), defs = json::object(), present = json::object(),
          envov = json::array();
     std::vector<std::string> keys;
@@ -1427,6 +1449,14 @@ void handle_config_get(const http::Request&, http::Response* r, http::Stream*) {
         files["TOKENIZER_JSON"] = std::move(tj);
     }
     j["files"] = std::move(files);
+    {
+        std::lock_guard<std::mutex> lk(g_conf_mtx);
+        const auto p = launcher_capacity::evaluate(g_conf, config_wv == "gguf" ? "" : resolved(g_conf, "MODEL_FILE"));
+        j["capacity"] = {{"backend", p.dense27 ? "qwen27" : "flash"},
+                         {"context", p.context}, {"parallel", p.parallel},
+                         {"pool", p.pool}, {"required_pool", p.required},
+                         {"automatic", p.automatic}, {"error", p.error}};
+    }
     // 端口与编译产物预检
     json ports;
     const int ep = engine_port(), ap = api_port();
@@ -1469,7 +1499,7 @@ bool extra_validate(const svcconf::Conf& conf, std::string* err) {
         return false;
     }
     if (!int_range("MTP_GAMMA", "0", 0, 8)) return false;
-    if (!int_range("GDEC_QWEN27_MTP_GAMMA", "3", 1, 8)) return false;
+    if (!int_range("GDEC_QWEN27_MTP_GAMMA", "3", 1, 3)) return false;
     for (const char* key : {"GDEC_QWEN27_MTP", "GDEC_GR_COMBINE_SIG", "GDEC_AXPY_SG_OUT", "GDEC_LT_BUCKET", "GDEC_V2_HT_DEQ_EXACT", "QWENOX_GG_WMMA"}) {
         const auto it = conf.find(key);
         if (it != conf.end() && !it->second.empty() && !int_range(key, "0", 0, 1)) return false;
@@ -1503,6 +1533,7 @@ bool extra_validate(const svcconf::Conf& conf, std::string* err) {
 }
 
 void handle_config_post(const http::Request& q, http::Response* r, http::Stream*) {
+    std::lock_guard<std::mutex> operation_lock(g_harness_mtx);
     const json body = json::parse(q.body, nullptr, false);
     if (body.is_discarded()) http::fail(400, "invalid JSON body");
     const json& vals_j = body.contains("values") ? body["values"] : body;
@@ -1552,12 +1583,14 @@ void handle_config_post(const http::Request& q, http::Response* r, http::Stream*
         if (wv == "v1") vals["NGRAM_FILE"] = "$MODEL_FILE";
         if (wv == "v2") vals["OVERLAY_FILE"] = "";
     }
+    const std::string effective_wv = wv.empty() ? weights_ver() : wv;
     std::string err;
     json envov = json::array();
     {
         std::lock_guard<std::mutex> lk(g_conf_mtx);
         // 合并到当前有效值后整表校验（端口互异、YaRN 上限、KV 池上限等）
         if (body.value("replace_profile", false)) {
+            if (!vals.count("KV_POOL_MODE")) vals["KV_POOL_MODE"] = "auto";
             // A profile is a complete model policy, not a patch on the previous
             // model. Clear stale private flags omitted by the selected profile.
             for (const auto& kv : g_conf)
@@ -1576,11 +1609,12 @@ void handle_config_post(const http::Request& q, http::Response* r, http::Stream*
         const long factor = mc > orig ? (mc + orig - 1) / orig : 1;
         vals["ROPE_FACTOR"] = std::to_string(factor);
         merged["ROPE_FACTOR"] = vals["ROPE_FACTOR"];
-        // KV 页池小于 MAX_CONTEXT 时按 MAX_CONTEXT 算（与引擎语义一致，落盘对齐）
-        if (pool > 0 && pool < mc) {
-            vals["KV_POOL_TOKENS"] = std::to_string(mc);
-            merged["KV_POOL_TOKENS"] = vals["KV_POOL_TOKENS"];
-        }
+        const auto capacity = launcher_capacity::evaluate(merged, effective_wv == "gguf" ? "" : resolved(merged, "MODEL_FILE"));
+        if (!capacity.error.empty()) http::fail(400, capacity.error);
+        vals["KV_POOL_TOKENS"] = std::to_string(capacity.pool);
+        merged["KV_POOL_TOKENS"] = vals["KV_POOL_TOKENS"];
+        vals["KV_POOL_MODE"] = capacity.automatic ? "auto" : "shared";
+        merged["KV_POOL_MODE"] = vals["KV_POOL_MODE"];
         if (!svcconf::validate_conf(merged, &err)) http::fail(400, err);
         if (!extra_validate(merged, &err)) http::fail(400, err);
         if (!vals.empty() || !wv.empty()) {
@@ -1703,6 +1737,8 @@ void shutdown_launcher(bool force) {
 #endif
     }).detach();
 }
+
+#include "launcher_harness.inc"
 
 void handle_start(const http::Request&, http::Response* r, http::Stream*) {
     const std::string err = request_start();
@@ -2520,7 +2556,7 @@ bool tray_init() {
 int main(int argc, char** argv) {
     std::string host;
     long port = 0;
-    bool open_ui = true;
+    bool open_ui = true, show_tray = true;
     std::string root_arg;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -2528,6 +2564,8 @@ int main(int argc, char** argv) {
             root_arg = argv[++i];
         } else if (a == "--no-browser") {
             open_ui = false;
+        } else if (a == "--no-tray") {
+            show_tray = false;
         } else if (a == "--host" && i + 1 < argc) {
             host = argv[++i];
         } else if (a == "--port" && i + 1 < argc) {
@@ -2542,7 +2580,7 @@ int main(int argc, char** argv) {
         } else if (a == "-h" || a == "--help") {
             fprintf(stderr,
                     "launcher_settings：Qwenox 网页启动器\n"
-                    "用法：launcher_settings [--host H] [--port N] [--no-browser]\n"
+                    "用法：launcher_settings [--host H] [--port N] [--no-browser] [--no-tray]\n"
                     "默认监听 127.0.0.1:8729（service.conf 的 LAUNCHER_HOST/"
                     "LAUNCHER_PORT 可改）。\n");
             return 0;
@@ -2661,6 +2699,9 @@ int main(int argc, char** argv) {
             handler(q, r, st);
         });
     };
+    g_harness_local = host == "127.0.0.1";
+    route("POST", "/api/harness/preview", handle_harness);
+    route("POST", "/api/harness/apply", handle_harness);
     route("GET", "/api/config", handle_config_get);
     route("POST", "/api/config", handle_config_post);
     route("GET", "/api/status", handle_status);
@@ -2705,6 +2746,11 @@ int main(int argc, char** argv) {
     print_line("launcher_settings: " + url);
 #ifdef _WIN32
     // 托盘程序：主线程消息循环，HTTP 服务在 worker 线程（同 qwenox-win 的结构）
+    if (!show_tray) {
+        if (open_ui) open_browser(url);
+        g_server.run();
+        return 0;
+    }
     register_app_id();  // toast 通知显示 "Qwenox"
     if (!tray_init()) {
         log_event("托盘创建失败，退回无托盘模式");
@@ -2723,6 +2769,7 @@ int main(int argc, char** argv) {
     if (g_nid.hWnd) Shell_NotifyIconW(NIM_DELETE, &g_nid);
     return 0;
 #else
+    (void)show_tray;
     if (open_ui && !open_browser(url)) warn_headless(url);
     g_server.run();
     return 0;

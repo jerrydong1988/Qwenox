@@ -15,3 +15,21 @@ main{flex:1;min-height:0;display:flex;width:100%;margin:auto}aside{flex:0 0 240p
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important;animation:none!important}}
 
 .modal::backdrop{background:transparent}.modal:not([open]){display:none}
+/* Capacity and client synchronization extend the existing flat settings pages. */
+.capacity-summary {padding:16px 0 20px;border-bottom:1px solid var(--line);margin-bottom:20px;}
+.capacity-summary strong {font-size:14px;font-variant-numeric:tabular-nums;}
+.capacity-summary p {margin:8px 0 12px;max-width:78ch;}
+.capacity-warning {color:var(--warn);line-height:1.6;}
+.chip:disabled {opacity:.45;cursor:not-allowed;}
+.chip:disabled:hover {border-color:var(--line2);background:transparent;}
+.sync-model {font-variant-numeric:tabular-nums;overflow-wrap:anywhere;margin:16px 0;}
+.sync-clients {margin-top:20px;}
+.sync-client {display:grid;grid-template-columns:190px minmax(0,1fr);gap:20px;padding:16px 0;border-bottom:1px solid var(--line);}
+.sync-choice {display:flex;gap:10px;align-items:flex-start;cursor:pointer;}
+.sync-choice input {margin-top:4px;accent-color:var(--accent);}
+.sync-details p {margin:0 0 6px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums;}
+.sync-actions {margin-top:20px;padding-bottom:16px;}
+.sync-backup {overflow-wrap:anywhere;color:var(--dim);}
+.sync-error {color:var(--bad);line-height:1.6;}
+.sync-success {color:var(--ok);line-height:1.6;}
+@media (max-width:760px) {.sync-client {grid-template-columns:minmax(0,1fr);gap:10px;}.sync-choice {min-height:28px;align-items:center;}}

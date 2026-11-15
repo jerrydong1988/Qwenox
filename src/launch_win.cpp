@@ -40,6 +40,7 @@
 #include <vector>
 #include "rope.h"
 #include "service_conf.h"
+#include "launcher_capacity.h"
 
 #include "launch_win_icon.inc"  // kIconIco：托盘图标（tools/win_icon.py 生成）
 
@@ -959,9 +960,19 @@ int main(int argc, char** argv) {
     const int rckpt_max = cfg_int("RCKPT_MAX", 8, 0, 1 << 16);
     // 分页 KV（见 service.conf）：默认开启，页池 = 一条 MAX_CONTEXT 序列。
     const int kv_paged = cfg_int("KV_PAGED", 1, 0, 1);
-    const int kv_pool_tokens = cfg_int("KV_POOL_TOKENS", 0, 0, 1 << 24);
+    int kv_pool_tokens = cfg_int("KV_POOL_TOKENS", 0, 0, 1 << 24);
     // 并发请求数（见 service.conf）：几条序列共享同一个页池，需要分页 KV。
     const int parallel = cfg_int("PARALLEL", 1, 1, 8);
+    svcconf::Conf capacity_conf;
+    capacity_conf["MAX_CONTEXT"] = std::to_string(max_context);
+    capacity_conf["PARALLEL"] = std::to_string(parallel);
+    capacity_conf["KV_PAGED"] = std::to_string(kv_paged);
+    capacity_conf["KV_POOL_TOKENS"] = std::to_string(kv_pool_tokens);
+    capacity_conf["KV_POOL_MODE"] = cfg("KV_POOL_MODE", "auto");
+    capacity_conf["PREFILL_CHUNK"] = cfg("PREFILL_CHUNK", "0");
+    const auto capacity = launcher_capacity::evaluate(capacity_conf, gguf ? "" : model_file);
+    if (!capacity.error.empty()) fail(capacity.error);
+    kv_pool_tokens = static_cast<int>(capacity.pool);
     // 单请求图片数上限（见 service.conf）：多轮视觉对话会累计历史图片。
     const int max_images = cfg_int("MAX_IMAGES", 8, 1, 256);
     // prefill 分段（见 service.conf）：决定 prefill 工作区在 arena 里的尺寸
@@ -998,10 +1009,12 @@ int main(int argc, char** argv) {
 
     printf("项目：%s\n", g_root.c_str());
     printf("模型：%s\n", model_file.c_str());
-    const std::string gamma_str =
-        mtp_gamma ? std::to_string(mtp_gamma) : "auto（greedy 4 / 采样自适应）";
+    const std::string gamma_str = capacity.dense27
+        ? (cfg("GDEC_QWEN27_MTP", "0") == "1"
+            ? std::to_string(cfg_int("GDEC_QWEN27_MTP_GAMMA", 3, 1, 3)) : "off")
+        : (mtp_gamma ? std::to_string(mtp_gamma) : "auto（greedy 4 / 采样自适应）");
     printf("配置：%d 上下文，prefill chunk %d，MTP gamma=%s，engine %s:%d，API %s:%d\n",
-           max_context, prefill_chunk ? prefill_chunk : 8192, gamma_str.c_str(),
+           max_context, prefill_chunk ? prefill_chunk : (capacity.dense27 ? 512 : 8192), gamma_str.c_str(),
            engine_host.c_str(), engine_port, api_host.c_str(), api_port);
     if (kv_paged) {
         printf("KV：分页，页池 %d token（%d 路并发共享），RAM 检查点 %d 个\n",

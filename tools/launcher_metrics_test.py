@@ -49,7 +49,7 @@ def main():
             (root/'service.conf').write_text(f'API_PORT="{api.server_port}"\nENGINE_PORT="{ep}"\nAPI_HOST="127.0.0.1"\nENGINE_HOST="127.0.0.1"\nAPI_MODEL="next-start-model"\n')
             env={k:v for k,v in os.environ.items() if not k.startswith(('GDEC_','QWENOX_'))}
             with (root/'web.log').open('w') as log:
-                child=subprocess.Popen([str(Path(args.launcher).resolve()),'--root',str(root),'--no-browser','--host','127.0.0.1','--port',str(port)],env=env,stdout=log,stderr=log,creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
+                child=subprocess.Popen([str(Path(args.launcher).resolve()),'--root',str(root),'--no-browser','--no-tray','--host','127.0.0.1','--port',str(port)],env=env,stdout=log,stderr=log,creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
                 try:
                     def ready():
                         try:return request('/api/status')[1]['state']=='running'

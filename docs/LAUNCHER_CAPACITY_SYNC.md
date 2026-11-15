@@ -1,0 +1,66 @@
+# 启动器容量联动与客户端同步
+
+此功能用于维护中的 Windows 启动器。每个方案仍只启动一个模型服务；API 模型 ID 与方案显示名称相互独立。
+
+## 上下文与并发
+
+- `MAX_CONTEXT` 是单请求的输入与输出合计上限，不按并发数平均分配。
+- `KV_POOL_MODE=auto` 为每路预留完整窗口，分页池为 `MAX_CONTEXT × PARALLEL`。修改窗口或并发时联动更新池大小；Windows 有效池不能超过 524288 tokens。
+- `KV_POOL_MODE=shared` 使用明确的共享池大小，至少容纳一条最大窗口。池小于各路窗口之和时，界面提示长请求可能排队。每路窗口上限保持原值。
+- `KV_POOL_TOKENS=0` 在自动模式下按上下文乘并发计算；在自定义共享模式下表示一条最大窗口。
+
+例如 Flash 的 256K、两路并发，对应每路 262144 tokens、总池 524288 tokens。无需将单请求窗口改成 512K。
+
+27B HGN 由权重头部识别，文件名可以改变。当前后端限制为单路、最多 262144 tokens、专用非分页 KV、prefill 分段不超过 512。网页草稿在只读文件检查完成后应用这些限制；保存及原生启动时再次校验。界面不再向该后端展示 Flash 专用开关或不支持的共享 KV／检查点设置。
+
+容量计算不等同于长上下文质量或速度保证。27B 的 FP32 KV 按最大窗口预分配；256K 主模型 KV 约32 GiB，启用 MTP 后再增加约2 GiB，另需权重、状态和工作区。27B 的 MTP 草稿长度支持 1–3，预填充速度与生成速度分别评估。
+
+## 客户端同步
+
+在推理页点击“保存并检查客户端容量”，或先保存配置，再打开“客户端同步”：
+
+1. 检查已有客户端配置，按当前 `API_MODEL` 和本地 API 地址匹配已有模型。
+2. 查看容量、输入预算及匹配的容量后缀名称如何变化，选择要更新的客户端。
+3. 应用变更。每个客户端先备份，再原子替换文本配置或以 SQLite 事务更新模型字段。
+
+支持 DeepSeek Harness、OpenCode、Hermes、ZCode、WorkBuddy AI、Octop 和 GitHub Copilot 的当前本地配置结构。未安装、未登记该模型、地址不同、结构未知或不可写的客户端会明确跳过或报告失败。Cursor 当前没有自动同步适配器。
+
+同步保留现有输出预算；若缩小窗口导致原输出预算不再适用，则将其缩小到不超过新窗口的四分之一。具有独立输入预算的客户端设为“窗口减输出预算”。Hermes 延续其现有模型上下文元数据结构。不会修改供应商内部 ID、模型 wire ID、默认选择、其他供应商或凭证，不创建新的供应商。
+
+预览后文件变化会拒绝应用，要求重新检查；运行中的模型或上下文与已保存配置不一致时，先重启模型再同步。部分客户端失败时，界面逐项显示结果；成功项保留，可关闭失败的客户端后重新检查。客户端可能需要重开才能刷新模型列表。
+
+同步只能从绑定回环地址的启动器调用；接口检查来源及回环 Host。接口不接受自定义文件路径或用户目录，也不将凭证放入预览、响应或日志。
+
+## 回滚与构建
+
+每次实际同步的备份位于部署目录 `backups/harness-sync-时间-随机后缀/`。其中包含原配置或一致性数据库快照、校验清单和 `restore.ps1`。这些备份可能含原配置中的凭证，仅保留在本机。
+
+先退出要回退的客户端，再执行：
+
+```powershell
+.\restore.ps1 -Client opencode
+```
+
+可选 ID：`deepseek`、`opencode`、`hermes`、`zcode`、`workbuddy`、`octop`、`copilot`。回滚仅恢复本次同步涉及的模型字段，保留之后新增的会话、无关设置和凭证。它不回滚推理引擎或模型方案；整套部署回退应使用对应部署备份。
+
+网页与原生监督程序沿用 `build_win.sh web-launcher`、`build_win.sh launcher` 的构建入口。同步组件单独打包：
+
+```powershell
+python -m pip install -r tools/harness-sync-requirements.txt
+python tools/build_harness_sync.py
+```
+
+将生成的 `build/qwenox-harness-sync.exe` 随启动器部署，运行同步功能无需目标机器另装 Python。缺少组件时界面提示安装完整更新。`launcher_settings.exe --no-browser --no-tray` 可用于隔离测试，不增加托盘图标；日常启动不使用 `--no-tray`。
+
+## 验证入口
+
+```powershell
+python tools/launcher_web_test.py --launcher PATH/launcher_settings.exe
+node tools/launcher_capacity_test.cjs
+python tools/harness_sync_test.py
+python tools/harness_sync_http_test.py --launcher PATH/launcher_settings.exe --helper PATH/qwenox-harness-sync.exe
+node tools/launcher_telemetry_test.cjs
+python tools/launcher_metrics_test.py --launcher PATH/launcher_settings.exe
+```
+
+客户端测试使用合成用户目录；不读取或改写实际 Harness 配置。模型256K的实际资格与部署记录另行记录，不能用上述CPU检查代替真实推理验证。

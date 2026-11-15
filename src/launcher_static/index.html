@@ -35,6 +35,7 @@
 <div id="modalHost"></div>
 
 <script src="/telemetry.js"></script>
+<script src="/capacity.js"></script>
 <script>
 "use strict";
 // ============================================================================
@@ -43,7 +44,7 @@
 const T = {
 zh:{
   title:"启动器", profiles:"方案", new_pf:"新建", quit:"退出启动器",
-  tab_o:"运行概览", tab_w:"模型设置", tab_i:"推理设置", tab_m:"本机设置", tab_r:"日志",
+  tab_o:"运行概览", tab_w:"模型设置", tab_i:"推理设置", tab_m:"本机设置", tab_h:"客户端同步", tab_r:"日志",
   unsaved_name:"当前配置", unsaved_sub:"尚未存为方案", store_pf:"存为方案…",
   no_pf:"还没有方案。改好配置后点「＋ 新建」存一个。",
   t_run:"运行中", t_mod:"有修改",
@@ -115,7 +116,7 @@ zh:{
 },
 en:{
   title:"Launcher", profiles:"Profiles", new_pf:"New", quit:"Quit launcher",
-  tab_o:"Overview", tab_w:"Model", tab_i:"Inference", tab_m:"Machine", tab_r:"Logs",
+  tab_o:"Overview", tab_w:"Model", tab_i:"Inference", tab_m:"Machine", tab_h:"Clients", tab_r:"Logs",
   unsaved_name:"Current config", unsaved_sub:"not saved as a profile", store_pf:"Save as profile…",
   no_pf:"No profiles yet. Set things up, then click “＋ New”.",
   t_run:"running", t_mod:"edited",
@@ -220,13 +221,16 @@ const FIELDS = [
   {k:"TOKENIZER_DIR", tab:"w", wv:["v1","v2"], type:"dir", req:1, tok:1, nameZh:"词表目录", nameEn:"Tokenizer dir",
    helpZh:"目录内需包含 tokenizer.json", helpEn:"Must contain tokenizer.json"},
   // ---- 推理：上下文与并发 ----
-  {k:"MAX_CONTEXT", tab:"i", grp:"ctx", type:"ctx", nameZh:"最大上下文", nameEn:"Max context",
+  {k:"MAX_CONTEXT", tab:"i", grp:"ctx", type:"ctx", nameZh:"单请求上下文", nameEn:"Context per request",
    helpZh:"单条请求输入+输出上限，也是 KV 池默认大小", helpEn:"Per-request input+output cap; also the default KV pool size"},
   {k:"PARALLEL", tab:"i", grp:"ctx", type:"par", nameZh:"并发请求数", nameEn:"Concurrency",
    helpZh:"同时处理的请求数；大于 1 需要分页 KV", helpEn:"Requests served at once; >1 needs paged KV"},
   {k:"KV_PAGED", tab:"i", grp:"ctx", type:"check", nameZh:"分页 KV", nameEn:"Paged KV", helpZh:"推荐开启", helpEn:"Recommended"},
+  {k:"KV_POOL_MODE", tab:"i", grp:"ctx", type:"select", nameZh:"KV 池分配", nameEn:"KV allocation",
+   opts:[["auto","自动：每路足额","Automatic: full context per request"],["shared","自定义共享池","Custom shared pool"]],
+   helpZh:"自动按单请求上下文 × 并发数分配；共享模式允许长请求排队", helpEn:"Automatic = context × concurrency. A smaller shared pool may queue long requests."},
   {k:"KV_POOL_TOKENS", tab:"i", grp:"ctx", type:"int", unit:"tokens", nameZh:"KV 池总量", nameEn:"KV pool size",
-   helpZh:"全部并发共享；0 = 一条最大上下文，小于最大上下文时按最大上下文算", helpEn:"Shared by all requests; 0 = one max context; smaller values round up"},
+   helpZh:"自动模式随上下文与并发更新；自定义模式下 0 表示一条最大上下文", helpEn:"Follows context and concurrency in automatic mode. In custom mode, 0 means one full context."},
   {k:"PREFILL_CHUNK", tab:"i", grp:"ctx", type:"int", unit:"tokens", nameZh:"prefill 分段", nameEn:"Prefill chunk",
    helpZh:"0 = 引擎默认（Windows 8192 / Linux 16384）", helpEn:"0 = engine default (Windows 8192 / Linux 16384)"},
   {k:"CONC_PREFILL_CHUNK", tab:"i", grp:"ctx", type:"int", unit:"tokens", plat:"linux", nameZh:"并发 prefill 分段", nameEn:"Concurrent prefill chunk",
@@ -274,7 +278,7 @@ const GROUPS = {
   net:["网络与端口","Network & ports"], reqlog:["请求日志（注意隐私）","Request logging (privacy)"],
 };
 const FMAP = Object.fromEntries(FIELDS.map(f => [f.k, f]));
-const RANGES = {MTP_GAMMA:[0,8], RCKPT_MAX:[0,1024], GDEC_QWEN27_MTP_GAMMA:[1,8],ENGINE_PORT:[1,65535], API_PORT:[1,65535], MAX_CONTEXT:[1024,1048576], PARALLEL:[1,8],
+const RANGES = {MTP_GAMMA:[0,8], RCKPT_MAX:[0,1024], GDEC_QWEN27_MTP_GAMMA:[1,3],ENGINE_PORT:[1,65535], API_PORT:[1,65535], MAX_CONTEXT:[1024,1048576], PARALLEL:[1,8],
   KV_POOL_TOKENS:[0,16777216], PREFILL_CHUNK:[0,1048576], CONC_PREFILL_CHUNK:[0,1048576],
   KVSNAP_MAX_GB:[0,65536], MAX_IMAGES:[1,256], REQLOG_LEVEL:[0,9], MEMORY_CAP_GB:[1,2048],
   MIN_AVAILABLE_GB:[1,4096], START_TIMEOUT:[30,86400], STALL_TIMEOUT:[5,3600]};
@@ -357,7 +361,8 @@ const isEnv = k => (S.cfg?.env_overridden || []).includes(k);
 const fieldOn = f => (!f.plat || f.plat === S.plat);
 const fieldVisible = (f, wv) => {
   if (!fieldOn(f) || (f.wv && !f.wv.includes(wv))) return false;
-  const q27 = wv !== "gguf" && /27b/i.test(S.draft?.v.MODEL_FILE || S.cfg?.values.MODEL_FILE || "");
+  const q27 = capacityOf({wv,v:S.draft?.v||S.cfg?.values||{}}).dense27;
+  if(q27 && ["RCKPT_MAX","KVSNAP_MAX_GB","KVSNAP_DIR"].includes(f.k)) return false;
   if (f.k.startsWith("GDEC_QWEN27_")) return q27;
   if (["MTP_GAMMA","GDEC_GR_COMBINE_SIG","GDEC_AXPY_SG_OUT","GDEC_LT_BUCKET"].includes(f.k)) return !q27;
   return true;
@@ -367,7 +372,7 @@ function draftFromCfg(){
   const c = S.cfg, d = {wv: c.weights_ver || "v2", v:{}, on:{}};
   for (const f of FIELDS){
     const v = (c.values && f.k in c.values) ? String(c.values[f.k]) : "";
-    d.v[f.k] = v;
+    d.v[f.k] = f.k==="KV_POOL_MODE" && !v ? "auto" : v;
     if (f.opt){ d.on[f.k] = v !== ""; if (!v) d.v[f.k] = (c.defaults && c.defaults[f.k]) || ""; }
   }
   return d;
@@ -422,8 +427,7 @@ function validate(d){
   const n = k => parseIntStrict(eff(d, k));
   if (!err.API_PORT && !err.ENGINE_PORT && n("API_PORT") === n("ENGINE_PORT")) err.API_PORT = t("v_port");
   if (!err.PARALLEL && n("PARALLEL") > 1 && eff(d, "KV_PAGED") !== "1") err.PARALLEL = t("v_par");
-  if (!err.MAX_CONTEXT && !err.KV_POOL_TOKENS && Math.max(n("MAX_CONTEXT"), n("KV_POOL_TOKENS")) > 524288)
-    err[n("MAX_CONTEXT") > 524288 ? "MAX_CONTEXT" : "KV_POOL_TOKENS"] = t("v_pool");
+  for (const [key,code] of Object.entries(capacityOf(d).errors)) if (!err[key]) err[key]=capacityError(code);
   return err;
 }
 
@@ -540,7 +544,7 @@ function renderTabs(){
     if (ks.length) return el("span", {class:"cnt", text:ks.length});
     return null;
   };
-  for (const id of ["o","w","i","m"])
+  for (const id of ["o","w","i","h","m"])
     host.append(el("button", {class:"tab" + (S.tab === id ? " on" : ""), "data-tab":id,
       onclick:() => gotoTab(id)}, [t("tab_" + id), cnt(id)]));
   const st = S.svc.state;
@@ -564,6 +568,7 @@ function renderPane(){
   if (!S.draft) return;
   if (S.tab === "o") return renderOverview(pane);
   if (S.tab === "r") return renderRun(pane);
+  if (S.tab === "h") return renderHarness(pane);
   if (S.tab === "w"){
     pane.append(el("div", {class:"note", text:t("w_note")}));
     pane.append(el("h3", {text:t("wv_title")}));
@@ -571,7 +576,7 @@ function renderPane(){
     for (const wv of ["v1","v2","gguf"])
       cards.append(el("div", {class:"wvc" + (S.draft.wv === wv ? " on" : ""), onclick:() => {
         if (S.draft.wv === wv) return;
-        S.draft.wv = wv; renderPane(); changed(); }},
+        S.draft.wv = wv; coupleCapacity(); renderPane(); changed(); }},
         [el("b", {text:t("wv_" + wv)}), el("span", {text:t("wv_" + wv + "s")})]));
     pane.append(cards);
     pane.append(el("h3", {text: LANG === "zh" ? "权重文件" : "Weight files"}));
@@ -579,9 +584,12 @@ function renderPane(){
     if (S.draft.wv === "gguf") pane.append(el("div", {class:"fhelp", style:"margin-top:8px", text:t("gguf_tok")}));
   } else {
     pane.append(el("div", {class:"note", text:t(S.tab + "_note")}));
+    if (S.tab === "i") pane.append(el("div", {id:"capacitySummary", class:"capacity-summary", "aria-live":"polite"}));
     let g = null;
     for (const f of FIELDS){
       if (f.tab !== S.tab || !fieldVisible(f, S.draft.wv)) continue;
+      if(capacityOf(S.draft).dense27 && ["KV_PAGED","KV_POOL_MODE","KV_POOL_TOKENS"].includes(f.k)) continue;
+      if(eff(S.draft,"KV_PAGED")==="0" && ["KV_POOL_MODE","KV_POOL_TOKENS"].includes(f.k)) continue;
       if (f.grp !== g){ g = f.grp; pane.append(el("h3", {text:GROUPS[g][LANG === "zh" ? 0 : 1]})); }
       pane.append(mkRow(f));
     }
@@ -589,10 +597,19 @@ function renderPane(){
   refreshMarks();
 }
 
-function setVal(k, v){ S.draft.v[k] = v; changed(); }
+function setVal(k, v){
+  S.draft.v[k] = v;
+  if(k==="MODEL_FILE") delete S.ex[v];
+  if (["MAX_CONTEXT","PARALLEL","KV_POOL_MODE","KV_PAGED","MODEL_FILE"].includes(k)) coupleCapacity();
+  syncPreview=null;syncResult=null;
+  if (["KV_POOL_MODE","KV_PAGED"].includes(k)) renderPane();
+  changed();
+}
 
 function mkRow(f){
-  const k = f.k, env = isEnv(k), d = S.draft;
+  const k = f.k, d = S.draft;
+  const capacity=capacityOf(d);
+  const env = isEnv(k) || (capacity.dense27 && ["PARALLEL","KV_PAGED","KV_POOL_TOKENS","KV_POOL_MODE"].includes(k)) || (k==="KV_POOL_TOKENS" && capacity.automatic);
   const line = el("div", {class:"fline"});
   const ctl = el("div", {class:"fctl"}, line);
   const row = el("div", {class:"frow", "data-k":k}, [
@@ -612,7 +629,7 @@ function mkRow(f){
     line.append(s);
   } else if (f.type === "par"){
     const seg = el("div", {class:"seg"});
-    for (let i = 1; i <= 8; i++)
+    for (let i = 1; i <= (capacity.dense27 ? 1 : 8); i++)
       seg.append(el("button", {class: String(i) === d.v[k] ? "on" : "", text:i, disabled:env, onclick:() => {
         seg.querySelectorAll("button").forEach(b => b.classList.toggle("on", b.textContent === String(i)));
         setVal(k, String(i)); }}));
@@ -627,7 +644,7 @@ function mkRow(f){
       chips.querySelectorAll(".chip").forEach(c => c.classList.toggle("on", c.dataset.v === String(n)));
     };
     for (const [lab, v] of [["32K",32768],["64K",65536],["128K",131072],["256K",262144],["512K",524288]])
-      chips.append(el("span", {class:"chip", "data-v":String(v), text:lab, onclick:() => {
+      chips.append(el("button", {type:"button", class:"chip", "data-v":String(v), text:lab, disabled:env || (capacity.dense27 && v>262144), onclick:() => {
         if (env) return; inp.value = String(v); setVal(k, String(v)); sync(); }}));
     inp.addEventListener("input", sync);
     line.append(inp, human, chips);
@@ -662,10 +679,12 @@ function mkRow(f){
     line.append(inp);
     if (f.unit) line.append(el("span", {class:"unit", text:f.unit}));
   }
-  if (env) line.append(el("span", {class:"envtag", text:t("env_tag"), title:t("env_help")}));
+  if (isEnv(k)) line.append(el("span", {class:"envtag", text:t("env_tag"), title:t("env_help")}));
   line.append(el("button", {class:"iconbtn reset", title:t("reset"), text:LANG === "zh" ? "重置" : "Reset", onclick:() => resetField(k)}));
   ctl.append(el("div", {class:"fmsg"}));
-  const help = L(f, "help");
+  const help = capacity.dense27 && k==="PARALLEL" ? say("当前 27B 后端只支持一路推理。","The current 27B backend supports one inference slot.") :
+    capacity.dense27 && k==="PREFILL_CHUNK" ? say("0 = 默认 512；最大 512。","0 = default 512; maximum 512.") :
+    k==="MAX_CONTEXT" ? say("所有输入与输出的合计上限；并发总容量由 KV 池单独管理。","Combined input and output limit. The KV pool separately manages total concurrent capacity.") : L(f, "help");
   if (help) ctl.append(el("div", {class:"fhelp", text:help}));
   row.querySelectorAll("input,select").forEach(c => c.setAttribute("aria-label", L(f,"name") + (c.type === "checkbox" && f.opt ? " " + t("enable") : "")));
   return row;
@@ -678,6 +697,7 @@ function mkSwitch(on, disabled, cb, label){
 
 function resetField(k){
   S.draft.v[k] = S.base.v[k];
+  if (["MAX_CONTEXT","PARALLEL","KV_POOL_MODE","KV_PAGED"].includes(k)) coupleCapacity();
   if (k in S.base.on) S.draft.on[k] = S.base.on[k];
   renderPane(); changed();
 }
@@ -685,6 +705,7 @@ function resetField(k){
 // 只刷新标记（不重建 DOM，避免打字时丢焦点）
 function refreshMarks(){
   if (!S.draft) return;
+  renderCapacitySummary();
   const dk = new Set(dirtyKeys()), errs = validate(S.draft);
   document.querySelectorAll(".frow[data-k]").forEach(row => {
     const k = row.dataset.k, f = FMAP[k];
@@ -711,6 +732,33 @@ function refreshMarks(){
   });
 }
 
+function acceptFileChecks(results){
+  const before=capacityOf(S.draft).dense27;
+  for(const r of results) S.ex[r.path]={exists:!!r.exists,is_dir:!!r.is_dir,backend:r.backend};
+  const after=capacityOf(S.draft).dense27;
+  if(before!==after){
+    coupleCapacity();
+    if(after){
+      const chunk=parseIntStrict(eff(S.draft,"PREFILL_CHUNK"));
+      if(chunk>512)S.draft.v.PREFILL_CHUNK="512";
+      if(!S.draft.v.GDEC_QWEN27_PREFILL_MODE)S.draft.v.GDEC_QWEN27_PREFILL_MODE="compensated";
+      if(!S.draft.v.GDEC_QWEN27_MTP_GAMMA)S.draft.v.GDEC_QWEN27_MTP_GAMMA="3";
+      if(!S.draft.v.GDEC_QWEN27_MTP)S.draft.v.GDEC_QWEN27_MTP="0";
+    }
+    // Model-file typing keeps focus. The inference page is rebuilt only when
+    // its visible backend-specific controls actually change.
+    if(S.tab==="i")renderPane();
+    renderTabs();renderSavebar();renderSide();renderHeader();
+  }
+}
+async function ensureModelBackend(){
+  if(S.draft?.wv==="gguf")return;
+  const path=eff(S.draft,"MODEL_FILE");
+  if(!path||S.ex[path]?.backend)return;
+  const results=await api("/api/check","POST",{paths:[path],model_path:path});
+  if(path!==eff(S.draft,"MODEL_FILE"))throw new Error(say("模型路径已变化，请重新保存。","Model path changed; save again."));
+  acceptFileChecks(results);
+}
 let checkTimer = null;
 function scheduleCheck(){
   clearTimeout(checkTimer);
@@ -725,8 +773,8 @@ function scheduleCheck(){
     const list = [...paths].filter(p => !(p in S.ex));
     if (!list.length){ refreshMarks(); return; }
     try{
-      const res = await api("/api/check", "POST", {paths:list});
-      for (const r of res) S.ex[r.path] = {exists:!!r.exists, is_dir:!!r.is_dir};
+      const res = await api("/api/check", "POST", {paths:list,model_path:eff(S.draft,"MODEL_FILE")});
+      acceptFileChecks(res);
     }catch(e){}
     refreshMarks();
   }, 350);
@@ -744,7 +792,7 @@ function renderSavebar(){
   bar.innerHTML = "";
   if (!S.draft) return;
   const dk = dirtyKeys(), nErr = Object.keys(validate(S.draft)).length;
-  if ((S.tab === "r" || S.tab === "o") && !dk.length){ bar.style.display = "none"; return; }
+  if ((S.tab === "r" || S.tab === "o" || S.tab === "h") && !dk.length){ bar.style.display = "none"; return; }
   bar.style.display = "";
   bar.className = "savebar" + (nErr ? " bad" : dk.length ? " dirty" : "");
   const hasM = dk.some(k => FMAP[k]?.tab === "m");
@@ -990,7 +1038,7 @@ async function reloadCfg(){
 async function reloadProfiles(){
   try{ S.prof = (await api("/api/profiles")).profiles || {}; }catch(e){ S.prof = {}; }
 }
-function resetDraft(){ S.base = draftFromCfg(); S.draft = clone(S.base); S.ex = {}; }
+function resetDraft(){ S.base = draftFromCfg(); S.draft = clone(S.base); S.ex = {}; syncPreview=null; syncResult=null; }
 function renderAll(){ renderSide(); renderTabs(); renderPane(); renderSavebar(); renderHeader(); scheduleCheck(); }
 
 function collectAll(){
@@ -1005,8 +1053,123 @@ function collectAll(){
 }
 function markRestartIfActive(){ if (ACTIVE.includes(S.svc.state)) LS.set("restart", "1"); }
 
+let syncPreview=null, syncResult=null, syncBusy=false, syncError="", syncSelected=new Set();
+function capacityOf(d){
+  const v={...(S.cfg?.defaults||{}),...(d?.v||{})};
+  for (const k of ["MAX_CONTEXT","PARALLEL","KV_POOL_TOKENS","KV_PAGED","KV_POOL_MODE"]) if(!v[k]) v[k]=S.cfg?.defaults?.[k]||({MAX_CONTEXT:"262144",PARALLEL:"1",KV_POOL_TOKENS:"0",KV_PAGED:"1",KV_POOL_MODE:"auto"}[k]);
+  const same=d?.wv!=="gguf" && v.MODEL_FILE===(S.cfg?.values?.MODEL_FILE||"");
+  const observed=S.ex?.[v.MODEL_FILE]?.backend;
+  const backend=d?.wv==="gguf"?"flash":observed|| (same&&S.cfg?.capacity?.backend?S.cfg.capacity.backend:/qwen3[.]8-27b/i.test(v.MODEL_FILE||"")?"qwen27":"flash");
+  return QwenoxCapacity.evaluate(v,backend);
+}
+function capacityError(code){
+  const messages={
+    q27_context:["27B HGN 的单请求上限为 256K。","27B HGN supports at most 256K per request."],
+    q27_parallel:["27B HGN 当前只支持一路并发。","27B HGN currently supports one request at a time."],
+    q27_chunk:["27B 预填充分段最大 512；0 表示默认值。","27B prefill chunks are limited to 512; 0 uses the default."],
+    q27_kv:["27B HGN 使用专用 KV，不使用分页共享池。","27B HGN uses dedicated KV, without a shared paged pool."],
+    paged_required:["多路并发需要开启分页 KV。","Concurrency requires paged KV."],
+    pool_limit:["足额 KV 池超过 512K：请降低上下文或并发数，或选择自定义共享池。","The full KV pool exceeds 512K. Reduce context/concurrency or choose a custom shared pool."]
+  };return (messages[code]||[code,code])[LANG==="zh"?0:1];
+}
+function coupleCapacity(){
+  const c=capacityOf(S.draft);
+  if(c.dense27){
+    Object.assign(S.draft.v,{PARALLEL:"1",KV_PAGED:"0",KV_POOL_TOKENS:"0",KV_POOL_MODE:"auto"});
+  }else if(c.automatic && Number.isFinite(c.required)){
+    S.draft.v.KV_POOL_TOKENS=String(S.draft.v.KV_PAGED==="1"?c.required:0);
+  }
+  const inp=document.querySelector('.frow[data-k="KV_POOL_TOKENS"] input');
+  if(inp && document.activeElement!==inp)inp.value=S.draft.v.KV_POOL_TOKENS;
+}
+function renderCapacitySummary(){
+  const host=$("#capacitySummary");if(!host)return;
+  const c=capacityOf(S.draft);
+  const signature=JSON.stringify([c,LANG,eff(S.draft,"GDEC_QWEN27_MTP"),isDirty(),Object.keys(validate(S.draft))]);
+  if(host.dataset.signature===signature)return;host.dataset.signature=signature;host.replaceChildren();
+  if(!Number.isFinite(c.required))return;
+  const nonpaged=eff(S.draft,"KV_PAGED")==="0";
+  host.append(el("strong",{text:c.dense27?
+    say(`${fmtK(c.context)} / 请求 · 单路 · 专用 KV`,`${fmtK(c.context)} per request · one slot · dedicated KV`):nonpaged?
+    say(`${fmtK(c.context)} / 请求 · ${c.parallel} 路 · 非分页 KV`,`${fmtK(c.context)} per request · ${c.parallel} slots · non-paged KV`):
+    say(`${fmtK(c.context)} / 请求 × ${c.parallel} 路 = ${fmtK(c.required)} 足额 KV`,`${fmtK(c.context)} per request × ${c.parallel} slots = ${fmtK(c.required)} full KV`)}));
+  host.append(el("p",{class:"fhelp",text:c.dense27?
+    say(`按当前配置，KV 约需 ${(c.context*(16+(eff(S.draft,"GDEC_QWEN27_MTP")==="1"?1:0))*2*1024*4/2**30).toFixed(1)} GiB；不含权重和工作区。`,`Configured KV allocation is about ${(c.context*(16+(eff(S.draft,"GDEC_QWEN27_MTP")==="1"?1:0))*2*1024*4/2**30).toFixed(1)} GiB, excluding weights and workspace.`):nonpaged?
+    say("非分页模式按单请求窗口分配 KV，不使用共享页池。","Non-paged KV is allocated per request, without a shared page pool."):
+    say(`当前池 ${fmtK(c.pool)}。上下文包含所有输入和输出；客户端容量需单独同步。`,`Current pool: ${fmtK(c.pool)}. Context includes all input and output; synchronize client limits separately.`)}));
+  for (const code of new Set(Object.values(c.errors))) host.append(el("p",{class:"sync-error",role:"alert",text:capacityError(code)}));
+  if(c.shared)host.append(el("p",{class:"capacity-warning",text:say("共享池小于各路满上下文之和。长请求可能排队，每路上限仍保持不变。","The shared pool cannot hold every slot at full length. Long requests may queue; the per-request limit is unchanged.")}));
+  host.append(el("button",{class:"btn ghost mini",text:say("保存并检查客户端容量","Save and check client limits"),disabled:syncBusy||Object.keys(validate(S.draft)).length>0,onclick:async()=>{if(isDirty()&&!(await saveDraft()))return;gotoTab("h");await previewHarness();}}));
+}
+function clientReason(c){
+  if(LANG!=="zh")return c.reason||"";
+  if(c.id==="cursor")return "暂不支持自动同步，请在 Cursor 内设置模型容量。";
+  if((c.reason||"").includes("address differs"))return "API 地址与当前方案不同，已跳过。";
+  if((c.reason||"").includes("not found"))return "未找到客户端配置。";
+  if((c.reason||"").includes("missing or ambiguous"))return "未找到唯一匹配的模型，请检查客户端模型设置。";
+  return "配置暂不可安全更新，请关闭客户端并检查模型设置后重试。";
+}
+function renderHarness(pane){
+  pane.append(el("h2",{text:say("同步客户端容量","Synchronize client limits")}));
+  pane.append(el("p",{class:"note",text:say("将当前已保存方案的上下文同步到已有的 Harness 模型条目。保留输出预算、默认模型、其他供应商和凭证；写入前自动备份。","Update the existing Harness entry for the saved model. Keep output budgets, defaults, other providers and credentials. Changes are backed up before writing.")}));
+  const values=S.cfg.values||{};
+  pane.append(el("p",{class:"sync-model",text:`${values.API_MODEL||"—"} · ${fmtK(Number(values.MAX_CONTEXT))} · http://127.0.0.1:${values.API_PORT}/v1`}));
+  if(isDirty())pane.append(el("p",{class:"capacity-warning",text:say("有未保存参数，请先保存，再检查客户端。","Save the pending settings before checking clients.")}));
+  if(LS.get("restart")==="1"&&ACTIVE.includes(S.svc.state))pane.append(el("p",{class:"capacity-warning",text:say("服务仍运行旧参数。请先重启以应用，再执行同步。","The service still uses previous settings. Restart to apply them before synchronizing.")}));
+  const check=el("button",{class:"btn ghost",text:syncBusy?say("正在处理…","Working…"):say("检查客户端","Check clients"),disabled:syncBusy||isDirty(),onclick:previewHarness});pane.append(check);
+  if(syncError)pane.append(el("p",{class:"sync-error",role:"alert",text:syncError}));
+  if(syncResult){
+    pane.append(el("p",{class:syncResult.ok?"sync-success":"sync-error",role:"status",text:syncResult.ok?say("同步完成。若客户端尚未刷新，请重新打开客户端。","Synchronization complete. Reopen any client that has not refreshed."):say("部分客户端未能更新。成功项已保留，请关闭失败的客户端后重新检查。","Some clients could not be updated. Successful changes remain; close affected clients and check again.")}));
+    for(const r of syncResult.results||[])pane.append(el("p",{text:r.name+" · "+(r.status==="updated"?say("已更新","Updated"):r.status==="current"?say("已一致","Current"):say("未更新","Not updated"))}));
+    if(syncResult.backup)pane.append(el("p",{class:"sync-backup",text:say("回滚备份：","Rollback backup: ")+syncResult.backup}));
+  }
+  if(!syncPreview){if(!syncBusy&&!syncResult)pane.append(el("p",{class:"fhelp",text:say("检查仅读取配置。下方将显示可同步的客户端和具体改动。","Checking is read-only. Available clients and exact changes will appear here.")}));return;}
+  const list=el("div",{class:"sync-clients"});pane.append(list);
+  const selected=syncSelected;
+  const apply=el("button",{class:"btn",disabled:true,onclick:()=>applyHarness([...selected])});
+  const updateButton=()=>{apply.disabled=syncBusy||!selected.size||isDirty();apply.textContent=say(`同步所选客户端（${selected.size}）`,`Synchronize selected clients (${selected.size})`);};
+  const labels={contextWindow:["上下文","Context"],context:["上下文","Context"],context_length:["上下文","Context"],"provider.context_length":["默认模型上下文","Default model context"],context_window:["上下文","Context"],maxInputTokens:["输入上限","Input limit"],max_input_tokens:["输入上限","Input limit"],max_prompt_tokens:["输入上限","Input limit"],maxTokens:["输出上限","Output limit"],output:["输出上限","Output limit"],maxOutputTokens:["输出上限","Output limit"],max_output_tokens:["输出上限","Output limit"],max_tokens:["输出上限","Output limit"],"maxOutputTokens.max":["输出上限","Output limit"],name:["显示名称","Display name"],display_name:["显示名称","Display name"]};
+  for(const c of syncPreview.clients){
+    const ready=c.available&&c.changes.length>0;
+    const checkbox=el("input",{type:"checkbox",checked:ready&&selected.has(c.id),disabled:!ready||syncBusy,"aria-label":say("同步 ","Synchronize ")+c.name,onchange:e=>{e.target.checked?selected.add(c.id):selected.delete(c.id);updateButton();}});
+    const details=el("div",{class:"sync-details"});
+    const row=el("section",{class:"sync-client"},[el("label",{class:"sync-choice"},[checkbox,el("strong",{text:c.name})]),details]);list.append(row);
+    if(!c.available)details.append(el("p",{class:"fhelp",text:clientReason(c)}));
+    else if(!c.changes.length)details.append(el("p",{class:"fhelp",text:say("容量已一致，无需修改。","Limits already match; no change needed.")}));
+    else for(const change of c.changes){const label=labels[change.field]?.[LANG==="zh"?0:1]||change.field;details.append(el("p",{text:`${label}：${change.before} → ${change.after}`}));}
+  }
+  updateButton();pane.append(el("div",{class:"sync-actions"},apply));
+}
+function syncMessage(message){
+  if(LANG!=="zh")return message;
+  if(message.startsWith("Client configuration changed; preview again:"))return "客户端配置已变化，请重新检查："+message.split(":").slice(1).join(":");
+  const messages={
+    "Saved configuration changed; preview again":"方案参数已变化，请重新检查客户端。",
+    "Restart to apply the saved model and context before synchronizing clients":"请先重启模型以应用已保存的参数，再同步客户端。",
+    "Harness sync helper is missing; reinstall the complete launcher update":"缺少客户端同步组件，请重新安装完整的启动器更新。",
+    "Harness sync timed out; inspect backups and preview again":"同步超时，请核对备份并重新检查客户端状态。",
+    "Another synchronization is in progress":"另一项同步正在进行，请稍后重试。",
+    "Harness synchronization requires a loopback-only launcher":"客户端同步仅在启动器绑定本机回环地址时可用。",
+    "Harness synchronization requires a local API":"客户端同步目前只支持本机 API。"
+  };return messages[message]||message;
+}
+async function previewHarness(){
+  if(syncBusy||isDirty())return;syncBusy=true;syncError="";syncResult=null;syncPreview=null;renderPane();
+  try{syncPreview=await api("/api/harness/preview","POST",{});syncSelected=new Set(syncPreview.clients.filter(c=>c.available&&c.changes.length).map(c=>c.id));}catch(e){syncError=syncMessage(e.message);}
+  finally{syncBusy=false;if(S.tab==="h")renderPane();}
+}
+async function applyHarness(clients){
+  if(syncBusy||!syncPreview||!clients.length||isDirty())return;
+  const desired=syncPreview.desired,fingerprints=Object.fromEntries(syncPreview.clients.filter(c=>clients.includes(c.id)).map(c=>[c.id,c.fingerprint]));
+  syncBusy=true;syncError="";renderPane();
+  try{syncResult=await api("/api/harness/apply","POST",{desired,clients,fingerprints});syncPreview=null;}
+  catch(e){syncError=syncMessage(e.message);syncPreview=null;}
+  finally{syncBusy=false;if(S.tab==="h")renderPane();}
+}
+
 // 把草稿写进 service.conf；target 非空时再用规范化后的配置覆盖该方案
 async function commit(target){
+  await ensureModelBackend();
   await api("/api/config", "POST", {values:collectAll(), weights_ver:S.draft.wv});
   await reloadCfg();
   if (target){
@@ -1020,6 +1183,7 @@ async function commit(target){
 
 async function saveDraft(){
   if (!isDirty()) return true;
+  try{await ensureModelBackend();}catch(e){toast(e.message,true);return false;}
   if (Object.keys(validate(S.draft)).length){ toast(t("m_fixfirst"), true); return false; }
   try{
     const target = S.sel;

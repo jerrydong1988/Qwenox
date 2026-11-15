@@ -36,7 +36,8 @@ def main():
                'MAX_CONTEXT':'8192','PARALLEL':'2','KV_PAGED':'1','KV_POOL_TOKENS':'16384',
                'GDEC_GR_COMBINE_SIG':'1','GDEC_AXPY_SG_OUT':'1','GDEC_LT_BUCKET':'1','GDEC_V2_HT_DEQ_EXACT':'1',
                'GDEC_SPEC_PRECISION':'aligned','GDEC_MTP_BRANCH_STRIDED':'1','V2_DENSE_BACKEND':'upstream'}
-        q27={'weights_ver':'v1','API_MODEL':'q27-test','MODEL_FILE':'C:/test/q27.hgn','MAX_CONTEXT':'8192',
+        q27file=root/'different-name.hgn';q27file.write_bytes(b'HGN1'+b'\0'*36+b'Qwen3.8-27B-p1-d2'.ljust(64,b'\0'))
+        q27={'weights_ver':'v1','API_MODEL':'q27-test','MODEL_FILE':str(q27file),'MAX_CONTEXT':'8192',
              'PARALLEL':'1','KV_PAGED':'0','KV_POOL_TOKENS':'0','GDEC_QWEN27_MTP':'1',
              'GDEC_QWEN27_MTP_GAMMA':'3','GDEC_QWEN27_PREFILL_MODE':'compensated'}
         gguf={'weights_ver':'gguf','API_MODEL':'gguf-test','GGUF_FILE':'C:/test/main.gguf','GGUF_MTP_FILE':'',
@@ -46,12 +47,19 @@ def main():
         (root/'service.conf').write_text('\n'.join(k+'="'+v+'"' for k,v in conf.items())+'\n# start_win: weights=v2\n')
         env={k:v for k,v in os.environ.items() if not k.startswith(('GDEC_','QWENOX_'))}
         with (root/'test.log').open('w+') as log:
-            child=subprocess.Popen([exe,'--root',str(root),'--no-browser','--host','127.0.0.1','--port',str(port)],env=env,stdout=log,stderr=log,creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
+            child=subprocess.Popen([exe,'--root',str(root),'--no-browser','--no-tray','--host','127.0.0.1','--port',str(port)],env=env,stdout=log,stderr=log,creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
             try:
                 def ready():
                     try:return request('/api/config')[0]==200
                     except OSError:return False
                 wait_for(ready,'web launcher',timeout=10)
+                before=(root/'service.conf').read_bytes()
+                code,probe=request('/api/check',{'paths':[str(q27file)],'model_path':str(q27file)})
+                check(code==200 and probe[0]['backend']=='qwen27','unsaved arbitrary filename header detection')
+                check((root/'service.conf').read_bytes()==before,'model header probe is read only')
+                false_prefix=root/'false-prefix.hgn';false_prefix.write_bytes(b'HGN1'+b'\0'*36+b'Qwen3.8-270'.ljust(64,b'\0'))
+                code,probe=request('/api/check',{'paths':[str(false_prefix)],'model_path':str(false_prefix)})
+                check(code==200 and probe[0]['backend']=='flash','header family prefix is exact')
                 for name,data in [('Flash',flash),('27B',q27),('GGUF',gguf),('Flash',flash)]:
                     values={k:v for k,v in data.items() if k!='weights_ver'}
                     code,_=request('/api/config',{'values':values,'weights_ver':data['weights_ver'],'replace_profile':True})
@@ -61,13 +69,31 @@ def main():
                     check(all(v[k]==x for k,x in values.items()),'all policy fields '+name)
                     if name=='27B':check(v.get('GDEC_SPEC_PRECISION','')=='' and v.get('V2_DENSE_BACKEND','')=='','stale Flash flags cleared')
                     if name=='GGUF':check(v.get('GDEC_QWEN27_MTP','')=='','stale 27B flag cleared')
-                    code,j=request('/api/profiles',{'name':name+' 中文','data':data});check(code==200 and j['profiles'][name+' 中文']==data,'profile roundtrip '+name)
+                    code,j=request('/api/profiles',{'name':name+' 中文','data':data});check(code==200 and all(j['profiles'][name+' 中文'].get(k)==v for k,v in data.items()) and j['profiles'][name+' 中文']['KV_POOL_MODE']=='auto','profile roundtrip '+name)
                     code,j=request('/api/profiles/delete',{'name':name+' 中文'});check(code==200 and name+' 中文' not in j['profiles'],'profile deletion '+name)
-                for key,value in [('GDEC_QWEN27_MTP_GAMMA','99'),('GDEC_QWEN27_PREFILL_MODE','bad'),('GDEC_GR_COMBINE_SIG','bad'),('API_PORT',str(ep)),('API_MODEL','bad\nvalue'),('MODEL_FILE','$(bad)')]:
+                for key,value in [('GDEC_QWEN27_MTP_GAMMA','4'),('GDEC_QWEN27_MTP_GAMMA','99'),('GDEC_QWEN27_PREFILL_MODE','bad'),('GDEC_GR_COMBINE_SIG','bad'),('API_PORT',str(ep)),('API_MODEL','bad\nvalue'),('MODEL_FILE','$(bad)')]:
                     before=(root/'service.conf').read_bytes()
                     code,_=request('/api/config',{'values':{key:value}})
                     check(code==400,'reject invalid '+key);check((root/'service.conf').read_bytes()==before,'preserve invalid '+key)
-                for path in ['/api/config','/api/start','/api/stop','/api/profiles/delete']:
+                # Capacity policy is enforced by the server, independently of UI.
+                code,_=request('/api/config',{'values':{'MAX_CONTEXT':'262144','PARALLEL':'2','KV_POOL_MODE':'auto','KV_POOL_TOKENS':'0'}})
+                check(code==200 and request('/api/config')[1]['values']['KV_POOL_TOKENS']=='524288','auto full pool')
+                before=(root/'service.conf').read_bytes()
+                code,_=request('/api/config',{'values':{'PARALLEL':'3'}})
+                check(code==400 and (root/'service.conf').read_bytes()==before,'reject oversubscribed automatic pool')
+                code,_=request('/api/config',{'values':{'KV_POOL_MODE':'shared','KV_POOL_TOKENS':'262144'}})
+                check(code==200 and request('/api/config')[1]['values']['KV_POOL_TOKENS']=='262144','explicit shared pool')
+                code,_=request('/api/config',{'values':{k:v for k,v in q27.items() if k!='weights_ver'},'weights_ver':'v1','replace_profile':True})
+                check(code==200,'Qwen27 header detection')
+                for values in [{'PARALLEL':'2','KV_PAGED':'1'},{'MAX_CONTEXT':'524288'},{'KV_PAGED':'1'},{'KV_POOL_TOKENS':'8192'},{'PREFILL_CHUNK':'1024'}]:
+                    before=(root/'service.conf').read_bytes();code,_=request('/api/config',{'values':values})
+                    check(code==400 and (root/'service.conf').read_bytes()==before,'reject unsupported Qwen27 capacity '+str(values))
+                code,_=request('/api/profiles',{'name':'invalid','data':q27|{'PARALLEL':'2','KV_PAGED':'1'}})
+                check(code==400,'reject invalid saved profile')
+                code,_=request('/api/harness/apply',{'desired':{'model':'stale'},'clients':[],'fingerprints':{}})
+                check(code==409,'reject stale sync preview')
+                request('/api/config',{'values':{k:v for k,v in flash.items() if k!='weights_ver'},'weights_ver':'v2','replace_profile':True})
+                for path in ['/api/config','/api/start','/api/stop','/api/profiles/delete','/api/harness/preview','/api/harness/apply']:
                     code,_=request(path,{},origin='https://example.invalid');check(code==403,'reject cross-origin '+path)
                 # Missing native supervisor produces an observable failure, not an orphan.
                 code,_=request('/api/start',{});check(code==200,'start accepted asynchronously')

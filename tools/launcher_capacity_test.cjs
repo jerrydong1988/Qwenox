@@ -1,0 +1,16 @@
+const assert=require('node:assert/strict');
+const {evaluate}=require('../src/launcher_static/capacity.js');
+const flash={MAX_CONTEXT:'262144',PARALLEL:'2',KV_PAGED:'1',KV_POOL_TOKENS:'0',KV_POOL_MODE:'auto'};
+assert.equal(evaluate(flash,'flash').pool,524288);
+assert.equal(evaluate({...flash,PARALLEL:'3'},'flash').errors.KV_POOL_TOKENS,'pool_limit');
+assert.equal(evaluate({...flash,KV_POOL_MODE:'shared',KV_POOL_TOKENS:'262144'},'flash').shared,true);
+assert.equal(evaluate({...flash,MAX_CONTEXT:'8192'},'flash').pool,16384);
+assert.equal(evaluate({...flash,KV_PAGED:'0'},'flash').errors.PARALLEL,'paged_required');
+const q27={...flash,PARALLEL:'1',KV_PAGED:'0'};
+assert.equal(evaluate(q27,'qwen27').valid,true);
+assert.equal(evaluate({...q27,PARALLEL:'2'},'qwen27').errors.PARALLEL,'q27_parallel');
+assert.equal(evaluate({...q27,MAX_CONTEXT:'524288'},'qwen27').errors.MAX_CONTEXT,'q27_context');
+assert.equal(evaluate({...q27,KV_POOL_TOKENS:'262144'},'qwen27').errors.KV_POOL_TOKENS,'q27_kv');
+assert.equal(evaluate({...flash,MAX_CONTEXT:'invalid'},'flash').valid,false);
+assert.equal(evaluate({...q27,PREFILL_CHUNK:'1024'},'qwen27').errors.PREFILL_CHUNK,'q27_chunk');
+console.log('PASS capacity policy scenarios');
