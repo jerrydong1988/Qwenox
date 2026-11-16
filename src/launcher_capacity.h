@@ -42,11 +42,9 @@ inline Policy evaluate(const svcconf::Conf& c, const std::string& model_path) {
     if (p.dense27) {
         long chunk=0; integer("PREFILL_CHUNK", "0", &chunk);
         if (p.context > 262144) p.error = "27B HGN supports at most 256K (262144) tokens per request";
-        else if (p.parallel != 1) p.error = "27B HGN supports one concurrent request; set PARALLEL=1";
-        else if (p.paged != 0 || p.pool != 0) p.error = "27B HGN uses dedicated KV; set KV_PAGED=0 and KV_POOL_TOKENS=0";
         else if (chunk < 0 || chunk > 512) p.error = "27B HGN prefill chunk must be 0 (default) or 1..512";
-        p.pool = 0;
-    } else {
+    }
+    {
         if (p.parallel > 1 && !p.paged) p.error = "Concurrency requires paged KV";
         if (p.paged) p.pool = p.automatic ? p.required : std::max(p.context, p.pool);
         else p.pool = 0;

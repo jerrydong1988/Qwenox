@@ -598,7 +598,6 @@ function renderPane(){
     let g = null;
     for (const f of FIELDS){
       if (f.tab !== S.tab || !fieldVisible(f, S.draft.wv)) continue;
-      if(capacityOf(S.draft).dense27 && ["KV_PAGED","KV_POOL_MODE","KV_POOL_TOKENS"].includes(f.k)) continue;
       if(eff(S.draft,"KV_PAGED")==="0" && ["KV_POOL_MODE","KV_POOL_TOKENS"].includes(f.k)) continue;
       if (f.grp !== g){ g = f.grp; pane.append(el("h3", {text:GROUPS[g][LANG === "zh" ? 0 : 1]})); }
       if(capacityOf(S.draft).dense27 && ["GDEC_QWEN27_MTP","GDEC_QWEN27_MTP_GAMMA","GDEC_QWEN27_DFLASH","GDEC_QWEN27_DFLASH_GAMMA"].includes(f.k)){
@@ -651,7 +650,7 @@ function mkRow(f){
   const k = f.k, d = S.draft;
   const capacity=capacityOf(d);
   const unsupported=QwenoxModelSupport.unsupported(capacity.dense27,k);
-  const env = isEnv(k) || unsupported || (capacity.dense27 && ["PARALLEL","KV_PAGED","KV_POOL_TOKENS","KV_POOL_MODE"].includes(k)) || (k==="KV_POOL_TOKENS" && capacity.automatic);
+  const env = isEnv(k) || unsupported || (k==="KV_POOL_TOKENS" && capacity.automatic);
   const line = el("div", {class:"fline"});
   const ctl = el("div", {class:"fctl"}, line);
   const row = el("div", {class:"frow", "data-k":k}, [
@@ -671,7 +670,7 @@ function mkRow(f){
     line.append(s);
   } else if (f.type === "par"){
     const seg = el("div", {class:"seg"});
-    for (let i = 1; i <= (capacity.dense27 ? 1 : 8); i++)
+    for (let i = 1; i <= 8; i++)
       seg.append(el("button", {class: String(i) === d.v[k] ? "on" : "", text:i, disabled:env, onclick:() => {
         seg.querySelectorAll("button").forEach(b => b.classList.toggle("on", b.textContent === String(i)));
         setVal(k, String(i)); }}));
@@ -728,7 +727,7 @@ function mkRow(f){
   const help = unsupported && k==="MAX_IMAGES" ? say("当前 27B HGN 后端不支持图片输入；保留此设置供支持视觉的方案使用。","The current 27B HGN backend does not accept images. This value is retained for vision-capable profiles.") :
     unsupported && k==="VISION_FILE" ? say("当前 27B HGN 后端仅支持文本，不能使用 Flash-Next 的视觉塔。已保存的路径保持不变。","The current 27B HGN backend is text-only; Flash-Next vision weights are not compatible. Saved paths are preserved.") :
     unsupported && k==="MTP_FILE" ? say("此 27B HGN 已内置 MTP 和 DFlash2，不接收外挂草稿。内置状态见上方；MTP 开关在「推理设置」。","This 27B HGN contains MTP and DFlash2 and does not accept a draft sidecar. See their status above; the embedded MTP switch is in Inference settings.") :
-    capacity.dense27 && k==="PARALLEL" ? say("当前 27B 后端只支持一路推理。","The current 27B backend supports one inference slot.") :
+    capacity.dense27 && k==="PARALLEL" ? say("多个请求按预填充分块和生成轮次交替推进；增加并发不保证总速度提升。","Requests interleave prefill chunks and decode rounds; more slots do not guarantee higher throughput.") :
     capacity.dense27 && k==="PREFILL_CHUNK" ? say("0 = 默认 512；最大 512。","0 = default 512; maximum 512.") :
     k==="MAX_CONTEXT" ? say("所有输入与输出的合计上限；并发总容量由 KV 池单独管理。","Combined input and output limit. The KV pool separately manages total concurrent capacity.") : L(f, "help");
   if (help) ctl.append(el("div", {class:"fhelp", id:"help-"+k, text:help}));
@@ -1146,18 +1145,14 @@ function capacityOf(d){
 function capacityError(code){
   const messages={
     q27_context:["27B HGN 的单请求上限为 256K。","27B HGN supports at most 256K per request."],
-    q27_parallel:["27B HGN 当前只支持一路并发。","27B HGN currently supports one request at a time."],
     q27_chunk:["27B 预填充分段最大 512；0 表示默认值。","27B prefill chunks are limited to 512; 0 uses the default."],
-    q27_kv:["27B HGN 使用专用 KV，不使用分页共享池。","27B HGN uses dedicated KV, without a shared paged pool."],
     paged_required:["多路并发需要开启分页 KV。","Concurrency requires paged KV."],
     pool_limit:["足额 KV 池超过 512K：请降低上下文或并发数，或选择自定义共享池。","The full KV pool exceeds 512K. Reduce context/concurrency or choose a custom shared pool."]
   };return (messages[code]||[code,code])[LANG==="zh"?0:1];
 }
 function coupleCapacity(){
   const c=capacityOf(S.draft);
-  if(c.dense27){
-    Object.assign(S.draft.v,{PARALLEL:"1",KV_PAGED:"0",KV_POOL_TOKENS:"0",KV_POOL_MODE:"auto"});
-  }else if(c.automatic && Number.isFinite(c.required)){
+  if(c.automatic && Number.isFinite(c.required)){
     S.draft.v.KV_POOL_TOKENS=String(S.draft.v.KV_PAGED==="1"?c.required:0);
   }
   const inp=document.querySelector('.frow[data-k="KV_POOL_TOKENS"] input');
@@ -1171,12 +1166,12 @@ function renderCapacitySummary(){
   if(host.dataset.signature===signature)return;host.dataset.signature=signature;host.replaceChildren();
   if(!Number.isFinite(c.required))return;
   const nonpaged=eff(S.draft,"KV_PAGED")==="0";
-  host.append(el("strong",{text:c.dense27?
-    say(`${fmtK(c.context)} / 请求 · 单路 · 专用 KV`,`${fmtK(c.context)} per request · one slot · dedicated KV`):nonpaged?
+  host.append(el("strong",{text:nonpaged?
     say(`${fmtK(c.context)} / 请求 · ${c.parallel} 路 · 非分页 KV`,`${fmtK(c.context)} per request · ${c.parallel} slots · non-paged KV`):
+    c.shared?say(`${fmtK(c.context)} / 请求 · ${c.parallel} 路 · 共享 KV ${fmtK(c.pool)}`,`${fmtK(c.context)} per request · ${c.parallel} slots · ${fmtK(c.pool)} shared KV`):
     say(`${fmtK(c.context)} / 请求 × ${c.parallel} 路 = ${fmtK(c.required)} 足额 KV`,`${fmtK(c.context)} per request × ${c.parallel} slots = ${fmtK(c.required)} full KV`)}));
   host.append(el("p",{class:"fhelp",text:c.dense27?
-    say(`主模型 KV 约需 ${(c.context*(16+(draftMode==="MTP"?1:0))*2*1024*4/2**30).toFixed(1)} GiB；不含权重、DFlash2 草稿 KV 和工作区。`,`Main-model KV allocation is about ${(c.context*(16+(draftMode==="MTP"?1:0))*2*1024*4/2**30).toFixed(1)} GiB, excluding weights, DFlash2 draft KV and workspace.`):nonpaged?
+    say(`当前 KV 容量 ${fmtK(nonpaged?c.context:c.pool)}，主模型及草稿 KV 约需 ${((nonpaged?c.context:c.pool)*(16+(draftMode==="MTP"?1:draftMode==="DFlash2"?5:0))*2*1024*4/2**30).toFixed(1)} GiB；另需权重、每路状态、草稿保护页与工作区。`,`Current KV capacity: ${fmtK(nonpaged?c.context:c.pool)}; target and draft KV need about ${((nonpaged?c.context:c.pool)*(16+(draftMode==="MTP"?1:draftMode==="DFlash2"?5:0))*2*1024*4/2**30).toFixed(1)} GiB, plus weights, per-slot states, draft guard pages and workspace.`):nonpaged?
     say("非分页模式按单请求窗口分配 KV，不使用共享页池。","Non-paged KV is allocated per request, without a shared page pool."):
     say(`当前池 ${fmtK(c.pool)}。上下文包含所有输入和输出；客户端容量需单独同步。`,`Current pool: ${fmtK(c.pool)}. Context includes all input and output; synchronize client limits separately.`)}));
   for (const code of new Set(Object.values(c.errors))) host.append(el("p",{class:"sync-error",role:"alert",text:capacityError(code)}));

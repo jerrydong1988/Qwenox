@@ -8,13 +8,10 @@
     if(!Number.isFinite(context)||!Number.isFinite(parallel)||!Number.isFinite(raw))return {valid:false,errors};
     let pool=paged?(automatic?required:Math.max(context,raw)):0;
     if(dense27){
-      pool=0;
       if(context>262144)errors.MAX_CONTEXT="q27_context";
-      if(parallel!==1)errors.PARALLEL="q27_parallel";
-      if(paged)errors.KV_PAGED="q27_kv";
-      if(raw!==0)errors.KV_POOL_TOKENS="q27_kv";
       if(v.PREFILL_CHUNK!==undefined && (!Number.isFinite(num("PREFILL_CHUNK")) || num("PREFILL_CHUNK")>512))errors.PREFILL_CHUNK="q27_chunk";
-    } else {
+    }
+    {
       if(parallel>1&&!paged)errors.PARALLEL="paged_required";
       if(Math.max(context,pool)>524288)errors.KV_POOL_TOKENS="pool_limit";
     }

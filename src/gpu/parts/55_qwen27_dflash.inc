@@ -16,23 +16,23 @@ __global__ void df_conv(const float* x,const float* dynamic,const float* base,fl
   float y=0;for(int j=0;j<2&&j<=t;++j)y=fmaf(x[size_t(t-j)*hidden+c],base[(side*2+j)*hidden+c]+dynamic[t*1280+(side*2+j)*320+c/16],y);
   out[size_t(t)*hidden+c]=y;
 }
-__global__ void df_qk(const float* x,const float* weight,float* out,int start){
+__global__ void df_qk(const float* x,const float* weight,float* out,int start,const int* ptab=nullptr,bool cache=false){
   int h=blockIdx.x,t=blockIdx.y,i=threadIdx.x,heads=gridDim.x;
   size_t offset=(size_t(t)*heads+h)*128;__shared__ float sum[128],v[128];
   float a=x[offset+i];sum[i]=a*a;__syncthreads();
   for(int d=64;d;d>>=1){if(i<d)sum[i]+=sum[i+d];__syncthreads();}
   v[i]=a*rsqrtf(sum[0]/128+1e-6f)*weight[i];__syncthreads();
   double angle=double(start+t)*pow(1e7,-double(i%64)/64);
-  out[offset+i]=v[i]*float(cos(angle))+(i<64?-v[i+64]:v[i-64])*float(sin(angle));
+  out[(cache?(size_t(kv_phys(start+t,ptab))*heads+h)*128:offset)+i]=v[i]*float(cos(angle))+(i<64?-v[i+64]:v[i-64])*float(sin(angle));
 }
-__global__ void df_scores(const float* q,const float* k,float* scores,int pos,int count){
+__global__ void df_scores(const float* q,const float* k,float* scores,int pos,int count,const int* ptab=nullptr){
   int lane=threadIdx.x&31,t=blockIdx.x*4+threadIdx.x/32,h=blockIdx.y,p=blockIdx.z;
   int begin=max(0,pos+p-2047),end=pos+count;if(t>=end-begin)return;t+=begin;
-  float s=0;for(int i=lane;i<128;i+=32)s=fmaf(q[(p*32+h)*128+i],k[size_t(t)*1024+(h/4)*128+i],s);
+  float s=0;for(int i=lane;i<128;i+=32)s=fmaf(q[(p*32+h)*128+i],k[size_t(kv_phys(t,ptab))*1024+(h/4)*128+i],s);
   for(int d=16;d;d>>=1)s+=__shfl_down(s,d,32);
   if(lane==0)scores[(p*32+h)*2056+t-begin]=s*0.08838834764831844f;
 }
-__global__ void df_attention(const float* scores,const float* values,float* out,int pos,int count){
+__global__ void df_attention(const float* scores,const float* values,float* out,int pos,int count,const int* ptab=nullptr){
   int h=blockIdx.x,p=blockIdx.y,i=threadIdx.x,begin=max(0,pos+p-2047),len=pos+count-begin;
   __shared__ float reduction[128],prob[2056];const float* s=scores+(p*32+h)*2056;
   float m=-INFINITY;for(int t=i;t<len;t+=128)m=fmaxf(m,s[t]);
@@ -40,7 +40,7 @@ __global__ void df_attention(const float* scores,const float* values,float* out,
   m=reduction[0];__syncthreads();float den=0;
   for(int t=i;t<len;t+=128){float a=expf(s[t]-m);prob[t]=a;den+=a;}
   reduction[i]=den;__syncthreads();for(int d=64;d;d>>=1){if(i<d)reduction[i]+=reduction[i+d];__syncthreads();}
-  float inv=1/reduction[0],v=0;for(int t=0;t<len;++t)v=fmaf(prob[t]*inv,values[size_t(begin+t)*1024+(h/4)*128+i],v);
+  float inv=1/reduction[0],v=0;for(int t=0;t<len;++t)v=fmaf(prob[t]*inv,values[size_t(kv_phys(begin+t,ptab))*1024+(h/4)*128+i],v);
   out[(p*32+h)*128+i]=v;
 }
 
@@ -51,19 +51,19 @@ struct Dflash {
   Matrix embeddings,head,fc,selector;
   Layer layers[5];Matrix conv_proj[5][2];float* conv_base[5][2];
   float *hidden_norm,*final_norm,*joined,*ctx,*ctxnorm,*x,*n,*tmp,*cv,*dynamic,*qraw,*q,*k,*v,*attn,*fg,*fu,*logits,*gate,*scores;
-  int* tokens;int capacity;
+  int* tokens;int capacity;const int* page_table;
   const hgn::Tensor *predecessor,*successor;
   std::vector<int> mapping;
-  Dflash(const hgn::Checkpoint& ck,Matrix emb,Matrix full_head,int maxctx,bool full_vocab):embeddings(emb),capacity(maxctx){
+  Dflash(SharedWeights& weights,Matrix emb,Matrix full_head,int maxctx,bool full_vocab,KvPool* pool=nullptr,const int* ptab=nullptr):embeddings(emb),capacity(maxctx),page_table(ptab){
+    auto& ck=weights.ck;
     const auto& config=ck.at("drafter.config");
     const int32_t expected[21]={1,5,5120,17408,128,32,8,8,2,16,256,16,248070,2048,0,5,5,19,33,47,61};
     if(config.dtype!=3||config.qparam||config.ndims!=1||config.dims[0]!=21||config.data_size!=sizeof expected||memcmp(config.data,expected,sizeof expected))throw std::runtime_error("unsupported Qwen27 DFlash2 config");
     const auto& cf=ck.at("drafter.config_f32");const float expected_f[2]={1e7f,1e-6f};
     if(cf.dtype!=1||cf.qparam||cf.ndims!=1||cf.dims[0]!=2||cf.data_size!=8||memcmp(cf.data,expected_f,8))throw std::runtime_error("unsupported DFlash2 float config");
-    auto mat=[&](const std::string& name,int r,int c){const auto& t=required(ck,name,{uint64_t(r),uint64_t(c)});
-      if(t.dtype!=0&&!(t.dtype==5&&t.qparam==1))throw std::runtime_error("unsupported DFlash2 matrix recipe");
-      auto* p=memory.get<uint8_t>(t.data_size);check(hipMemcpy(p,t.data,t.data_size,hipMemcpyHostToDevice));return Matrix{p,t.dtype==5?51:0,r,c,false};};
-    auto vec=[&](const std::string& name,std::initializer_list<uint64_t> dims){auto a=dequant(required(ck,name,dims));auto* p=memory.get<float>(a.size());check(hipMemcpy(p,a.data(),a.size()*4,hipMemcpyHostToDevice));return p;};
+    auto mat=[&](const std::string& name,int r,int c){
+      auto m=weights.matrix(name,r,c);if(m.dtype!=0&&m.dtype!=51)throw std::runtime_error("unsupported DFlash2 matrix recipe");return m;};
+    auto vec=[&](const std::string& name,std::initializer_list<uint64_t> dims){return weights.vector(name,dims);};
     fc=mat("drafter.fc.weight",hidden,hidden*5);if(!full_vocab)head=mat("draft_lm_head.weight",draft_vocab,hidden);
     selector=mat("drafter.candidate_selector.hidden_projection.weight",256,hidden);
     predecessor=&required(ck,"drafter.candidate_selector.predecessor_codebook",{vocab,256});
@@ -80,7 +80,7 @@ struct Dflash {
       w.qnorm=vec(p+"self_attn.q_norm.weight",{128});w.knorm=vec(p+"self_attn.k_norm.weight",{128});
       w.gate=mat(p+"mlp.gate_proj.weight",intermediate,hidden);w.up=mat(p+"mlp.up_proj.weight",intermediate,hidden);w.down=mat(p+"mlp.down_proj.weight",hidden,intermediate);
       for(int side=0;side<2;++side){std::string c=p+(side?"mlp_conv.":"attention_conv.");conv_proj[l][side]=mat(c+"kernel_projection.weight",1280,hidden);conv_base[l][side]=vec(c+"base_kernel",{2,2,hidden});}
-      w.keys=memory.get<float>(size_t(maxctx+8)*1024);w.values=memory.get<float>(size_t(maxctx+8)*1024);
+      w.keys=pool?pool->keys[16+l]:memory.get<float>(size_t(maxctx+8)*1024);w.values=pool?pool->values[16+l]:memory.get<float>(size_t(maxctx+8)*1024);
     }
     joined=memory.get<float>(512*hidden*5);ctx=memory.get<float>(512*hidden);ctxnorm=memory.get<float>(512*hidden);
     x=memory.get<float>(8*hidden);n=memory.get<float>(8*hidden);tmp=memory.get<float>(8*hidden);cv=memory.get<float>(8*hidden);
@@ -106,8 +106,8 @@ struct Dflash {
     if(count<1||count>512||pos<0||pos+count>capacity)throw std::runtime_error("DFlash2 sync bounds");
     mm(fc,joined,ctx,count);df_norm<<<count,256>>>(ctx,hidden_norm,ctxnorm,hidden);
     for(auto& w:layers){mm(w.k,ctxnorm,k,count);mm(w.v,ctxnorm,v,count);
-      df_qk<<<dim3(8,count),128>>>(k,w.knorm,w.keys+size_t(pos)*1024,pos);
-      check(hipMemcpyAsync(w.values+size_t(pos)*1024,v,size_t(count)*4096,hipMemcpyDeviceToDevice));}
+      df_qk<<<dim3(8,count),128>>>(k,w.knorm,w.keys,pos,page_table,true);
+      cache_rows<<<(count*1024+255)/256,256>>>(v,w.values,pos,count,page_table);}
   }
   template<class Dump> std::vector<int> propose(int anchor,int pos,int gamma,Dump dump){
     if(anchor<0||anchor>=vocab||pos<1||pos>capacity||gamma<1||gamma>7)throw std::runtime_error("DFlash2 proposal bounds");
@@ -118,10 +118,10 @@ struct Dflash {
       df_norm<<<count,256>>>(x,w.norm,n,hidden);mm(conv_proj[l][0],n,dynamic,count);
       df_conv<<<dim3(20,count),256>>>(n,dynamic,conv_base[l][0],cv,0);
       mm(w.q,cv,qraw,count);mm(w.k,cv,k,count);mm(w.v,cv,v,count);
-      df_qk<<<dim3(32,count),128>>>(qraw,w.qnorm,q,pos);df_qk<<<dim3(8,count),128>>>(k,w.knorm,w.keys+size_t(pos)*1024,pos);
-      check(hipMemcpyAsync(w.values+size_t(pos)*1024,v,size_t(count)*4096,hipMemcpyDeviceToDevice));
-      df_scores<<<dim3((std::min(pos,2047)+count+3)/4,32,count),128>>>(q,w.keys,scores,pos,count);
-      df_attention<<<dim3(32,count),128>>>(scores,w.values,attn,pos,count);
+      df_qk<<<dim3(32,count),128>>>(qraw,w.qnorm,q,pos);df_qk<<<dim3(8,count),128>>>(k,w.knorm,w.keys,pos,page_table,true);
+      cache_rows<<<(count*1024+255)/256,256>>>(v,w.values,pos,count,page_table);
+      df_scores<<<dim3((std::min(pos,2047)+count+3)/4,32,count),128>>>(q,w.keys,scores,pos,count,page_table);
+      df_attention<<<dim3(32,count),128>>>(scores,w.values,attn,pos,count,page_table);
       mm(w.out,attn,tmp,count);df_conv<<<dim3(20,count),256>>>(tmp,dynamic,conv_base[l][0],n,1);add_residual<<<20*count,256>>>(x,n,count*hidden);
       df_norm<<<count,256>>>(x,w.post,n,hidden);mm(conv_proj[l][1],n,dynamic,count);
       df_conv<<<dim3(20,count),256>>>(n,dynamic,conv_base[l][1],cv,0);

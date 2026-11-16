@@ -4,6 +4,7 @@
 #include <hip/hip_runtime.h>
 #include <cstdint>
 namespace qwen27_attention {
+__device__ __forceinline__ int physical(int pos,const int* ptab){return ptab?(ptab[pos>>8]<<8)|(pos&255):pos;}
 using B16 = __attribute__((ext_vector_type(16))) short;
 using F8 = __attribute__((ext_vector_type(8))) float;
 __device__ __forceinline__ uint16_t round_bf(float x) {
@@ -41,7 +42,7 @@ template<int Waves=4,bool TransposeV=false,bool Split=false>
 __global__ void __launch_bounds__(Waves*32)
 prefill(const float* __restrict__ q,const float* __restrict__ keys,
         const float* __restrict__ values,float* __restrict__ out,int rows,int base,
-        float* __restrict__ partial=nullptr,float* __restrict__ statistics=nullptr){
+        float* __restrict__ partial=nullptr,float* __restrict__ statistics=nullptr,const int* ptab=nullptr){
   static_assert(Waves==4||Waves==8,"supported wave geometry");
   constexpr int DH=256,HQ=24,HKV=4,KT=Waves*16,DT=16/Waves;
   const int tid=threadIdx.x,lane=tid&31,wave=tid>>5,col=lane&15;
@@ -66,7 +67,7 @@ prefill(const float* __restrict__ q,const float* __restrict__ keys,
   #pragma unroll 1
   for(int keybase=Split?int(blockIdx.z)*4096:0;keybase<(Split?min(ntok,(int(blockIdx.z)+1)*4096):ntok);keybase+=KT){
     const int key=keybase+wave*16+col;
-    const float* kp=keys+(size_t(key<ntok?key:0)*HKV+kvhead)*DH;
+    const float* kp=keys+(size_t(physical(key<ntok?key:0,ptab))*HKV+kvhead)*DH;
     F8 high{},low{};
     #pragma unroll 1
     for(int d=0;d<DH;d+=16){
@@ -110,7 +111,7 @@ prefill(const float* __restrict__ q,const float* __restrict__ keys,
         #pragma unroll
         for(int d=0;d<DT;d+=2){
           int pos=keybase+stripe*16+col;
-          const float* vp=values+(size_t(pos<ntok?pos:0)*HKV+kvhead)*DH+wave*(DT*16)+(d+(lane>>4))*16;
+          const float* vp=values+(size_t(physical(pos<ntok?pos:0,ptab))*HKV+kvhead)*DH+wave*(DT*16)+(d+(lane>>4))*16;
           unsigned vh[8],vl[8],oh[8],ol[8];packed_split16(vp,vh,vl);transpose16(vh);transpose16(vl);
           #pragma unroll
           for(int j=0;j<8;++j){oh[j]=__shfl_xor(vh[j],16,32);ol[j]=__shfl_xor(vl[j],16,32);}
@@ -131,7 +132,7 @@ prefill(const float* __restrict__ q,const float* __restrict__ keys,
         #pragma unroll
         for(int k=0;k<16;++k){
           int pos=keybase+stripe*16+k;
-          float v=values[(size_t(pos<ntok?pos:0)*HKV+kvhead)*DH+wave*(DT*16)+d*16+col];
+          float v=values[(size_t(physical(pos<ntok?pos:0,ptab))*HKV+kvhead)*DH+wave*(DT*16)+d*16+col];
           uint16_t h=round_bf(v);bh[k]=short(h);bl[k]=short(round_bf(v-expand(h)));
         }
         F8 correction{};
@@ -176,11 +177,11 @@ __global__ void combine(const float* __restrict__ partial,const float* __restric
 }
 template<int Waves=4,bool TransposeV=false>
 inline void launch(const float* q,const float* keys,const float* values,float* out,
-                   int rows,int base,float* partial,float* statistics){
+                   int rows,int base,float* partial,float* statistics,const int* ptab=nullptr){
   const int splits=(base+rows+4095)/4096;
-  if(splits==1)prefill<Waves,TransposeV,false><<<dim3((rows+15)/16,24),Waves*32>>>(q,keys,values,out,rows,base);
+  if(splits==1)prefill<Waves,TransposeV,false><<<dim3((rows+15)/16,24),Waves*32>>>(q,keys,values,out,rows,base,nullptr,nullptr,ptab);
   else{
-    prefill<Waves,TransposeV,true><<<dim3((rows+15)/16,24,splits),Waves*32>>>(q,keys,values,out,rows,base,partial,statistics);
+    prefill<Waves,TransposeV,true><<<dim3((rows+15)/16,24,splits),Waves*32>>>(q,keys,values,out,rows,base,partial,statistics,ptab);
     combine<<<rows*24,64>>>(partial,statistics,out,rows,splits);
   }
 }

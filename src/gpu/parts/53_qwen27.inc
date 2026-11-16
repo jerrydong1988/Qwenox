@@ -6,7 +6,12 @@
 #include "../qwen27_attention.h"
 #include "../qwen27_ffn.h"
 
+#include <condition_variable>
+#include <deque>
+#include <memory>
+
 namespace qwen27 {
+__device__ __forceinline__ int kv_phys(int t,const int* ptab){return kv_row(ptab,t);}
 static void check(hipError_t e) {
   if (e != hipSuccess) throw std::runtime_error(hipGetErrorString(e));
 }
@@ -83,11 +88,11 @@ __global__ void gated_norm(const float* y, const float* z, const float* w, float
 }
 // Q is stored per head as [query(256), gate(256)]. Q/K norms are zero-centered.
 __global__ void prepare_qk(const float* raw, const float* w, float* out,
-                            float* gate, int stride, int pos,const int* position=nullptr,bool cache=false) {
+                            float* gate, int stride, int pos,const int* position=nullptr,bool cache=false,const int* ptab=nullptr) {
   if(position)pos=*position;
-  if(cache)out+=size_t(pos)*1024;
+  if(cache){out+=size_t(kv_phys(pos+blockIdx.y,ptab))*1024;}
   raw+=size_t(blockIdx.y)*gridDim.x*stride;
-  out+=size_t(blockIdx.y)*gridDim.x*256;
+  if(!cache)out+=size_t(blockIdx.y)*gridDim.x*256;
   if(gate)gate+=size_t(blockIdx.y)*gridDim.x*256;
   pos+=blockIdx.y;
   __shared__ float sums[256], values[256];
@@ -108,16 +113,16 @@ __global__ void prepare_qk(const float* raw, const float* w, float* out,
   out[h*256+i]=v;
   if(gate)gate[h*256+i]=raw[h*stride+256+i];
 }
-__global__ void attention_scores(const float* q,const float* keys,float* score,int pos,int capacity) {
+__global__ void attention_scores(const float* q,const float* keys,float* score,int pos,int capacity,const int* ptab=nullptr) {
   int lane=threadIdx.x&31, t=blockIdx.x*4+threadIdx.x/32, h=blockIdx.y;
   if(t>pos)return;
   float s=0;
-  for(int i=lane;i<256;i+=32)s=fmaf(q[h*256+i],keys[size_t(t)*1024+(h/6)*256+i],s);
+  for(int i=lane;i<256;i+=32)s=fmaf(q[h*256+i],keys[size_t(kv_phys(t,ptab))*1024+(h/6)*256+i],s);
   for(int d=16;d;d>>=1)s+=__shfl_down(s,d,32);
   if(lane==0)score[size_t(h)*capacity+t]=s/16;
 }
 __global__ void attention_output(const float* score,const float* values,const float* gate,
-                                 float* out,int pos,int capacity) {
+                                 float* out,int pos,int capacity,const int* ptab=nullptr) {
   __shared__ float scratch[256];
   int i=threadIdx.x,h=blockIdx.x;
   const float* s=score+size_t(h)*capacity;
@@ -131,11 +136,12 @@ __global__ void attention_output(const float* score,const float* values,const fl
   scratch[i]=den; __syncthreads();
   for(int d=128;d;d>>=1){if(i<d)scratch[i]+=scratch[i+d];__syncthreads();}
   float inv=1/scratch[0], v=0;
-  for(int t=0;t<=pos;++t)v=fmaf(expf(s[t]-m)*inv,values[size_t(t)*1024+(h/6)*256+i],v);
+  for(int t=0;t<=pos;++t)v=fmaf(expf(s[t]-m)*inv,values[size_t(kv_phys(t,ptab))*1024+(h/6)*256+i],v);
   out[h*256+i]=v/(1+expf(-gate[h*256+i]));
 }
 
 struct Matrix { const uint8_t* data=nullptr; int dtype=0, rows=0, cols=0; bool factorizable=false; };
+#include "../qwen27_resources.h"
 struct Blas {
   rocblas_handle handle=nullptr;
   Blas(){if(rocblas_create_handle(&handle)!=rocblas_status_success)throw std::runtime_error("rocBLAS initialization failed");}
@@ -196,7 +202,7 @@ struct GreedyRows {
 class Model {
   Allocations memory;
   GreedyRows greedy{memory};
-  hgn::Checkpoint ck;
+  std::shared_ptr<SharedWeights> weights;
   Matrix embeddings,head;
   Layer layer[64];
   float *x,*normalized,*tmp,*qkv,*conv,*z,*a,*b,*g,*beta,*attn,*q,*k,*v,*qgate,*scores,*ffgate,*ffup,*logits,*finalnorm;
@@ -230,6 +236,8 @@ public:
   bool force_batch=false;
   bool graph_enabled=true;
   int maxctx;
+  std::shared_ptr<KvPool> pool;
+  int* page_table=nullptr;
   std::vector<int> history;
   std::string trace;
   std::vector<int> score_targets;
@@ -239,19 +247,13 @@ public:
     for(float x:v)sum+=std::exp(double(x)-maximum);
     printf("score %d %d %d %.12g\n",pos,score_targets.at(pos),top,double(v[score_targets.at(pos)])-maximum-std::log(sum));fflush(stdout);
   }
-  explicit Model(const char* path,int capacity,bool enable_mtp=false,bool enable_dflash=false,bool df_full_vocab=true):ck(path),maxctx(capacity) {
+  explicit Model(const char* path,int capacity,bool enable_mtp=false,bool enable_dflash=false,bool df_full_vocab=true,
+                 std::shared_ptr<SharedWeights> shared={},std::shared_ptr<KvPool> kv={}):
+      weights(shared?shared:std::make_shared<SharedWeights>(path)),maxctx(capacity),pool(kv) {
     if(maxctx<1||maxctx>262144)throw std::runtime_error("Qwen27 context must be 1..262144");
-    auto mat=[&](const std::string& name,int r,int c){
-      const auto& t=required(ck,name,{uint64_t(r),uint64_t(c)});
-      auto* p=memory.get<uint8_t>(t.data_size);
-      check(hipMemcpy(p,t.data,t.data_size,hipMemcpyHostToDevice));
-      return Matrix{p,t.dtype==5&&t.qparam==1?51:int(t.dtype),r,c,can_factor(t)};
-    };
-    auto vec=[&](const std::string& name,std::initializer_list<uint64_t> dims){
-      auto host=dequant(required(ck,name,dims));
-      float* p=memory.get<float>(host.size());
-      check(hipMemcpy(p,host.data(),host.size()*4,hipMemcpyHostToDevice));return p;
-    };
+    auto mat=[&](const std::string& name,int r,int c){return weights->matrix(name,r,c);};
+    auto vec=[&](const std::string& name,std::initializer_list<uint64_t> dims){return weights->vector(name,dims);};
+    if(pool)page_table=memory.get<int>((maxctx+255)/256+1);
     embeddings=mat("embed_tokens.weight",vocab,hidden);
     if(embeddings.dtype!=0)throw std::runtime_error("Qwen27 embedding must be BF16");
     head=mat("lm_head.weight",vocab,hidden);
@@ -276,7 +278,7 @@ public:
         w.q=mat(p+"q_proj.weight",12288,hidden);w.k=mat(p+"k_proj.weight",1024,hidden);
         w.v=mat(p+"v_proj.weight",1024,hidden);w.out=mat(p+"o_proj.weight",hidden,6144);
         w.qnorm=vec(p+"q_norm.weight",{256});w.knorm=vec(p+"k_norm.weight",{256});
-        w.keys=memory.get<float>(size_t(maxctx)*1024);w.values=memory.get<float>(size_t(maxctx)*1024);
+        w.keys=pool?pool->keys[l/4]:memory.get<float>(size_t(maxctx)*1024);w.values=pool?pool->values[l/4]:memory.get<float>(size_t(maxctx)*1024);
       }
       fprintf(stderr,"qwen27: loaded layer %d/64\n",l+1);
     }
@@ -294,8 +296,8 @@ public:
     btokens=memory.get<int>(batch_size);unpacked=memory.get<float>(size_t(hidden)*intermediate);
     device_input=memory.get<int>(2);batch_positions=memory.get<int>(batch_size);partial_attention=memory.get<float>(24*32*256);partial_ml=memory.get<float>(24*32*2);
     mtp_enabled=enable_mtp;dflash_enabled=enable_dflash;
-    if(enable_mtp)mtp=std::make_unique<Mtp>(ck,embeddings,head,capacity,greedy);
-    if(enable_dflash)dflash=std::make_unique<Dflash>(ck,embeddings,head,capacity,df_full_vocab);
+    if(enable_mtp)mtp=std::make_unique<Mtp>(*weights,embeddings,head,capacity,greedy,pool.get(),page_table);
+    if(enable_dflash)dflash=std::make_unique<Dflash>(*weights,embeddings,head,capacity,df_full_vocab,pool.get(),page_table);
     if(enable_mtp||enable_dflash){
       last_hidden=memory.get<float>(hidden);previous_hidden=memory.get<float>(hidden);
       hidden_batch=memory.get<float>(batch_size*hidden);verify_logits=memory.get<float>((enable_dflash?8:4)*vocab);
@@ -303,6 +305,12 @@ public:
       conv_snap=memory.get<float>(size_t(enable_dflash?7:3)*48*3*10240);
     }
     reset();memstats_log("qwen27-loaded");
+  }
+  std::unique_ptr<Model> clone(){
+    auto m=std::make_unique<Model>(weights->path.c_str(),maxctx,mtp_enabled,dflash_enabled,!dflash||dflash->draft_vocab==vocab,weights,pool);
+    m->prefill_chunk=prefill_chunk;m->serial_prefill=serial_prefill;m->fast_prefill=fast_prefill;
+    m->wmma_prefill=wmma_prefill;m->wmma_ffn=wmma_ffn;m->graph_enabled=graph_enabled;
+    m->mtp_gamma=mtp_gamma;m->dflash_gamma=dflash_gamma;m->force_batch=force_batch;return m;
   }
   void reset(){
     for(int l=0;l<64;++l)if(l%4!=3){
@@ -416,18 +424,18 @@ public:
       }else{
         mm(w.q,bn,bqkv,count);mm(w.k,bn,bk,count);mm(w.v,bn,bv,count);
         prepare_qk<<<dim3(24,count),256>>>(bqkv,w.qnorm,bq,bqg,512,pos);
-        prepare_qk<<<dim3(4,count),256>>>(bk,w.knorm,w.keys+size_t(pos)*1024,nullptr,256,pos);
-        check(hipMemcpyAsync(w.values+size_t(pos)*1024,bv,size_t(count)*4096,hipMemcpyDeviceToDevice));
+        prepare_qk<<<dim3(4,count),256>>>(bk,w.knorm,w.keys,nullptr,256,pos,nullptr,true,page_table);
+        cache_rows<<<(count*1024+255)/256,256>>>(bv,w.values,pos,count,page_table);
         if(verify){
           for(int t=0;t<count;++t){
-            k_qsa_flash<true,false,float,true><<<dim3(32,4),128>>>(bq+size_t(t)*6144,w.keys,w.values,bo+size_t(t)*6144,1,256,4,24,nullptr,0,batch_positions+t,partial_attention,partial_ml);
+            k_qsa_flash<true,false,float,true><<<dim3(32,4),128>>>(bq+size_t(t)*6144,w.keys,w.values,bo+size_t(t)*6144,1,256,4,24,nullptr,0,batch_positions+t,partial_attention,partial_ml,0,page_table);
             k_qsa_flash_combine<<<dim3(6,4),64>>>(partial_ml,partial_attention,bo+size_t(t)*6144,6,256,batch_positions+t);
           }
         }else if(fast_prefill&&wmma_prefill){
           if(!prefill_partial){const size_t slots=size_t(batch_size)*24*((maxctx+4095)/4096);prefill_partial=memory.get<float>(slots*256);prefill_statistics=memory.get<float>(slots*2);}
-          qwen27_attention::launch(bq,w.keys,w.values,bo,count,pos,prefill_partial,prefill_statistics);
+          qwen27_attention::launch(bq,w.keys,w.values,bo,count,pos,prefill_partial,prefill_statistics,page_table);
         }
-        else k_qsa_flash<false,false,float><<<dim3((count+15)/16,24),128>>>(bq,w.keys,w.values,bo,count,256,4,24,nullptr,0,nullptr,nullptr,nullptr,pos,nullptr);
+        else k_qsa_flash<false,false,float><<<dim3((count+15)/16,24),128>>>(bq,w.keys,w.values,bo,count,256,4,24,nullptr,0,nullptr,nullptr,nullptr,pos,page_table);
         k_sigmoid_gate<<<(count*6144+255)/256,256>>>(bo,bqg,bo,count*6144);
       }
       mm(w.out,bo,bt,count);add_residual<<<(count*hidden+255)/256,256>>>(bx,bt,count*hidden);
@@ -474,17 +482,17 @@ public:
         if(dynamic){
           const int* position=device_input+1;
           prepare_qk<<<24,256,0,stream>>>(qkv,w.qnorm,q,qgate,512,0,position);
-          prepare_qk<<<4,256,0,stream>>>(k,w.knorm,w.keys,nullptr,256,0,position,true);
-          cache_values<<<4,256,0,stream>>>(v,w.values,position);
-          k_qsa_flash<true,false,float,true><<<dim3(32,4),128,0,stream>>>(q,w.keys,w.values,attn,1,256,4,24,nullptr,0,position,partial_attention,partial_ml);
+          prepare_qk<<<4,256,0,stream>>>(k,w.knorm,w.keys,nullptr,256,0,position,true,page_table);
+          cache_rows<<<4,256,0,stream>>>(v,w.values,0,1,page_table,position);
+          k_qsa_flash<true,false,float,true><<<dim3(32,4),128,0,stream>>>(q,w.keys,w.values,attn,1,256,4,24,nullptr,0,position,partial_attention,partial_ml,0,page_table);
           k_qsa_flash_combine<<<dim3(6,4),64,0,stream>>>(partial_ml,partial_attention,attn,6,256,position);
           k_sigmoid_gate<<<24,256,0,stream>>>(attn,qgate,attn,6144);
         }else{
           prepare_qk<<<24,256,0,stream>>>(qkv,w.qnorm,q,qgate,512,pos);
-          prepare_qk<<<4,256,0,stream>>>(k,w.knorm,w.keys+size_t(pos)*1024,nullptr,256,pos);
-          check(hipMemcpyAsync(w.values+size_t(pos)*1024,v,4096,hipMemcpyDeviceToDevice,stream));
-          attention_scores<<<dim3((pos+4)/4,24),128,0,stream>>>(q,w.keys,scores,pos,maxctx);
-          attention_output<<<24,256,0,stream>>>(scores,w.values,qgate,attn,pos,maxctx);
+          prepare_qk<<<4,256,0,stream>>>(k,w.knorm,w.keys,nullptr,256,pos,nullptr,true,page_table);
+          cache_rows<<<4,256,0,stream>>>(v,w.values,pos,1,page_table);
+          attention_scores<<<dim3((pos+4)/4,24),128,0,stream>>>(q,w.keys,scores,pos,maxctx,page_table);
+          attention_output<<<24,256,0,stream>>>(scores,w.values,qgate,attn,pos,maxctx,page_table);
         }
       }
       mv(w.out,attn,tmp);add_residual<<<20,256,0,stream>>>(x,tmp,hidden);
@@ -575,24 +583,28 @@ public:
 static double milliseconds(std::chrono::steady_clock::time_point start) {
   return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
 }
-static std::mutex model_mutex;
-static std::atomic<int> active_requests{0};
-static void generate(Model& m,serve::Conn& c,serve::GenReq g) {
-  std::unique_lock<std::mutex> lock(model_mutex,std::try_to_lock);
+#include "../qwen27_scheduler.h"
+static void generate(Backend& backend,serve::Conn& c,serve::GenReq g) {
+  Model& config=backend.primary;
   auto finish=[&](const std::string& text){c.in_flight=false;if(!c.send(text))sock_shutdown(c.fd);};
   auto error=[&](){finish("D "+std::to_string(g.req)+" error "+std::to_string(g.ids.size())+" 0 0 0\n");};
-  if(!lock.owns_lock()||g.reject||g.drafter>2||(g.drafter==1&&!m.mtp_enabled)||(g.drafter==2&&!m.dflash_enabled)||!g.mrope_grids.empty()||g.vimg||
-     g.ids.empty()||g.ids.size()>size_t(m.maxctx)||g.max_tokens<1||
-     uint64_t(g.ids.size())+uint64_t(g.max_tokens)-1>uint64_t(m.maxctx)) {error();return;}
+  if(g.reject||g.drafter>2||(g.drafter==1&&!config.mtp_enabled)||(g.drafter==2&&!config.dflash_enabled)||!g.mrope_grids.empty()||g.vimg||
+     g.ids.empty()||g.ids.size()>size_t(config.maxctx)||g.max_tokens<1||
+     uint64_t(g.ids.size())+uint64_t(g.max_tokens)-1>uint64_t(config.maxctx)) {error();return;}
   for(int id:g.ids)if(id<0||id>=vocab){error();return;}
   if(g.sample&&(!std::isfinite(g.temp)||!std::isfinite(g.top_p)||!std::isfinite(g.min_p)||
       !std::isfinite(g.presence)||!std::isfinite(g.frequency))){error();return;}
   for(auto b:g.bias)if(!std::isfinite(b.second)){error();return;}
-  active_requests=1;
+  // An impossible reservation is rejected instead of waiting forever.
+  if(config.pool && (g.ids.size()+size_t(g.max_tokens)-1+255)/256>size_t(config.pool->pages)){error();return;}
+  auto lease=backend.acquire(g,c.cancel);
+  if(!lease){finish("D "+std::to_string(g.req)+" cancel "+std::to_string(g.ids.size())+" 0 0 0\n");return;}
+  Model& m=lease->model();
   try {
+    {GpuTurn turn;lease->prepare();}
     auto started=std::chrono::steady_clock::now();
     size_t cached=m.history.size();
-    if(cached>g.ids.size()||!std::equal(m.history.begin(),m.history.end(),g.ids.begin())){m.reset();cached=0;}
+    if(cached>g.ids.size()||!std::equal(m.history.begin(),m.history.end(),g.ids.begin())){GpuTurn turn;m.reset();cached=0;}
     auto progress=[&](bool done){
       if(!g.progress)return;
       size_t n=m.history.size()-cached,total=g.ids.size()-cached;
@@ -602,10 +614,9 @@ static void generate(Model& m,serve::Conn& c,serve::GenReq g) {
     progress(false);
     for(size_t i=cached;i<g.ids.size()&&!c.cancel;){
       int count=int(std::min(g.ids.size()-i,size_t(m.prefill_chunk)));
-      m.prefill(g.ids.data()+i,count,&c.cancel);i+=count;
-      check(hipDeviceSynchronize());progress(false);
+      {GpuTurn turn;m.prefill(g.ids.data()+i,count,&c.cancel);check(hipDeviceSynchronize());}i+=count;
+      progress(false);
     }
-    check(hipDeviceSynchronize());
     const double prefill_ms=milliseconds(started);
     if(!c.cancel)progress(true);
     auto decode_start=std::chrono::steady_clock::now();
@@ -620,6 +631,7 @@ static void generate(Model& m,serve::Conn& c,serve::GenReq g) {
     };
     const bool speculative=(m.mtp_enabled||m.dflash_enabled)&&g.drafter!=0;
     while(generated<g.max_tokens&&!c.cancel){
+      GpuTurn turn;
       float lp=0;
       int token;
       if (g.sample) {
@@ -660,19 +672,20 @@ static void generate(Model& m,serve::Conn& c,serve::GenReq g) {
         if(stop){reason="done";break;}
       }else m.forward(token);
     }
-    if(c.cancel){reason="cancel";m.reset();}
+    if(c.cancel){reason="cancel";GpuTurn turn;m.reset();}
     std::ostringstream done;
     done<<"D "<<g.req<<' '<<reason<<' '<<g.ids.size()<<' '<<generated<<' '<<prefill_ms<<' '
         <<milliseconds(decode_start)<<' '<<(speculative?(m.dflash_enabled?2:1):0)<<' '<<rounds<<' '<<rounds+accepted<<' '<<cached<<' '<<drafted<<'\n';
     if(speculative)fprintf(stderr,"qwen27 %s: drafted=%d accepted=%d rounds=%d\n",m.dflash_enabled?"DFlash2":"MTP",drafted,accepted,rounds);
-    active_requests=0;finish(done.str());
+    finish(done.str());
   }catch(const std::exception& e){
     fprintf(stderr,"qwen27 request: %s\n",e.what());
-    try{m.reset();}catch(...){}
-    active_requests=0;error();
+    try{GpuTurn turn;m.reset();}catch(...){}
+    error();
   }
 }
-static void connection(Model& m,sockfd_t fd) {
+static void connection(Backend& backend,sockfd_t fd) {
+  Model& m=backend.primary;
   serve::Conn c;c.fd=fd;
   serve::LineBuf lines{fd,{}};std::thread worker;std::string line;
   while(lines.readline(line)){
@@ -680,10 +693,10 @@ static void connection(Model& m,sockfd_t fd) {
     std::istringstream in(line);std::string verb;in>>verb;
     if(verb=="PING"){if(!c.send("PONG\n"))break;}
     else if(verb=="INFO"){
-      std::ostringstream out;out<<"I "<<(m.dflash_enabled?2:int(m.mtp_enabled))<<" 0 "<<m.maxctx<<' '<<(m.dflash_enabled?m.dflash_gamma:m.mtp_gamma)+1<<' '<<int(m.mtp_enabled||m.dflash_enabled)<<' '<<int(m.mtp_enabled)<<" 0 0 0 1 "<<m.maxctx<<" 1 1 "<<m.maxctx<<'\n';
+      std::ostringstream out;out<<"I "<<(m.dflash_enabled?2:int(m.mtp_enabled))<<" 0 "<<m.maxctx<<' '<<(m.dflash_enabled?m.dflash_gamma:m.mtp_gamma)+1<<' '<<int(m.mtp_enabled||m.dflash_enabled)<<' '<<int(m.mtp_enabled)<<" 0 0 0 "<<backend.slots.size()<<' '<<m.maxctx<<" 1 1 "<<(m.pool?m.pool->pages*256:m.maxctx)<<'\n';
       if(!c.send(out.str()))break;
     }else if(verb=="CSTAT"){
-      if(!c.send("C 1 "+std::to_string(active_requests.load())+" 0 0\n"))break;
+      if(!c.send("C "+std::to_string(backend.slots.size())+" "+std::to_string(backend.active.load())+" "+std::to_string(backend.queued.load())+" 0\n"))break;
     }else if(verb=="MEM"){
       auto ms=memstats_snapshot();std::ostringstream out;
       out<<"M 1 "<<ms.device_current<<' '<<ms.device_peak<<' '<<ms.registered_current<<' '<<ms.pinned_current<<' '
@@ -708,12 +721,13 @@ static void connection(Model& m,sockfd_t fd) {
       if(c.in_flight){if(!c.send("D "+std::to_string(request.req)+" error 0 0 0 0\n"))break;continue;}
       if(worker.joinable())worker.join();
       c.cancel=false;c.req=request.req;c.in_flight=true;
-      worker=std::thread(generate,std::ref(m),std::ref(c),std::move(request));
+      worker=std::thread(generate,std::ref(backend),std::ref(c),std::move(request));
     }else if(!c.send("E unknown command\n"))break;
   }
   c.cancel=true;if(worker.joinable())worker.join();sock_close(fd);
 }
-static int listen(Model& m,const std::string& host,int port){
+static int listen(Model& m,const std::string& host,int port,int slots){
+  Backend backend(m,slots);
   sockaddr_in addr{};
   if(!engine_net::address(host,port,&addr))throw std::runtime_error("invalid engine listen address");
   sockfd_t fd=sock_tcp();
@@ -722,11 +736,11 @@ static int listen(Model& m,const std::string& host,int port){
   if(bind(fd,reinterpret_cast<sockaddr*>(&addr),sizeof addr)||::listen(fd,16)){
     sock_close(fd);throw std::runtime_error("engine bind/listen failed");
   }
-  fprintf(stderr,"qwen27: listening on %s:%d (context %d, one slot, %s, gamma %d, prefill %s/%d, attention %s, FFN %s)\n",host.c_str(),port,m.maxctx,m.dflash_enabled?"DFlash2":(m.mtp_enabled?"MTP":"serial"),m.dflash_enabled?m.dflash_gamma:(m.mtp_enabled?m.mtp_gamma:0),m.fast_prefill?"compensated":"FP32",m.prefill_chunk,m.fast_prefill&&m.wmma_prefill?"compensated-WMMA":"FP32",m.fast_prefill?(m.wmma_ffn?"compensated-WMMA":"compensated-Lt"):"FP32");
+  fprintf(stderr,"qwen27: listening on %s:%d (context %d, slots %d, pool %d, %s, gamma %d, prefill %s/%d, attention %s, FFN %s)\n",host.c_str(),port,m.maxctx,slots,m.pool?m.pool->pages*256:m.maxctx,m.dflash_enabled?"DFlash2":(m.mtp_enabled?"MTP":"serial"),m.dflash_enabled?m.dflash_gamma:(m.mtp_enabled?m.mtp_gamma:0),m.fast_prefill?"compensated":"FP32",m.prefill_chunk,m.fast_prefill&&m.wmma_prefill?"compensated-WMMA":"FP32",m.fast_prefill?(m.wmma_ffn?"compensated-WMMA":"compensated-Lt"):"FP32");
   for(;;){sockfd_t client=accept(fd,nullptr,nullptr);if(client<0)continue;
     configure_send_timeout(client);
     setsockopt(client,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<const char*>(&one),sizeof one);
-    std::thread(connection,std::ref(m),client).detach();}
+    std::thread(connection,std::ref(backend),client).detach();}
 }
 static int main(int argc,char** argv){
   try{
@@ -794,10 +808,29 @@ static int main(int argc,char** argv){
     if(const char* value=getenv("GDEC_QWEN27_PREFILL_WMMA")){if(strcmp(value,"0")&&strcmp(value,"1"))throw std::runtime_error("GDEC_QWEN27_PREFILL_WMMA must be 0 or 1");wmma_prefill=!strcmp(value,"1");}
     bool wmma_ffn=true;
     if(const char* value=getenv("GDEC_QWEN27_FFN_WMMA")){if(strcmp(value,"0")&&strcmp(value,"1"))throw std::runtime_error("GDEC_QWEN27_FFN_WMMA must be 0 or 1");wmma_ffn=!strcmp(value,"1");}
-    Model model(argv[1],capacity,mtp_enabled,df_enabled,df_full_vocab);model.trace=trace;model.serial_prefill=serial_prefill;model.graph_enabled=graph_enabled;model.prefill_chunk=prefill_chunk;model.fast_prefill=fast_prefill;model.force_batch=force_batch;model.wmma_prefill=wmma_prefill;model.wmma_ffn=wmma_ffn;
+    auto env_integer=[](const char* key,int fallback,int lo,int hi){
+      const char* text=getenv(key);if(!text||!*text)return fallback;
+      std::string v=text;size_t end=0;int n=std::stoi(v,&end);
+      if(end!=v.size()||n<lo||n>hi)throw std::runtime_error(std::string("invalid ")+key);return n;
+    };
+    const int slots=serving?env_integer("GDEC_PARALLEL",1,1,8):1;
+    const bool paged=env_integer("GDEC_KV_PAGED",0,0,1)!=0;
+    if(slots>1&&!paged)throw std::runtime_error("Qwen27 concurrency requires paged KV");
+    if(slots>1&&!trace.empty())throw std::runtime_error("Qwen27 trace requires one slot");
+    const int requested_pool=env_integer("GDEC_KV_POOL_TOKENS",0,0,524288);
+    const int pool_tokens=std::max(capacity,requested_pool);
+    std::shared_ptr<KvPool> pool;
+    if(paged)pool=std::make_shared<KvPool>(pool_tokens,slots,16+(df_enabled?5:mtp_enabled?1:0));
+    Model model(argv[1],capacity,mtp_enabled,df_enabled,df_full_vocab,{},pool);model.trace=trace;model.serial_prefill=serial_prefill;model.graph_enabled=graph_enabled;model.prefill_chunk=prefill_chunk;model.fast_prefill=fast_prefill;model.force_batch=force_batch;model.wmma_prefill=wmma_prefill;model.wmma_ffn=wmma_ffn;
     model.mtp_gamma=mtp_gamma;model.dflash_gamma=df_gamma;
+    if(paged&&!serving){
+      std::vector<int> table((capacity+255)/256+1);
+      for(size_t i=0;i+1<table.size();++i)table[i]=int(i);
+      table.back()=pool->pages;
+      check(hipMemcpy(model.page_table,table.data(),table.size()*sizeof(int),hipMemcpyHostToDevice));
+    }
     if(score){model.score_targets.assign(tokens.begin()+1,tokens.end());tokens.pop_back();}
-    if(serving)return listen(model,host,port);
+    if(serving)return listen(model,host,port,slots);
     if(mtp_enabled&&gen>0)fprintf(stderr,"qwen27: CLI --gen uses serial target diagnostics; MTP generation is available with --serve\n");
     auto start=std::chrono::steady_clock::now();
     for(size_t i=0;i<tokens.size();){int count=int(std::min(tokens.size()-i,size_t(model.prefill_chunk)));model.prefill(tokens.data()+i,count);i+=count;}

@@ -8,6 +8,7 @@ import urllib.request
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--api", default="http://127.0.0.1:18871")
+    ap.add_argument("--slots", type=int, default=1)
     args = ap.parse_args()
     def call(path, body=None):
         data = None if body is None else json.dumps(body).encode()
@@ -26,7 +27,7 @@ def main():
     status, raw = call("/health")
     h = json.loads(raw)
     check("text-only-capabilities", status == 200 and h["model"] == "qwen3.8-27b-hgn"
-          and h["slots"] == 1 and h["vision"]["accepted"] is False
+          and h["slots"] == args.slots and h["vision"]["accepted"] is False
           and "image_url" not in h["supported"], h)
     status, raw = call("/v1/models")
     check("model-name", status == 200 and json.loads(raw)["data"][0]["id"] == "qwen3.8-27b-hgn", json.loads(raw))

@@ -277,6 +277,14 @@ both flags set display the existing DFlash2 precedence and are normalized to an
 exclusive selection on save. Keyboard focus returns to the select after a mode
 change. These settings describe the next start, never an immediate runtime swap.
 
+27B exposes paged KV, automatic/full versus custom/shared pool allocation, and
+1–8 request slots. Disabling paging blocks saving multiple slots. Automatic pool
+size follows context × concurrency; a shared pool shows its actual capacity and
+explains admission queuing. The memory estimate includes target and selected
+draft KV, while naming weights, per-slot states, guard pages and workspace as
+additional costs. Copy describes interleaved requests without promising faster
+aggregate throughput. Per-request context remains distinct from total pool size.
+
 ### Dialogs and feedback
 
 Standard dialogs use a card width of `min(460px,92vw)` and the file browser uses `min(760px,94vw)` with a maximum height of (82vh). Actions align right and wrap when necessary. The implementation uses named native `dialog` elements opened with `showModal()`, initial control focus, Tab containment, Escape dismissal and focus restoration to the invoking control or active tab.

@@ -53,6 +53,7 @@ def main():
     ap.add_argument("--long", action="store_true", help="also verify 2056-token dense attention and continuation")
     ap.add_argument("--mtp", action="store_true", help="exercise MTP and expect its capability flag")
     ap.add_argument("--dflash", action="store_true", help="exercise DFlash2 and expect its capability flag")
+    ap.add_argument("--slots", type=int, default=1)
     args = ap.parse_args()
     assert not (args.mtp and args.dflash), "select one drafter"
     results = []
@@ -67,7 +68,7 @@ def main():
     check("ping", c.read() == "PONG")
     c.send("INFO")
     info = c.read().split()
-    check("capabilities", info[:3] == ["I", str(draft), "0"] and info[10] == "1", info)
+    check("capabilities", info[:3] == ["I", str(draft), "0"] and info[10] == str(args.slots), info)
     t, d = c.gen(1, [1, 2, 3, 4], 1, eos=[5])
     check("eos-is-not-streamed", not t and d[2] == "done", d)
     t, d = c.gen(2, [248320], 1)

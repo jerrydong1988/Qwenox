@@ -87,10 +87,16 @@ def main():
                 check(code==200 and request('/api/config')[1]['values']['KV_POOL_TOKENS']=='262144','explicit shared pool')
                 code,_=request('/api/config',{'values':{k:v for k,v in q27.items() if k!='weights_ver'},'weights_ver':'v1','replace_profile':True})
                 check(code==200,'Qwen27 header detection')
-                for values in [{'PARALLEL':'2','KV_PAGED':'1'},{'MAX_CONTEXT':'524288'},{'KV_PAGED':'1'},{'KV_POOL_TOKENS':'8192'},{'PREFILL_CHUNK':'1024'}]:
+                code,_=request('/api/config',{'values':{'PARALLEL':'2','KV_PAGED':'1','KV_POOL_MODE':'auto'}})
+                check(code==200 and request('/api/config')[1]['values']['KV_POOL_TOKENS']=='16384','Qwen27 two-slot full pool')
+                code,_=request('/api/config',{'values':{'KV_POOL_MODE':'shared','KV_POOL_TOKENS':'8192'}})
+                check(code==200 and request('/api/config')[1]['values']['KV_POOL_TOKENS']=='8192','Qwen27 shared pool')
+                for values in [{'PARALLEL':'2','KV_PAGED':'0'},{'MAX_CONTEXT':'524288'},{'KV_POOL_TOKENS':'524289'},{'PARALLEL':'9'},{'PREFILL_CHUNK':'1024'}]:
                     before=(root/'service.conf').read_bytes();code,_=request('/api/config',{'values':values})
                     check(code==400 and (root/'service.conf').read_bytes()==before,'reject unsupported Qwen27 capacity '+str(values))
-                code,_=request('/api/profiles',{'name':'invalid','data':q27|{'PARALLEL':'2','KV_PAGED':'1'}})
+                code,j=request('/api/profiles',{'name':'paged','data':q27|{'PARALLEL':'2','KV_PAGED':'1','KV_POOL_MODE':'auto'}})
+                check(code==200 and j['profiles']['paged']['KV_POOL_TOKENS']=='16384','save Qwen27 paged profile')
+                code,_=request('/api/profiles',{'name':'invalid','data':q27|{'PARALLEL':'2','KV_PAGED':'0'}})
                 check(code==400,'reject invalid saved profile')
                 code,_=request('/api/harness/apply',{'desired':{'model':'stale'},'clients':[],'fingerprints':{}})
                 check(code==409,'reject stale sync preview')
