@@ -1010,12 +1010,13 @@ int main(int argc, char** argv) {
 
     printf("项目：%s\n", g_root.c_str());
     printf("模型：%s\n", model_file.c_str());
-    const std::string gamma_str = capacity.dense27
+    const bool q27_dflash=capacity.dense27 && cfg("GDEC_QWEN27_DFLASH", "0")=="1";
+    const std::string gamma_str = q27_dflash ? std::to_string(cfg_int("GDEC_QWEN27_DFLASH_GAMMA",4,1,7)) : capacity.dense27
         ? (cfg("GDEC_QWEN27_MTP", "0") == "1"
             ? std::to_string(cfg_int("GDEC_QWEN27_MTP_GAMMA", 3, 1, 3)) : "off")
         : (mtp_gamma ? std::to_string(mtp_gamma) : "auto（greedy 4 / 采样自适应）");
-    printf("配置：%d 上下文，prefill chunk %d，MTP gamma=%s，engine %s:%d，API %s:%d\n",
-           max_context, prefill_chunk ? prefill_chunk : (capacity.dense27 ? 512 : 8192), gamma_str.c_str(),
+    printf("配置：%d 上下文，prefill chunk %d，%s gamma=%s，engine %s:%d，API %s:%d\n",
+           max_context, prefill_chunk ? prefill_chunk : (capacity.dense27 ? 512 : 8192), q27_dflash?"DFlash2":"MTP",gamma_str.c_str(),
            engine_host.c_str(), engine_port, api_host.c_str(), api_port);
     if (kv_paged) {
         printf("KV：分页，页池 %d token（%d 路并发共享），RAM 检查点 %d 个\n",

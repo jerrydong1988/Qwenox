@@ -269,6 +269,14 @@ vision file controls are disabled for this text-only 27B backend, with an inline
 reason. Stored paths and flags are retained; displaying unsupported capability
 must never rewrite a profile. Flash and GGUF controls retain their behavior.
 
+Inference uses one labelled native select for Off / MTP / DFlash2. Only the
+selected mode's draft-length field is shown (MTP 1–3, DFlash2 1–7); each mode
+retains its own saved length. Off hides the length without deleting it. Invalid
+stored lengths remain visible for repair and block saving. Legacy profiles with
+both flags set display the existing DFlash2 precedence and are normalized to an
+exclusive selection on save. Keyboard focus returns to the select after a mode
+change. These settings describe the next start, never an immediate runtime swap.
+
 ### Dialogs and feedback
 
 Standard dialogs use a card width of `min(460px,92vw)` and the file browser uses `min(760px,94vw)` with a maximum height of (82vh). Actions align right and wrap when necessary. The implementation uses named native `dialog` elements opened with `showModal()`, initial control focus, Tab containment, Escape dismissal and focus restoration to the invoking control or active tab.

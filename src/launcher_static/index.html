@@ -201,6 +201,8 @@ const FIELDS = [
   {k:"GDEC_QWEN27_MTP", tab:"i", grp:"misc", type:"check", nameZh:"27B 内置 MTP", nameEn:"27B embedded MTP",
    helpZh:"使用主 HGN 内的 MTP 权重，无需外挂文件；DFlash2 开启时优先使用 DFlash2。", helpEn:"Uses MTP weights inside the main HGN; no sidecar needed. DFlash2 takes priority when enabled."},
   {k:"GDEC_QWEN27_MTP_GAMMA", tab:"i", grp:"misc", type:"int", nameZh:"27B 草稿长度", nameEn:"27B draft length"},
+  {k:"GDEC_QWEN27_DFLASH", tab:"i", grp:"misc", type:"check", nameZh:"DFlash2", nameEn:"DFlash2"},
+  {k:"GDEC_QWEN27_DFLASH_GAMMA", tab:"i", grp:"misc", type:"int", nameZh:"DFlash2 草稿长度", nameEn:"DFlash2 draft length"},
   {k:"GDEC_QWEN27_PREFILL_MODE", tab:"i", grp:"misc", type:"select", nameZh:"27B 预填充精度", nameEn:"27B prefill precision", opts:[["compensated","补偿精度","Compensated"],["fp32","FP32 参考路径","FP32 reference"]]},
   {k:"GDEC_GR_COMBINE_SIG", tab:"i", grp:"misc", type:"check", nameZh:"Flash：合并残差系数", nameEn:"Flash: combined residual coefficients"},
   {k:"GDEC_AXPY_SG_OUT", tab:"i", grp:"misc", type:"check", nameZh:"Flash：融合输出更新", nameEn:"Flash: fused output update"},
@@ -282,7 +284,7 @@ const GROUPS = {
   net:["网络与端口","Network & ports"], reqlog:["请求日志（注意隐私）","Request logging (privacy)"],
 };
 const FMAP = Object.fromEntries(FIELDS.map(f => [f.k, f]));
-const RANGES = {MTP_GAMMA:[0,8], RCKPT_MAX:[0,1024], GDEC_QWEN27_MTP_GAMMA:[1,3],ENGINE_PORT:[1,65535], API_PORT:[1,65535], MAX_CONTEXT:[1024,1048576], PARALLEL:[1,8],
+const RANGES = {MTP_GAMMA:[0,8], RCKPT_MAX:[0,1024], GDEC_QWEN27_MTP_GAMMA:[1,3],GDEC_QWEN27_DFLASH_GAMMA:[1,7],ENGINE_PORT:[1,65535], API_PORT:[1,65535], MAX_CONTEXT:[1024,1048576], PARALLEL:[1,8],
   KV_POOL_TOKENS:[0,16777216], PREFILL_CHUNK:[0,1048576], CONC_PREFILL_CHUNK:[0,1048576],
   KVSNAP_MAX_GB:[0,65536], MAX_IMAGES:[1,256], REQLOG_LEVEL:[0,9], MEMORY_CAP_GB:[1,2048],
   MIN_AVAILABLE_GB:[1,4096], START_TIMEOUT:[30,86400], STALL_TIMEOUT:[5,3600], GDEC_API_FIRST_TOKEN_TIMEOUT_S:[1,86400]};
@@ -599,10 +601,41 @@ function renderPane(){
       if(capacityOf(S.draft).dense27 && ["KV_PAGED","KV_POOL_MODE","KV_POOL_TOKENS"].includes(f.k)) continue;
       if(eff(S.draft,"KV_PAGED")==="0" && ["KV_POOL_MODE","KV_POOL_TOKENS"].includes(f.k)) continue;
       if (f.grp !== g){ g = f.grp; pane.append(el("h3", {text:GROUPS[g][LANG === "zh" ? 0 : 1]})); }
+      if(capacityOf(S.draft).dense27 && ["GDEC_QWEN27_MTP","GDEC_QWEN27_MTP_GAMMA","GDEC_QWEN27_DFLASH","GDEC_QWEN27_DFLASH_GAMMA"].includes(f.k)){
+        if(f.k==="GDEC_QWEN27_MTP")renderDraftControls(pane);
+        continue;
+      }
       pane.append(mkRow(f));
     }
   }
   refreshMarks();
+}
+
+function renderDraftControls(pane){
+  const state=QwenoxModelSupport.draftState(S.draft.v);
+  const locked=isEnv("GDEC_QWEN27_MTP")||isEnv("GDEC_QWEN27_DFLASH");
+  const select=el("select",{id:"q27DraftMode",disabled:locked,"aria-describedby":"q27DraftHelp",onchange:ev=>{
+    S.draft.v=QwenoxModelSupport.selectDraftMode(S.draft.v,ev.target.value);
+    renderPane();changed();$("#q27DraftMode")?.focus();
+  }},[["serial",say("关闭","Off")],["MTP","MTP"],["DFlash2","DFlash2"]].map(([value,text])=>el("option",{value,text})));
+  select.value=state.effective;
+  const help=say("使用 HGN 内置草稿，无需外挂文件。MTP 与 DFlash2 仅启用一种；保存后下次启动生效。","Uses embedded HGN drafts; no sidecar required. Select one mode. Saved changes apply on the next start.");
+  const ctl=el("div",{class:"fctl"},[el("div",{class:"fline"},select),el("div",{id:"q27DraftHelp",class:"fhelp",text:help})]);
+  if(locked)ctl.append(el("div",{class:"envtag",text:t("env_tag"),title:t("env_help")}));
+  if(state.mtp&&state.dflash)ctl.append(el("div",{class:"fhelp",text:say("旧方案同时启用了两项，当前按 DFlash2 运行；保存后会统一为互斥设置。","Both legacy flags are on; DFlash2 takes priority. Saving makes the selection exclusive.")}));
+  pane.append(el("div",{class:"frow"},[el("label",{class:"flab",for:"q27DraftMode",text:say("27B 推测解码","27B speculative decoding")}),ctl]));
+  if(state.effective!=="serial"){
+    const key=state.dflash?"GDEC_QWEN27_DFLASH_GAMMA":"GDEC_QWEN27_MTP_GAMMA",max=state.dflash?7:3;
+    const row=mkRow({...FMAP[key],nameZh:`${state.effective} 草稿长度`,nameEn:`${state.effective} draft length`,
+      helpZh:`每轮额外草稿数：1–${max}。两种模式分别保存长度；更长不一定更快。`,helpEn:`Extra draft tokens per round: 1–${max}. Each mode retains its own length; longer is not always faster.`});
+    row.querySelector("input").setAttribute("aria-label",`${state.effective} ${say("草稿长度","draft length")}`);
+    pane.append(row);
+  }
+  // Invalid inactive lengths must remain visible: the engine validates both.
+  for(const key of ["GDEC_QWEN27_MTP_GAMMA","GDEC_QWEN27_DFLASH_GAMMA"]){
+    const active=state.effective!=="serial" && key===(state.dflash?"GDEC_QWEN27_DFLASH_GAMMA":"GDEC_QWEN27_MTP_GAMMA");
+    if(!active&&validate(S.draft)[key])pane.append(mkRow({...FMAP[key],helpZh:"保存的长度无效，请先修正。",helpEn:"Correct the invalid saved length before saving."}));
+  }
 }
 
 function setVal(k, v){
@@ -711,8 +744,7 @@ function renderEmbeddedDraftSummary(){
   if(!host||!S.draft)return;
   host.hidden=!capacityOf(S.draft).dense27;
   if(host.hidden){host.replaceChildren();delete host.dataset.signature;return;}
-  // DFlash2 is an existing private profile key. Observe it without adding a
-  // default to the draft or writing it when an unrelated setting is saved.
+  // Display the same effective selection used by the inference controls.
   const values={...S.cfg?.values,...S.draft.v};
   const state=QwenoxModelSupport.draftState(values);
   const dirty=isDirty();
@@ -1134,7 +1166,8 @@ function coupleCapacity(){
 function renderCapacitySummary(){
   const host=$("#capacitySummary");if(!host)return;
   const c=capacityOf(S.draft);
-  const signature=JSON.stringify([c,LANG,eff(S.draft,"GDEC_QWEN27_MTP"),isDirty(),Object.keys(validate(S.draft))]);
+  const draftMode=QwenoxModelSupport.draftState(S.draft.v).effective;
+  const signature=JSON.stringify([c,LANG,draftMode,isDirty(),Object.keys(validate(S.draft))]);
   if(host.dataset.signature===signature)return;host.dataset.signature=signature;host.replaceChildren();
   if(!Number.isFinite(c.required))return;
   const nonpaged=eff(S.draft,"KV_PAGED")==="0";
@@ -1143,7 +1176,7 @@ function renderCapacitySummary(){
     say(`${fmtK(c.context)} / 请求 · ${c.parallel} 路 · 非分页 KV`,`${fmtK(c.context)} per request · ${c.parallel} slots · non-paged KV`):
     say(`${fmtK(c.context)} / 请求 × ${c.parallel} 路 = ${fmtK(c.required)} 足额 KV`,`${fmtK(c.context)} per request × ${c.parallel} slots = ${fmtK(c.required)} full KV`)}));
   host.append(el("p",{class:"fhelp",text:c.dense27?
-    say(`按当前配置，KV 约需 ${(c.context*(16+(eff(S.draft,"GDEC_QWEN27_MTP")==="1"?1:0))*2*1024*4/2**30).toFixed(1)} GiB；不含权重和工作区。`,`Configured KV allocation is about ${(c.context*(16+(eff(S.draft,"GDEC_QWEN27_MTP")==="1"?1:0))*2*1024*4/2**30).toFixed(1)} GiB, excluding weights and workspace.`):nonpaged?
+    say(`主模型 KV 约需 ${(c.context*(16+(draftMode==="MTP"?1:0))*2*1024*4/2**30).toFixed(1)} GiB；不含权重、DFlash2 草稿 KV 和工作区。`,`Main-model KV allocation is about ${(c.context*(16+(draftMode==="MTP"?1:0))*2*1024*4/2**30).toFixed(1)} GiB, excluding weights, DFlash2 draft KV and workspace.`):nonpaged?
     say("非分页模式按单请求窗口分配 KV，不使用共享页池。","Non-paged KV is allocated per request, without a shared page pool."):
     say(`当前池 ${fmtK(c.pool)}。上下文包含所有输入和输出；客户端容量需单独同步。`,`Current pool: ${fmtK(c.pool)}. Context includes all input and output; synchronize client limits separately.`)}));
   for (const code of new Set(Object.values(c.errors))) host.append(el("p",{class:"sync-error",role:"alert",text:capacityError(code)}));

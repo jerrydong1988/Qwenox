@@ -12,7 +12,14 @@
   function unsupported(dense27,key){
     return dense27 && ["VISION_FILE","MAX_IMAGES","MTP_FILE"].includes(key);
   }
-  const api={draftState,unsupported};
+  function selectDraftMode(values,mode){
+    if(!["serial","MTP","DFlash2"].includes(mode))throw new Error("Unknown 27B draft mode");
+    return {...values,GDEC_QWEN27_MTP:mode==="MTP"?"1":"0",
+      GDEC_QWEN27_DFLASH:mode==="DFlash2"?"1":"0",
+      GDEC_QWEN27_MTP_GAMMA:String(values.GDEC_QWEN27_MTP_GAMMA??"").trim()||"3",
+      GDEC_QWEN27_DFLASH_GAMMA:String(values.GDEC_QWEN27_DFLASH_GAMMA??"").trim()||"4"};
+  }
+  const api={draftState,selectDraftMode,unsupported};
   if(typeof module==="object"&&module.exports)module.exports=api;
   else root.QwenoxModelSupport=api;
 })(typeof globalThis!=="undefined"?globalThis:this);

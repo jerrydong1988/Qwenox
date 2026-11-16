@@ -169,6 +169,7 @@ bool is_launcher_key(const std::string& key) {
 const std::pair<const char*, const char*> kDefaults[] = {
     {"API_MODEL", "qwen3.8-flash-next"},
     {"GDEC_QWEN27_MTP", "0"}, {"GDEC_QWEN27_MTP_GAMMA", "3"},
+    {"GDEC_QWEN27_DFLASH", "0"}, {"GDEC_QWEN27_DFLASH_GAMMA", "4"},
     {"GDEC_QWEN27_PREFILL_MODE", "compensated"}, {"GDEC_V2_HT_DEQ_EXACT", "1"},
     {"GDEC_API_FIRST_TOKEN_TIMEOUT_S", "1800"},
     {"GDEC_GR_COMBINE_SIG", "0"}, {"GDEC_AXPY_SG_OUT", "0"}, {"GDEC_LT_BUCKET", "0"},
@@ -1194,6 +1195,9 @@ void handle_profiles_post(const http::Request& q, http::Response* r, http::Strea
         for (auto it=data.begin();it!=data.end();++it) if(it.key()!="weights_ver") merged[it.key()]=it.value().get<std::string>();
         const auto capacity=launcher_capacity::evaluate(merged,data.value("weights_ver",std::string("v2"))=="gguf"?"":resolved(merged,"MODEL_FILE"));
         if(!capacity.error.empty())http::fail(400,capacity.error);
+        if(capacity.dense27 && svcconf::cfg(merged,"GDEC_QWEN27_DFLASH","0")=="1" && svcconf::cfg(merged,"GDEC_QWEN27_MTP","0")=="1"){
+            merged["GDEC_QWEN27_MTP"]="0";data["GDEC_QWEN27_MTP"]="0";
+        }
         merged["KV_POOL_TOKENS"]=std::to_string(capacity.pool);
         std::string error;
         if(!svcconf::validate_conf(merged,&error)||!extra_validate(merged,&error))http::fail(400,error);
@@ -1501,8 +1505,13 @@ bool extra_validate(const svcconf::Conf& conf, std::string* err) {
     }
     if (!int_range("MTP_GAMMA", "0", 0, 8)) return false;
     if (!int_range("GDEC_QWEN27_MTP_GAMMA", "3", 1, 3)) return false;
+    if (!int_range("GDEC_QWEN27_DFLASH_GAMMA", "4", 1, 7)) return false;
     if (!int_range("GDEC_API_FIRST_TOKEN_TIMEOUT_S", "1800", 1, 86400)) return false;
-    for (const char* key : {"GDEC_QWEN27_MTP", "GDEC_GR_COMBINE_SIG", "GDEC_AXPY_SG_OUT", "GDEC_LT_BUCKET", "GDEC_V2_HT_DEQ_EXACT", "QWENOX_GG_WMMA"}) {
+    for(const char* key:{"GDEC_QWEN27_MTP","GDEC_QWEN27_DFLASH"}){
+        const auto value=svcconf::cfg(conf,key,"0");
+        if(value!="0"&&value!="1"){*err=std::string(key)+" must be 0 or 1";return false;}
+    }
+    for (const char* key : {"GDEC_GR_COMBINE_SIG", "GDEC_AXPY_SG_OUT", "GDEC_LT_BUCKET", "GDEC_V2_HT_DEQ_EXACT", "QWENOX_GG_WMMA"}) {
         const auto it = conf.find(key);
         if (it != conf.end() && !it->second.empty() && !int_range(key, "0", 0, 1)) return false;
     }
@@ -1613,6 +1622,9 @@ void handle_config_post(const http::Request& q, http::Response* r, http::Stream*
         merged["ROPE_FACTOR"] = vals["ROPE_FACTOR"];
         const auto capacity = launcher_capacity::evaluate(merged, effective_wv == "gguf" ? "" : resolved(merged, "MODEL_FILE"));
         if (!capacity.error.empty()) http::fail(400, capacity.error);
+        if(capacity.dense27 && svcconf::cfg(merged,"GDEC_QWEN27_DFLASH","0")=="1" && svcconf::cfg(merged,"GDEC_QWEN27_MTP","0")=="1"){
+            merged["GDEC_QWEN27_MTP"]="0";vals["GDEC_QWEN27_MTP"]="0";
+        }
         vals["KV_POOL_TOKENS"] = std::to_string(capacity.pool);
         merged["KV_POOL_TOKENS"] = vals["KV_POOL_TOKENS"];
         vals["KV_POOL_MODE"] = capacity.automatic ? "auto" : "shared";
