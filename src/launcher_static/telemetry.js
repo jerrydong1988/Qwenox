@@ -22,7 +22,23 @@
     }
     return proposed ? accepted/proposed : null;
   }
-  const api = {observe, acceptance, numeric};
+  function connection(service={}, values={}){
+    const active=service.api?.up || ["spawning","waiting_engine","waiting_api","running","stopping"].includes(service.state);
+    function base(address){
+      try{const u=new URL(address);if(!["http:","https:"].includes(u.protocol)||u.username||u.password)return "";
+        if(u.hostname==="0.0.0.0")u.hostname="127.0.0.1";
+        u.search="";u.hash="";u.pathname=u.pathname.replace(/\/+$/,"").replace(/\/v1$/,"")+"/v1";return u.href;
+      }catch{return "";}
+    }
+    if(active){
+      const model=service.api?.up&&typeof service.health?.model==="string"?service.health.model:"";
+      return {mode:model?"running":"waiting",model,url:service.api?.up?base(service.console_url):""};
+    }
+    const host=values.API_HOST||"127.0.0.1",port=String(values.API_PORT||"");
+    return {mode:"saved",model:typeof values.API_MODEL==="string"?values.API_MODEL:"",
+      url:/^\d+$/.test(port)&&Number(port)>0&&Number(port)<=65535?base("http://"+host+":"+port):""};
+  }
+  const api = {observe, acceptance, numeric, connection};
   if (typeof module === "object" && module.exports) module.exports=api;
   else root.QwenoxTelemetry=api;
 })(typeof globalThis === "object" ? globalThis : this);

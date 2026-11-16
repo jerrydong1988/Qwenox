@@ -28,6 +28,11 @@ main{flex:1;min-height:0;display:flex;width:100%;margin:auto}aside{flex:0 0 240p
 .support-label {font-size:12px;font-weight:600;color:var(--dim);}
 .capacity-summary p {margin:8px 0 12px;max-width:78ch;}
 .capacity-warning {color:var(--warn);line-height:1.6;}
+.connection-info{margin:0 0 20px;padding:16px 0;border-top:1px solid var(--line)}
+.connection-heading{display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center;margin-bottom:12px;font-size:12px}.connection-heading b{font-size:13px}.connection-heading span{color:var(--dim)}
+.connection-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px}.connection-field{min-width:0}.connection-field label{display:block;margin-bottom:6px;font-size:12px;color:var(--dim)}
+.connection-value{display:flex;align-items:center;gap:8px;min-width:0}.connection-value input{flex:1;min-width:0;width:100%;font:13px Consolas,"Cascadia Mono",monospace;color:var(--ink);background:var(--inp);border:1px solid var(--line2);border-radius:4px;padding:7px 9px;box-sizing:border-box}.connection-value button{flex-shrink:0;min-width:54px}
+@media(max-width:760px){.connection-fields{grid-template-columns:minmax(0,1fr);gap:14px}}
 .chip:disabled {opacity:.45;cursor:not-allowed;}
 .chip:disabled:hover {border-color:var(--line2);background:transparent;}
 .sync-model {font-variant-numeric:tabular-nums;overflow-wrap:anywhere;margin:16px 0;}

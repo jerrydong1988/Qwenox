@@ -6,6 +6,12 @@ inspection and request overrides. The header and launcher tray no longer link
 to the legacy API dashboard. Existing API dashboard routes remain available to
 old bookmarks; this change does not require replacing the inference binary.
 
+The overview shows the OpenAI-compatible Base URL (including `/v1`) and wire
+model ID with separate copy buttons. While a service is active these values
+come from its observed endpoint/health, even if a different next-start profile
+is selected. While stopped they come from saved settings, with an explicit
+startup notice; unconfirmed startup values are not substituted from a draft.
+
 Runtime pages address the **running service**, not a newly selected or edited
 next-start profile. The local bridge uses the launcher's saved running API
 credential without returning it to JavaScript. It refuses non-loopback launcher

@@ -31,7 +31,7 @@
     <div class="savebar" id="savebar"></div>
   </section>
 </main>
-<div id="toast"></div>
+<div id="toast" role="status" aria-live="polite" aria-atomic="true"></div>
 <div id="modalHost"></div>
 
 <script src="/telemetry.js"></script>
@@ -1637,10 +1637,31 @@ function measurement(id,label,unit,hint){
   return el("div",{class:"measurement"},[el("div",{class:"label",text:label}),
     el("div",{class:"value"},[el("span",{id,text:"—"}),el("small",{text:unit})]),el("div",{class:"hint",text:hint})]);
 }
+function connectionFields(){
+  const fields=el("div",{class:"connection-fields"});
+  for(const [key,label,copy] of [["url",say("API 地址（Base URL）","API address (Base URL)"),say("复制 API 地址","Copy API address")],
+                                ["model",say("模型 ID（model）","Model ID (model)"),say("复制模型 ID","Copy model ID")]]){
+    const input=el("input",{id:"connection-"+key,type:"text",readOnly:true,spellcheck:false,"aria-label":label});
+    const button=el("button",{id:"copy-connection-"+key,type:"button",class:"btn ghost mini",text:say("复制","Copy"),"aria-label":copy,
+      onclick:async()=>{fillConnection();const value=input.value;if(!value)return;
+        try{await navigator.clipboard.writeText(value);toast(key==="url"?say("API 地址已复制","API address copied"):say("模型 ID 已复制","Model ID copied"));}
+        catch{input.focus();input.select();toast(say("自动复制失败，已选中文本，请按 Ctrl+C 复制。","Copy unavailable. Text selected; press Ctrl+C to copy."),true);}}});
+    fields.append(el("div",{class:"connection-field"},[el("label",{"for":input.id,text:label}),el("div",{class:"connection-value"},[input,button])]));
+  }
+  return el("section",{class:"connection-info","aria-label":say("客户端连接信息","Client connection information")},[
+    el("div",{class:"connection-heading"},[el("b",{text:say("客户端连接","Client connection")}),el("span",{id:"connectionScope"})]),fields]);
+}
+function fillConnection(){
+  if(!$("#connectionScope"))return;
+  const info=QwenoxTelemetry.connection(S.svc,S.cfg?.values);
+  setText("connectionScope",info.mode==="running"?say("当前运行服务","Currently running service"):info.mode==="waiting"?say("等待 API 确认连接信息","Waiting for API connection details"):say("已保存方案 · 启动后可连接","Saved profile · available after startup"));
+  for(const key of ["url","model"]){const input=$("#connection-"+key);if(input.value!==info[key])input.value=info[key];input.title=info[key];input.placeholder=say("暂不可用","Not available yet");$("#copy-connection-"+key).disabled=!info[key];}
+}
 function renderOverview(pane){
   pane.append(el("div",{class:"overview-head"},[
     el("div",{},[el("h2",{id:"overviewModel"}),el("p",{id:"overviewMeta"}),el("p",{id:"nextStart",class:"next-start"})]),
     el("button",{class:"btn ghost details-link",text:say("模型设置","Model settings"),onclick:()=>gotoTab("w")})]));
+  pane.append(connectionFields());
   pane.append(el("div",{class:"measurements"},[
     measurement("speedDecode",say("实时生成速度","Live generation"),"token/s",say("全部活动请求合计","All active requests")),
     measurement("speedPrefill",say("实时输入处理","Live prefill"),"token/s",say("按层进度估算，不含缓存命中","Layer-progress estimate, excluding cache hits")),
@@ -1664,7 +1685,8 @@ function fillOverview(){
   const name = active ? S.svc.health?.model || runningName || say("正在启动模型","Starting model") : S.sel || t("unsaved_name");
   setText("overviewModel",name);
   const data=active && runningName && S.prof[runningName] ? S.prof[runningName] : profileFromCfg();
-  setText("overviewMeta", (t("st")[S.svc.state] || "")+" · "+(active ? (S.svc.console_url || say("等待 API 就绪","Waiting for API")) + (S.svc.engine?.external ? say(" · 由原启动器管理"," · Managed externally") : "") : summarize(data).line));
+  setText("overviewMeta", (t("st")[S.svc.state] || "")+" · "+(active ? (S.svc.api?.up?say("API 已就绪","API ready"):say("等待 API 就绪","Waiting for API")) + (S.svc.engine?.external ? say(" · 由原启动器管理"," · Managed externally") : "") : summarize(data).line));
+  fillConnection();
   setText("nextStart",active && runningName && runningName!==S.sel ? say("下次启动：","Next start: ")+(S.sel || t("unsaved_name")) : "");
   setText("speedDecode",number(MT.rates?.decode,1));setText("speedPrefill",number(MT.rates?.prefill,1));
   setText("activeCount",number(MT.rates?.requests));setText("sessionOutput",number(MT.rates?.output));
