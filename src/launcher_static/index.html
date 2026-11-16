@@ -53,7 +53,7 @@ zh:{
   editing:"正在编辑：", editing_unsaved:"正在编辑：当前配置（未存为方案）",
   w_note:"选中的方案就是下次启动用的配置。点左侧方案即切换；这里的修改先存在草稿里，点「保存」才写入。",
   i_note:"推理设置属于方案，跟权重一起保存、一起切换。",
-  m_note:"本机设置不属于任何方案，所有方案共用（端口、请求日志）。",
+  m_note:"本机设置不属于任何方案，所有方案共用（端口、API Key、请求日志）。",
   wv_title:"权重格式",
   wv_v1:"单文件 HGN", wv_v1s:"主权重单文件，可选外挂权重",
   wv_v2:"分离式 HGN", wv_v2s:"主权重 + 独立 n-gram 表",
@@ -125,7 +125,7 @@ en:{
   editing:"Editing: ", editing_unsaved:"Editing: current config (not a profile)",
   w_note:"The selected profile is what the next start uses. Click a profile on the left to switch; edits here stay in a draft until you click Save.",
   i_note:"Inference settings belong to the profile and switch together with the weights.",
-  m_note:"Machine settings are shared by all profiles (ports, request logging).",
+  m_note:"Machine settings are shared by all profiles (ports, API key, request logging).",
   wv_title:"Weight format",
   wv_v1:"Single-file HGN", wv_v1s:"Main weights with optional overlays",
   wv_v2:"Split HGN", wv_v2s:"Main weights + separate n-gram table",
@@ -266,6 +266,8 @@ const FIELDS = [
   {k:"API_HOST", tab:"m", grp:"net", type:"text", nameZh:"API 监听地址", nameEn:"API bind address",
    helpZh:"0.0.0.0 = 所有网卡；127.0.0.1 = 仅本机", helpEn:"0.0.0.0 = all interfaces; 127.0.0.1 = local only"},
   {k:"API_PORT", tab:"m", grp:"net", type:"int", nameZh:"API 端口", nameEn:"API port"},
+  {k:"API_KEY", tab:"m", grp:"net", type:"secret", nameZh:"API Key", nameEn:"API Key",
+   helpZh:"所有模型共用，保存并重启服务后生效。客户端使用相同密钥；健康检查公开，控制台数据需要密钥。密钥保存在本机 service.conf，请勿分享该文件。", helpEn:"Shared by all models. Save and restart to apply; clients must use the same key. Health remains public; console data requires the key. Stored in local service.conf; keep that file private."},
   {k:"ENGINE_HOST", tab:"m", grp:"net", type:"text", nameZh:"引擎监听地址", nameEn:"Engine bind address",
    helpZh:"引擎行协议，默认仅本机", helpEn:"Engine line protocol; local only by default"},
   {k:"ENGINE_PORT", tab:"m", grp:"net", type:"int", nameZh:"引擎端口", nameEn:"Engine port"},
@@ -375,7 +377,7 @@ const fieldVisible = (f, wv) => {
 };
 
 function draftFromCfg(){
-  const c = S.cfg, d = {wv: c.weights_ver || "v2", v:{}, on:{}};
+  const c = S.cfg, d = {wv: c.weights_ver || "v2", v:{}, on:{}, clearApiKey:false};
   for (const f of FIELDS){
     const v = (c.values && f.k in c.values) ? String(c.values[f.k]) : "";
     d.v[f.k] = f.k==="KV_POOL_MODE" && !v ? "auto" : v;
@@ -383,10 +385,11 @@ function draftFromCfg(){
   }
   return d;
 }
-const clone = d => ({wv:d.wv, v:{...d.v}, on:{...d.on}});
+const clone = d => ({wv:d.wv, v:{...d.v}, on:{...d.on}, clearApiKey:!!d.clearApiKey});
 
 // 字段的生效值（落盘值）
 function eff(d, k){
+  if(k==="API_KEY")return d.clearApiKey?"":String(d.v[k]??"");
   const f = FMAP[k];
   if (f.opt && !d.on[k]) return "";
   let v = String(d.v[k] ?? "").trim();
@@ -401,6 +404,7 @@ function dirtyKeys(){
   if (S.draft.wv !== S.base.wv) out.push("weights_ver");
   for (const f of FIELDS){
     if (!fieldVisible(f, S.draft.wv) || isEnv(f.k)) continue;
+    if(f.k==="API_KEY"){if(S.draft.clearApiKey || eff(S.draft,f.k))out.push(f.k);continue;}
     if (eff(S.draft, f.k) !== eff(S.base, f.k)) out.push(f.k);
   }
   return out;
@@ -416,7 +420,9 @@ function validate(d){
   for (const f of FIELDS){
     if (!vis(f)) continue;
     const v = eff(d, f.k);
-    if (["int","ctx","par"].includes(f.type)){
+    if(f.type==="secret"){
+      if(v && !/^[A-Za-z0-9._~+\/=-]{1,256}$/.test(v))err[f.k]=say("密钥需为 1–256 位字母、数字或 . _ ~ + / = -，不含空格。","Use 1–256 letters, digits or . _ ~ + / = -, without spaces.");
+    } else if (["int","ctx","par"].includes(f.type)){
       const n = parseIntStrict(v);
       if (Number.isNaN(n)){ err[f.k] = t("v_int"); continue; }
       const r = RANGES[f.k];
@@ -660,7 +666,17 @@ function mkRow(f){
     disabled:env, placeholder:unsupported?say("无需填写","Not applicable"):(S.cfg.defaults && S.cfg.defaults[k]) || "",
     oninput:ev => setVal(k, ev.target.value)});
 
-  if (f.type === "check"){
+  if (f.type === "secret"){
+    const inp=textInput();inp.type="password";inp.autocomplete="new-password";inp.maxLength=256;
+    inp.placeholder=d.clearApiKey?say("保存后关闭鉴权","Save to disable authentication"):S.cfg.api_key_set?say("已设置；输入可替换，留空保持","Configured; enter to replace, leave empty to keep"):say("未设置；API 不要求密钥","Not configured; API key is optional");
+    const copy=el("button",{type:"button",class:"btn ghost mini",text:say("复制新密钥","Copy new key"),disabled:env||!d.v[k],onclick:async()=>{try{await navigator.clipboard.writeText(d.v[k]);toast(say("新密钥已复制","New key copied"));}catch{toast(say("复制失败，请显示后手动复制","Copy failed; reveal and copy manually"),true);}}});
+    inp.oninput=ev=>{d.clearApiKey=false;setVal(k,ev.target.value);copy.disabled=env||!ev.target.value;};
+    const show=el("button",{type:"button",class:"btn ghost mini",text:say("显示","Show"),disabled:env,onclick:()=>{inp.type=inp.type==="password"?"text":"password";show.textContent=inp.type==="password"?say("显示","Show"):say("隐藏","Hide");}});
+    const generate=el("button",{type:"button",class:"btn ghost mini",text:say("生成密钥","Generate key"),disabled:env,onclick:()=>{const bytes=crypto.getRandomValues(new Uint8Array(32));d.clearApiKey=false;inp.value="qw-"+Array.from(bytes,x=>x.toString(16).padStart(2,"0")).join("");setVal(k,inp.value);copy.disabled=false;inp.focus();}});
+    const clear=el("button",{type:"button",class:"btn ghost mini",text:d.clearApiKey?say("撤销清除","Undo clear"):say("清除已保存密钥","Clear saved key"),disabled:env||!S.cfg.api_key_set,onclick:()=>{d.clearApiKey=!d.clearApiKey;d.v[k]="";renderPane();changed();}});
+    line.append(inp,show,generate,copy,clear);
+    ctl.append(el("div",{class:"fhelp",text:say("生成后先复制到客户端，再保存；保存后的密钥不会回显。","Copy a generated key to your clients before saving; saved keys are never returned.")}));
+  } else if (f.type === "check"){
     line.append(mkSwitch(d.v[k] === "1", env, on => setVal(k, on ? "1" : "0")));
   } else if (f.type === "select"){
     const s = el("select", {disabled:env, onchange:ev => setVal(k, ev.target.value)},
@@ -769,6 +785,7 @@ function mkSwitch(on, disabled, cb, label){
 
 function resetField(k){
   S.draft.v[k] = S.base.v[k];
+  if(k==="API_KEY")S.draft.clearApiKey=false;
   if (["MAX_CONTEXT","PARALLEL","KV_POOL_MODE","KV_PAGED"].includes(k)) coupleCapacity();
   if (k in S.base.on) S.draft.on[k] = S.base.on[k];
   renderPane(); changed();
@@ -1125,6 +1142,7 @@ function collectAll(){
   const vals = {};
   for (const f of FIELDS){
     if (!fieldVisible(f, S.draft.wv) || isEnv(f.k)) continue;
+    if(f.k==="API_KEY" && !S.draft.clearApiKey && !eff(S.draft,f.k))continue;
     vals[f.k] = eff(S.draft, f.k);
   }
   for (const [k,v] of Object.entries(S.cfg.values || {}))

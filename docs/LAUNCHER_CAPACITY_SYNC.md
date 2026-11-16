@@ -56,6 +56,25 @@ python tools/build_harness_sync.py
 
 ## 验证入口
 
+### API Key（本机设置）
+
+所有模型方案共用 `API_KEY`，保存到本机 `service.conf`，保存并重启服务后生效。
+留空默认不启用鉴权。界面输入框为空时保留已有密钥；要停用鉴权，点击“清除已保存密钥”后保存并重启。
+可以输入自己的密钥，或生成 256 位随机密钥；生成后先复制，保存后的密钥不会回显。
+配置文件和它的备份含明文密钥，应保留在受控的本机目录。
+
+客户端使用 `Authorization: Bearer <key>` 或 `X-API-Key: <key>`。
+客户端同步功能仍只同步模型与容量字段，不自动改写客户端凭证；启用密钥后需在各客户端填入相同值。
+启动器的性能指标代理会自动携带当前服务的密钥；保存新密钥不会中断尚未重启的服务监控。
+直接打开推理控制台时可输入密钥连接；该密钥只在页面内存中使用，刷新后需重新输入。
+`/health` 和控制台静态页面仍公开，推理、模型列表、性能数据及管理接口需要密钥。
+若额外设置了 `GDEC_API_ADMIN_KEY`，修改管理参数还需 `X-Admin-Key`。
+
+原生 Windows 和 Shell 启动器将 `API_KEY` 通过子进程环境变量 `GDEC_API_KEY` 传给 API，
+不放入命令行，日志只输出脱敏标记。直接运行 API 二进制时请设置 `GDEC_API_KEY`。
+
+### 自动检查
+
 ```powershell
 python tools/launcher_web_test.py --launcher PATH/launcher_settings.exe
 node tools/launcher_capacity_test.cjs
@@ -63,6 +82,8 @@ python tools/harness_sync_test.py
 python tools/harness_sync_http_test.py --launcher PATH/launcher_settings.exe --helper PATH/qwenox-harness-sync.exe
 node tools/launcher_telemetry_test.cjs
 python tools/launcher_metrics_test.py --launcher PATH/launcher_settings.exe
+python tools/launcher_auth_test.py --launcher PATH/launcher_settings.exe --start PATH/start_win.exe
+python tools/api_auth_test.py --api PATH/qwenox-win.exe
 python tools/api_first_token_timeout_test.py --api PATH/qwenox-win.exe
 ```
 

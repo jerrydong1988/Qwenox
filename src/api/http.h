@@ -89,6 +89,7 @@ class Server {
     bool listen(const std::string& host_port, std::string* err);
     void on(const std::string& method, const std::string& path, Handler h);
     void set_not_found(Handler h);
+    void set_request_filter(Handler h) { request_filter_ = std::move(h); }
     void run();  // blocks until stop()
 
     void stop() { running_ = false; }
@@ -108,6 +109,7 @@ class Server {
     };
     std::vector<Route> routes_;
     Handler not_found_;
+    Handler request_filter_;
     sock_t lfd_ = -1;
     int port_ = 0;
     std::atomic<bool> running_{false};

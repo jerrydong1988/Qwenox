@@ -1757,6 +1757,7 @@ static const char kDashboardHtml[] = R"HTMLDOC(<!doctype html>
           ><b id="page-label">运行总览</b>
         </div>
         <div class="row">
+          <button class="btn" id="api-access">API Key</button>
           <button class="btn" id="pause" aria-pressed="false">
             <i data-icon="pause"></i><span>暂停刷新</span></button
           ><button
@@ -2254,8 +2255,47 @@ static const char kDashboardHtml[] = R"HTMLDOC(<!doctype html>
     </dialog>
     <div id="toast" role="status" hidden></div>
 
+    <dialog id="api-auth" aria-labelledby="api-auth-title" style="width:min(420px,90vw);box-sizing:border-box;background:#151925;color:#edf1fa;border:1px solid #39425a;border-radius:10px;padding:24px">
+      <form id="api-auth-form" style="display:grid;gap:14px">
+        <h2 id="api-auth-title" style="margin:0">连接受保护的 API</h2>
+        <label for="api-auth-value">API Key</label>
+        <input id="api-auth-value" type="password" autocomplete="off" maxlength="256" required placeholder="输入启动器中设置的密钥" />
+        <p style="margin:0">仅在当前页面内存中使用，刷新页面后需重新输入。不会写入网址或浏览器存储。</p>
+        <p id="api-auth-error" role="alert" style="color:#ffb2b2;margin:0"></p>
+        <div class="row"><button class="btn" type="submit">连接</button><button class="btn" id="api-auth-cancel" type="button">取消</button><button class="btn" id="api-auth-clear" type="button">断开</button></div>
+      </form>
+    </dialog>
     <script>
+      // Keep access credentials in page memory only, and only send to this origin.
       "use strict";
+      const apiNativeFetch=window.fetch.bind(window);
+      let apiAccessKey="", apiAuthDismissed=false;
+      const apiAuthDialog=document.getElementById("api-auth");
+      function openApiAuth(){if(!apiAuthDialog.open)apiAuthDialog.showModal();document.getElementById("api-auth-value").focus();}
+      document.getElementById("api-access").onclick=()=>{apiAuthDismissed=false;openApiAuth();};
+      apiAuthDialog.addEventListener("cancel",()=>{apiAuthDismissed=true;document.getElementById("api-auth-value").value="";});
+      document.getElementById("api-auth-cancel").onclick=()=>{apiAuthDismissed=true;document.getElementById("api-auth-value").value="";apiAuthDialog.close();};
+      document.getElementById("api-auth-clear").onclick=()=>{apiAccessKey="";apiAuthDismissed=true;document.getElementById("api-auth-value").value="";document.getElementById("api-access").textContent="API Key";apiAuthDialog.close();};
+      window.fetch=async(input,options={})=>{
+        const url=new URL(typeof input==="string"?input:input.url,location.href);
+        const local=url.origin===location.origin;
+        if(local&&apiAccessKey){const headers=new Headers(options.headers);headers.set("Authorization","Bearer "+apiAccessKey);options={...options,headers};}
+        const response=await apiNativeFetch(input,options);
+        if(local&&response.status===401&&!apiAuthDismissed){
+          const body=await response.clone().json().catch(()=>null);
+          if(body?.error?.code==="invalid_api_key")openApiAuth();
+        }
+        return response;
+      };
+      document.getElementById("api-auth-form").onsubmit=async event=>{
+        event.preventDefault();const field=document.getElementById("api-auth-value"),error=document.getElementById("api-auth-error");error.textContent="";
+        try{const response=await apiNativeFetch("/v1/models",{cache:"no-store",headers:{Authorization:"Bearer "+field.value}});
+          if(!response.ok)throw new Error(response.status===401?"密钥不正确，请重新输入。":"连接失败，请检查服务状态。");
+          apiAccessKey=field.value;field.value="";apiAuthDismissed=false;apiAuthDialog.close();document.getElementById("api-access").textContent="API Key · 已连接";
+          tickHealth();tickLive();tickReqs();
+        }catch(e){error.textContent=e.message;}
+      };
+
       const $ = (id) => document.getElementById(id);
       const HEALTH_MS = 2000,
         REQ_MS = 10000,

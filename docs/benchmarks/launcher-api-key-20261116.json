@@ -1,0 +1,40 @@
+{
+  "timestamp_utc": "2026-11-16T07:44:04.866129+00:00",
+  "base_commit": "f55fcc1",
+  "scope": "Global optional API key, launcher UI, API enforcement and authenticated console/telemetry",
+  "tests": {
+    "api_auth_assertions": 59,
+    "launcher_auth_assertions": 35,
+    "launcher_web_assertions": 76,
+    "launcher_metrics_assertions": 19,
+    "disconnect_slots2": "PASS",
+    "capacity_policy": "PASS",
+    "telemetry_semantics_assertions": 20,
+    "inline_javascript_syntax": "PASS",
+    "browser": [
+      "masked configured field",
+      "generate creates unsaved draft",
+      "reset returns clean draft",
+      "console wrong fixture key refused",
+      "console valid fixture key reads live data",
+      "refresh requires key again",
+      "no console JS errors"
+    ]
+  },
+  "binaries": {
+    "gdec-api-win.exe": "a4a3f068b49af22e3fa463385d7c49f6e51ea595678563e7214df729ccc9a898",
+    "start_win.exe": "b502e64baa02b2eeffe1d838051bab2b4329eb89f0a6cc503eb876aa78845381",
+    "launcher_settings.exe": "d915849ff217098a373dbbc5e3663920d48a807d9eea49f96627e72d3a4e6836"
+  },
+  "limitations": [
+    "CPU fake-engine protocol checks, no model-weight or GPU kernel changes",
+    "Linux environment forwarding implemented but not executed on Linux",
+    "No 8K/32K or 256K GPU benchmark required or run"
+  ],
+  "production_policy": {
+    "api_key": "left unset",
+    "service_state": "idle",
+    "profiles_and_engine": "preserved"
+  },
+  "storage": "local service.conf; masked config responses; keys absent from process arguments and logs"
+}

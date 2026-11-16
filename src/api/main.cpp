@@ -54,6 +54,7 @@
 #include "toolparse.h"
 #include "vision.h"
 #include "../rope.h"
+#include "../api_key.h"
 
 namespace {
 
@@ -74,6 +75,7 @@ struct Config {
     // to the working directory, which every launcher sets to the repo root.
     std::string overrides_path = "data/api-overrides.json";
     std::string admin_key;  // env GDEC_API_ADMIN_KEY; empty = POST open (LAN)
+    std::string api_key;    // env GDEC_API_KEY; empty = existing open behavior
 };
 
 Config g_cfg;
@@ -1326,6 +1328,20 @@ bool admin_ok(const http::Request& q) {
            q.header("x-admin-key") == g_cfg.admin_key;
 }
 
+void require_api_key(const http::Request& q, http::Response* r, http::Stream*) {
+    // A public shell and health probe contain no credential. All data, model,
+    // inference and admin routes (including future routes) pass this filter.
+    if (g_cfg.api_key.empty() || (q.method == "GET" &&
+        (q.path == "/" || q.path == "/dashboard" || q.path == "/health"))) return;
+    const std::string auth = q.header("authorization");
+    if ((auth.size() >= 7 && http::to_lower(auth.substr(0,7)) == "bearer " &&
+         api_key::equal(auth.substr(7), g_cfg.api_key)) ||
+        api_key::equal(q.header("x-api-key"), g_cfg.api_key)) return;
+    r->set("WWW-Authenticate", "Bearer realm=\"Qwenox\"");
+    r->set("Cache-Control", "no-store");
+    http::fail(401, "A valid API key is required", "authentication_error", "invalid_api_key");
+}
+
 json overrides_state() {
     json j;
     {
@@ -1911,6 +1927,7 @@ void handle_dashboard(const http::Request&, http::Response* r, http::Stream*) {
 void handle_health(const http::Request&, http::Response* r, http::Stream*) {
     json j;
     j["status"] = "ok";
+    j["api_key_required"] = !g_cfg.api_key.empty();
     j["model"] = g_cfg.model;
     j["endpoints"] = json::array(
         {"/v1/chat/completions", "/v1/completions", "/v1/models",
@@ -3001,6 +3018,11 @@ int main(int argc, char** argv) {
     }
     // Environment, not argv: keeps the key out of `ps`.
     if (const char* k = std::getenv("GDEC_API_ADMIN_KEY")) g_cfg.admin_key = k;
+    if (const char* k = std::getenv("GDEC_API_KEY")) g_cfg.api_key = k;
+    if (!api_key::valid(g_cfg.api_key)) {
+        fprintf(stderr, "qwenox: invalid GDEC_API_KEY format (1-256 bearer-token characters, or empty)\n");
+        return 2;
+    }
     if (const char* t = std::getenv("GDEC_API_TOKCACHE"))
         g_tcache.set_capacity(std::strtoull(t, nullptr, 10));
     {
@@ -3029,6 +3051,7 @@ int main(int argc, char** argv) {
     const bool engine_probed = probe_engine(true);
 
     http::Server srv;
+    srv.set_request_filter(require_api_key);
     if (!srv.listen(g_cfg.listen, &err)) {
         fprintf(stderr, "qwenox: listen: %s\n", err.c_str());
         return 1;

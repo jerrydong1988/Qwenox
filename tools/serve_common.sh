@@ -230,6 +230,7 @@ serve_run() {
     sleep 1
   done
   kill -0 "$engine_pid" 2>/dev/null || fail '引擎已退出'
+  export GDEC_API_KEY="${API_KEY-}"
   "$API_EXE" --tokenizer "$TOKENIZER_DIR" \
     --engine "$engine_connect_host:$ENGINE_PORT" --host "$API_HOST" \
     --port "$API_PORT" --context "$MAX_CONTEXT" >"$API_LOG" 2>&1 9>&- 8>&- &

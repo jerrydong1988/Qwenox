@@ -553,6 +553,7 @@ void Server::serve_connection(sock_t fd, const std::string& remote) {
 
         bool ok = true;
         try {
+            if (request_filter_) request_filter_(req, &res, &st);
             if (hit != nullptr) {
                 hit->handler(req, &res, &st);
             } else if (method_exists) {

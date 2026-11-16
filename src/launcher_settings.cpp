@@ -50,6 +50,7 @@
 #include "engine_net.h"
 #include "service_conf.h"
 #include "launcher_capacity.h"
+#include "api_key.h"
 #include "version.h"
 #include "launcher_static_gen.inc"  // 生成物：build 脚本由 src/launcher_static/ 生成
 
@@ -147,10 +148,11 @@ const char* kExtraKeys[] = {
     "MODEL_DIR",       "MTP_GAMMA",     "RCKPT_MAX",     "MAX_IMAGES",
     "VIZ",             "REQLOG",        "REQLOG_DIR",    "REQLOG_LEVEL",
     "CONC_PREFILL_CHUNK", "PLE_URING",  "MEMORY_CAP_GB", "MIN_AVAILABLE_GB",
-    "START_TIMEOUT",   "STALL_TIMEOUT", "KV_POOL_MODE",
+    "START_TIMEOUT",   "STALL_TIMEOUT", "KV_POOL_MODE", "API_KEY",
 };
 
 bool is_model_key(const std::string& key) {
+    if (key == "GDEC_API_KEY") return false;
     return key.compare(0, 5, "GDEC_") == 0 || key == "QWENOX_GG_WMMA" ||
            key == "API_MODEL" || key == "MTP_GAMMA" || key == "RCKPT_MAX" ||
            key.compare(0, 5, "SPEC_") == 0 || key.compare(0, 3, "V2_") == 0 ||
@@ -186,6 +188,7 @@ const std::pair<const char*, const char*> kDefaults[] = {
     {"GGUF_VISION_FILE", "./models/mmproj-BF16.gguf"},
     {"ENGINE_HOST", "127.0.0.1"}, {"ENGINE_PORT", "8730"},
     {"API_HOST", "0.0.0.0"}, {"API_PORT", "8731"},
+    {"API_KEY", ""},
     {"MAX_CONTEXT", "262144"}, {"PARALLEL", "1"},
     {"KV_PAGED", "1"}, {"KV_POOL_TOKENS", "0"}, {"KV_POOL_MODE", "auto"},
     {"PREFILL_CHUNK", "0"}, {"CONC_PREFILL_CHUNK", "8192"},
@@ -211,6 +214,8 @@ const char* kLangMarker = "# start_win: lang=";
 
 std::mutex g_conf_mtx;
 svcconf::Conf g_conf;
+std::string g_running_api_key;
+bool g_running_key_known = false;  // guarded by g_conf_mtx; saved changes apply next start
 
 void reload_conf() {
     std::lock_guard<std::mutex> lk(g_conf_mtx);
@@ -222,6 +227,12 @@ void reload_conf() {
 std::string resolved(const svcconf::Conf& conf, const std::string& key) {
     if (key == "API_MODEL") return svcconf::cfg(conf, key.c_str(), default_of(key));
     return svcconf::cfg_optional(conf, key.c_str(), default_of(key));
+}
+
+std::string api_request_key() {
+    std::lock_guard<std::mutex> lock(g_conf_mtx);
+    const auto key = g_running_key_known ? g_running_api_key : resolved(g_conf, "API_KEY");
+    return api_key::valid(key) ? key : "";
 }
 
 std::string weights_ver() {
@@ -451,8 +462,10 @@ HttpReply http_call(const std::string& method, const std::string& host, int port
 #endif
     std::string req = method + " " + path + " HTTP/1.1\r\nHost: " + host + "\r\n"
                       "Connection: close\r\nContent-Type: application/json\r\n";
+    const std::string access_key = api_request_key();
+    if (!access_key.empty()) req += "Authorization: Bearer " + access_key + "\r\n";
     if (const char* k = getenv("QWENOX_API_ADMIN_KEY"))
-        if (*k) req += std::string("Authorization: Bearer ") + k + "\r\n";
+        if (*k) req += std::string("X-Admin-Key: ") + k + "\r\n";
     req += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
     size_t sent = 0;
     while (sent < req.size()) {
@@ -602,11 +615,19 @@ std::string newest_log(const std::string& prefix);
 
 bool poll_engine_from_api(uint64_t expected = UINT64_MAX) {
     const auto host = api_connect_host(); const auto port = api_port();
+    const auto observed_key = api_request_key();
     HttpReply r = http_call("GET", host, port, "/health", "", 1500);
     if (r.status != 200) return false;
     json j = json::parse(r.body, nullptr, false);
     if (!j.is_object() || !j.contains("engine_info_ready") || !j.contains("endpoints")) return false;
     const bool eng = j.value("engine_info_ready", false);
+    {
+        std::lock_guard<std::mutex> lock(g_conf_mtx);
+        if (!g_running_key_known) {
+            g_running_api_key = observed_key;
+            g_running_key_known = true;
+        }
+    }
     std::lock_guard<std::mutex> lk(g_mtx);
     if (expected != UINT64_MAX && expected != g_gen) return false;
     g_svc.running_health = j;
@@ -722,7 +743,8 @@ void do_start_windows(uint64_t gen) {
     };
     reload_conf();
     svcconf::Conf conf;
-    { std::lock_guard<std::mutex> lk(g_conf_mtx); conf = g_conf; }
+    { std::lock_guard<std::mutex> lk(g_conf_mtx); conf = g_conf;
+      g_running_api_key = resolved(conf, "API_KEY"); g_running_key_known = true; }
     std::string err;
     if (!svcconf::validate_conf(conf, &err)) { start_state("failed", err); return; }
     const std::string native = g_root + "\\start_win.exe";
@@ -868,6 +890,8 @@ void do_start_linux(uint64_t gen) {
         g_conf.clear();
         svcconf::load_conf(g_conf_path, &g_conf);
         conf = g_conf;
+        g_running_api_key = resolved(conf, "API_KEY");
+        g_running_key_known = true;
     }
     std::string err;
     if (!svcconf::validate_conf(conf, &err)) {
@@ -1415,12 +1439,14 @@ void handle_config_get(const http::Request&, http::Response* r, http::Stream*) {
         for (const auto& kv : kDefaults)
             if (is_model_key(kv.first) && std::find(keys.begin(), keys.end(), kv.first) == keys.end()) keys.push_back(kv.first);
         for (const auto& key : keys) {
-            vals[key] = resolved(g_conf, key);
+            vals[key] = key == "API_KEY" ? "" : resolved(g_conf, key);
             defs[key] = default_of(key);
             present[key] = g_conf.count(key) > 0;
             if (env_overridden(key)) envov.push_back(key);
         }
     }
+    { std::lock_guard<std::mutex> lock(g_conf_mtx);
+      j["api_key_set"] = !resolved(g_conf, "API_KEY").empty(); }
     j["values"] = std::move(vals);
     j["defaults"] = std::move(defs);
     j["present"] = std::move(present);
@@ -1488,6 +1514,7 @@ void handle_config_get(const http::Request&, http::Response* r, http::Stream*) {
 
 // validate_conf 之外的补充语义校验（与 serve_common.sh / engine_sup 的检查对齐）。
 bool extra_validate(const svcconf::Conf& conf, std::string* err) {
+    if (!api_key::valid(resolved(conf, "API_KEY"))) { *err = "API_KEY must be empty or 1-256 bearer-token characters"; return false; }
     auto int_range = [&](const char* key, const char* dflt, long lo, long hi) -> bool {
         const std::string v = svcconf::cfg(conf, key, dflt);
         long n = 0;

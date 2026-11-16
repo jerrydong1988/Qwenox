@@ -20,6 +20,8 @@ def main():
         def log_message(self,*args):pass
         def do_GET(self):
             counts[self.path]+=1
+            if self.path != '/health' and self.headers.get('Authorization') != 'Bearer fixture-running-key':
+                self.send_error(401);return
             if self.path=='/health':
                 value={'engine_info_ready':True,'endpoints':[],'model':'actual-running-model','slots':2,'queued':1}
             elif self.path=='/metrics/live':
@@ -46,7 +48,7 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix='qwenox-metrics-') as temp:
             root=Path(temp)
-            (root/'service.conf').write_text(f'API_PORT="{api.server_port}"\nENGINE_PORT="{ep}"\nAPI_HOST="127.0.0.1"\nENGINE_HOST="127.0.0.1"\nAPI_MODEL="next-start-model"\n')
+            (root/'service.conf').write_text(f'API_PORT="{api.server_port}"\nENGINE_PORT="{ep}"\nAPI_HOST="127.0.0.1"\nENGINE_HOST="127.0.0.1"\nAPI_MODEL="next-start-model"\nAPI_KEY="fixture-running-key"\n')
             env={k:v for k,v in os.environ.items() if not k.startswith(('GDEC_','QWENOX_'))}
             with (root/'web.log').open('w') as log:
                 child=subprocess.Popen([str(Path(args.launcher).resolve()),'--root',str(root),'--no-browser','--no-tray','--host','127.0.0.1','--port',str(port)],env=env,stdout=log,stderr=log,creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt' else 0)
@@ -66,6 +68,7 @@ def main():
                     check(one==two and one['summary']['requests']==7,'history returned consistently')
                     check(counts['/reqstat/summary']==1 and counts['/reqstat/tail?n=5']==1,'history cached across callers')
                     check(request('/api/config',{'values':{'API_PORT':str(next_port)}})[0]==200,'next-start endpoint changed')
+                    check(request('/api/config',{'values':{'API_KEY':'fixture-next-key'}})[0]==200,'next-start credential changed')
                     check(request('/api/metrics')[1]['available'],'live target stays on running endpoint')
                     check(request('/api/status')[1]['console_url']==f'http://127.0.0.1:{api.server_port}/','console endpoint stays pinned')
                     mode['value']='missing'

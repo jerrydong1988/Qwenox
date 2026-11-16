@@ -41,6 +41,7 @@
 #include "rope.h"
 #include "service_conf.h"
 #include "launcher_capacity.h"
+#include "api_key.h"
 
 #include "launch_win_icon.inc"  // kIconIco：托盘图标（tools/win_icon.py 生成）
 
@@ -1115,6 +1116,10 @@ int main(int argc, char** argv) {
         SetEnvironmentVariableA("GDEC_PREFILL_CHUNK",
                                 std::to_string(prefill_chunk).c_str());
 
+    const std::string access_key = cfg_optional("API_KEY", "");
+    if (!api_key::valid(access_key)) fail("API_KEY 格式无效：仅允许 1–256 位 Bearer token 字符或留空");
+    SetEnvironmentVariableA("GDEC_API_KEY", access_key.empty() ? nullptr : access_key.c_str());
+
     // Record the effective child environment in both dry runs and launcher logs.
     // GetEnvironmentVariable reads the Win32 environment updated above, unlike
     // the C runtime's original getenv snapshot.
@@ -1122,8 +1127,11 @@ int main(int argc, char** argv) {
     if (environment) {
         for (const char* item = environment; *item; item += strlen(item) + 1) {
             const char* equals = strchr(item, '=');
-            if (equals && engine_runtime_key(std::string(item, equals)))
-                printf("runtime %s\n", item);
+            if (equals && engine_runtime_key(std::string(item, equals))) {
+                const std::string key(item, equals);
+                if (key == "GDEC_API_KEY" || key == "GDEC_API_ADMIN_KEY") printf("runtime %s=<redacted>\n", key.c_str());
+                else printf("runtime %s\n", item);
+            }
         }
         FreeEnvironmentStringsA(environment);
     }
