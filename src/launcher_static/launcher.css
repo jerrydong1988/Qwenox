@@ -18,6 +18,14 @@ main{flex:1;min-height:0;display:flex;width:100%;margin:auto}aside{flex:0 0 240p
 /* Capacity and client synchronization extend the existing flat settings pages. */
 .capacity-summary {padding:16px 0 20px;border-bottom:1px solid var(--line);margin-bottom:20px;}
 .capacity-summary strong {font-size:14px;font-variant-numeric:tabular-nums;}
+.model-support {margin:24px 0 20px;}
+.model-support[hidden] {display:none;}
+.model-support h3 {margin-top:0;}
+.model-support p {max-width:80ch;}
+.draft-effective {font-size:14px;font-weight:600;margin:10px 0;}
+.draft-statuses {display:flex;flex-wrap:wrap;gap:8px 28px;font-size:13px;}
+.model-support .fhelp {margin-top:10px;line-height:1.6;}
+.support-label {font-size:12px;font-weight:600;color:var(--dim);}
 .capacity-summary p {margin:8px 0 12px;max-width:78ch;}
 .capacity-warning {color:var(--warn);line-height:1.6;}
 .chip:disabled {opacity:.45;cursor:not-allowed;}

@@ -36,6 +36,7 @@
 
 <script src="/telemetry.js"></script>
 <script src="/capacity.js"></script>
+<script src="/model-support.js"></script>
 <script>
 "use strict";
 // ============================================================================
@@ -197,7 +198,8 @@ const FIELDS = [
   {k:"API_MODEL", tab:"w", type:"text", nameZh:"API 模型名称", nameEn:"API model name"},
   {k:"MTP_GAMMA", tab:"i", grp:"misc", type:"int", nameZh:"Flash 草稿长度", nameEn:"Flash draft length", helpZh:"0 = 自动；1–8 = 固定", helpEn:"0 = auto; 1–8 = fixed"},
   {k:"RCKPT_MAX", tab:"i", grp:"cache", type:"int", nameZh:"内存检查点数量", nameEn:"RAM checkpoints"},
-  {k:"GDEC_QWEN27_MTP", tab:"i", grp:"misc", type:"check", nameZh:"27B MTP", nameEn:"27B MTP"},
+  {k:"GDEC_QWEN27_MTP", tab:"i", grp:"misc", type:"check", nameZh:"27B 内置 MTP", nameEn:"27B embedded MTP",
+   helpZh:"使用主 HGN 内的 MTP 权重，无需外挂文件；DFlash2 开启时优先使用 DFlash2。", helpEn:"Uses MTP weights inside the main HGN; no sidecar needed. DFlash2 takes priority when enabled."},
   {k:"GDEC_QWEN27_MTP_GAMMA", tab:"i", grp:"misc", type:"int", nameZh:"27B 草稿长度", nameEn:"27B draft length"},
   {k:"GDEC_QWEN27_PREFILL_MODE", tab:"i", grp:"misc", type:"select", nameZh:"27B 预填充精度", nameEn:"27B prefill precision", opts:[["compensated","补偿精度","Compensated"],["fp32","FP32 参考路径","FP32 reference"]]},
   {k:"GDEC_GR_COMBINE_SIG", tab:"i", grp:"misc", type:"check", nameZh:"Flash：合并残差系数", nameEn:"Flash: combined residual coefficients"},
@@ -208,8 +210,8 @@ const FIELDS = [
   {k:"MODEL_FILE", tab:"w", wv:["v1","v2"], type:"file", ext:[".hgn"], req:1, nameZh:"主模型", nameEn:"Main model"},
   {k:"NGRAM_FILE", tab:"w", wv:["v2"], type:"file", ext:[".hgn"], req:1, nameZh:"n-gram 表", nameEn:"n-gram table"},
   {k:"OVERLAY_FILE", tab:"w", wv:["v1"], type:"file", opt:1, ext:[".hgn"], nameZh:"overlay", nameEn:"Overlay"},
-  {k:"MTP_FILE", tab:"w", wv:["v1","v2"], type:"file", opt:1, ext:[".hgn"], nameZh:"MTP 草稿", nameEn:"MTP draft",
-   helpZh:"可选外挂草稿；HGN 内嵌 MTP 不受此开关控制", helpEn:"Optional sidecar; embedded HGN MTP is controlled separately"},
+  {k:"MTP_FILE", tab:"w", wv:["v1","v2"], type:"file", opt:1, ext:[".hgn"], nameZh:"外挂 MTP 文件", nameEn:"External MTP file",
+   helpZh:"仅控制额外加载的草稿文件；不控制主 HGN 内的 MTP。", helpEn:"Controls an additional draft file only, not MTP embedded in the main HGN."},
   {k:"VISION_FILE", tab:"w", wv:["v1","v2"], type:"file", opt:1, ext:[".hgn"], nameZh:"视觉塔", nameEn:"Vision tower",
    helpZh:"关闭后不支持图片输入", helpEn:"Off = no image input"},
   {k:"GGUF_FILE", tab:"w", wv:["gguf"], type:"file", ext:[".gguf"], req:1, nameZh:"主模型", nameEn:"Main model",
@@ -581,12 +583,16 @@ function renderPane(){
         S.draft.wv = wv; coupleCapacity(); renderPane(); changed(); }},
         [el("b", {text:t("wv_" + wv)}), el("span", {text:t("wv_" + wv + "s")})]));
     pane.append(cards);
+    pane.append(el("section", {id:"embeddedDraftSummary", class:"model-support", "aria-live":"polite"}));
     pane.append(el("h3", {text: LANG === "zh" ? "权重文件" : "Weight files"}));
     for (const f of FIELDS) if (f.tab === "w" && fieldVisible(f, S.draft.wv)) pane.append(mkRow(f));
     if (S.draft.wv === "gguf") pane.append(el("div", {class:"fhelp", style:"margin-top:8px", text:t("gguf_tok")}));
   } else {
     pane.append(el("div", {class:"note", text:t(S.tab + "_note")}));
-    if (S.tab === "i") pane.append(el("div", {id:"capacitySummary", class:"capacity-summary", "aria-live":"polite"}));
+    if (S.tab === "i"){
+      pane.append(el("section", {id:"embeddedDraftSummary", class:"model-support", "aria-live":"polite"}));
+      pane.append(el("div", {id:"capacitySummary", class:"capacity-summary", "aria-live":"polite"}));
+    }
     let g = null;
     for (const f of FIELDS){
       if (f.tab !== S.tab || !fieldVisible(f, S.draft.wv)) continue;
@@ -611,14 +617,15 @@ function setVal(k, v){
 function mkRow(f){
   const k = f.k, d = S.draft;
   const capacity=capacityOf(d);
-  const env = isEnv(k) || (capacity.dense27 && ["PARALLEL","KV_PAGED","KV_POOL_TOKENS","KV_POOL_MODE"].includes(k)) || (k==="KV_POOL_TOKENS" && capacity.automatic);
+  const unsupported=QwenoxModelSupport.unsupported(capacity.dense27,k);
+  const env = isEnv(k) || unsupported || (capacity.dense27 && ["PARALLEL","KV_PAGED","KV_POOL_TOKENS","KV_POOL_MODE"].includes(k)) || (k==="KV_POOL_TOKENS" && capacity.automatic);
   const line = el("div", {class:"fline"});
   const ctl = el("div", {class:"fctl"}, line);
   const row = el("div", {class:"frow", "data-k":k}, [
     el("div", {class:"flab"}, [el("div", {class:"fname", text:L(f, "name")}), el("div", {class:"fkey", text:k})]),
     ctl]);
-  const textInput = (cls) => el("input", {type:"text", class:cls || "", value:d.v[k] ?? "", spellcheck:"false",
-    disabled:env, placeholder:(S.cfg.defaults && S.cfg.defaults[k]) || "",
+  const textInput = (cls) => el("input", {type:"text", class:cls || "", value:unsupported&&f.opt&&!d.on[k]?"":d.v[k] ?? "", spellcheck:"false",
+    disabled:env, placeholder:unsupported?say("无需填写","Not applicable"):(S.cfg.defaults && S.cfg.defaults[k]) || "",
     oninput:ev => setVal(k, ev.target.value)});
 
   if (f.type === "check"){
@@ -682,14 +689,46 @@ function mkRow(f){
     if (f.unit) line.append(el("span", {class:"unit", text:f.unit}));
   }
   if (isEnv(k)) line.append(el("span", {class:"envtag", text:t("env_tag"), title:t("env_help")}));
-  line.append(el("button", {class:"iconbtn reset", title:t("reset"), text:LANG === "zh" ? "重置" : "Reset", onclick:() => resetField(k)}));
+  if(unsupported) line.append(el("span", {class:"support-label", text:k==="MTP_FILE"?say("27B 使用内置草稿","27B uses embedded drafts"):say("当前 27B 不支持","Unavailable for 27B")}));
+  line.append(el("button", {class:"iconbtn reset", disabled:unsupported, title:t("reset"), text:LANG === "zh" ? "重置" : "Reset", onclick:() => resetField(k)}));
   ctl.append(el("div", {class:"fmsg"}));
-  const help = capacity.dense27 && k==="PARALLEL" ? say("当前 27B 后端只支持一路推理。","The current 27B backend supports one inference slot.") :
+  const help = unsupported && k==="MAX_IMAGES" ? say("当前 27B HGN 后端不支持图片输入；保留此设置供支持视觉的方案使用。","The current 27B HGN backend does not accept images. This value is retained for vision-capable profiles.") :
+    unsupported && k==="VISION_FILE" ? say("当前 27B HGN 后端仅支持文本，不能使用 Flash-Next 的视觉塔。已保存的路径保持不变。","The current 27B HGN backend is text-only; Flash-Next vision weights are not compatible. Saved paths are preserved.") :
+    unsupported && k==="MTP_FILE" ? say("此 27B HGN 已内置 MTP 和 DFlash2，不接收外挂草稿。内置状态见上方；MTP 开关在「推理设置」。","This 27B HGN contains MTP and DFlash2 and does not accept a draft sidecar. See their status above; the embedded MTP switch is in Inference settings.") :
+    capacity.dense27 && k==="PARALLEL" ? say("当前 27B 后端只支持一路推理。","The current 27B backend supports one inference slot.") :
     capacity.dense27 && k==="PREFILL_CHUNK" ? say("0 = 默认 512；最大 512。","0 = default 512; maximum 512.") :
     k==="MAX_CONTEXT" ? say("所有输入与输出的合计上限；并发总容量由 KV 池单独管理。","Combined input and output limit. The KV pool separately manages total concurrent capacity.") : L(f, "help");
-  if (help) ctl.append(el("div", {class:"fhelp", text:help}));
-  row.querySelectorAll("input,select").forEach(c => c.setAttribute("aria-label", L(f,"name") + (c.type === "checkbox" && f.opt ? " " + t("enable") : "")));
+  if (help) ctl.append(el("div", {class:"fhelp", id:"help-"+k, text:help}));
+  row.querySelectorAll("input,select").forEach(c => {
+    c.setAttribute("aria-label", L(f,"name") + (c.type === "checkbox" && f.opt ? " " + t("enable") : ""));
+    if(help)c.setAttribute("aria-describedby","help-"+k);
+  });
   return row;
+}
+
+function renderEmbeddedDraftSummary(){
+  const host=$("#embeddedDraftSummary");
+  if(!host||!S.draft)return;
+  host.hidden=!capacityOf(S.draft).dense27;
+  if(host.hidden){host.replaceChildren();delete host.dataset.signature;return;}
+  // DFlash2 is an existing private profile key. Observe it without adding a
+  // default to the draft or writing it when an unrelated setting is saved.
+  const values={...S.cfg?.values,...S.draft.v};
+  const state=QwenoxModelSupport.draftState(values);
+  const dirty=isDirty();
+  const signature=JSON.stringify([state,LANG,dirty]);
+  if(host.dataset.signature===signature)return;
+  host.dataset.signature=signature;
+  const selected=state.effective==="serial"?say("串行生成（推测解码关闭）","Serial generation (speculation off)"):state.effective;
+  const enabled=gamma=>say(`开启，草稿长度 ${gamma}`,`Enabled, draft length ${gamma}`);
+  const mtp=state.mtp?(state.dflash?say("已配置开启，DFlash2 优先","Configured on; DFlash2 takes priority"):enabled(state.mtpGamma)):say("关闭","Off");
+  host.replaceChildren(
+    el("h3",{text:say("27B HGN 内置推测解码","27B HGN embedded speculative decoding")}),
+    el("p",{class:"draft-effective",text:dirty?say(`待保存方案选择：${selected}`,`Unsaved profile selects: ${selected}`):say(`下次启动使用：${selected}`,`Next start uses: ${selected}`)}),
+    el("div",{class:"draft-statuses"},[
+      el("span",{"data-drafter":"mtp",text:`MTP · ${mtp}`}),
+      el("span",{"data-drafter":"dflash2",text:`DFlash2 · ${state.dflash?enabled(state.dflashGamma):say("关闭","Off")}`})]),
+    el("p",{class:"fhelp",text:say("两套权重均在主 HGN 文件内，无需下载外挂草稿。这里显示当前方案配置，不代表正在运行的引擎状态。","Both weight sets are inside the main HGN; no draft download is needed. This describes the selected profile, not the currently running engine.")}));
 }
 
 function mkSwitch(on, disabled, cb, label){
@@ -707,10 +746,17 @@ function resetField(k){
 // 只刷新标记（不重建 DOM，避免打字时丢焦点）
 function refreshMarks(){
   if (!S.draft) return;
+  renderEmbeddedDraftSummary();
   renderCapacitySummary();
   const dk = new Set(dirtyKeys()), errs = validate(S.draft);
   document.querySelectorAll(".frow[data-k]").forEach(row => {
     const k = row.dataset.k, f = FMAP[k];
+    // File header detection may complete while the model-path input has focus.
+    // Replace only capability-sensitive rows, leaving that input untouched.
+    if(["MTP_FILE","VISION_FILE"].includes(k)){
+      const blocked=QwenoxModelSupport.unsupported(capacityOf(S.draft).dense27,k);
+      if(!!row.querySelector(".support-label")!==blocked){row.replaceWith(mkRow(f));return;}
+    }
     row.classList.toggle("dirty", dk.has(k));
     row.classList.toggle("bad", !!errs[k]);
     const msg = row.querySelector(".fmsg");
@@ -722,6 +768,7 @@ function refreshMarks(){
     const ex = row.querySelector(".ex");
     if (ex){
       ex.className = "ex"; ex.textContent = "";
+      if(QwenoxModelSupport.unsupported(capacityOf(S.draft).dense27,k))return;
       const p = eff(S.draft, k);
       const q = f.tok ? p.replace(/[\\/]+$/, "") + "/tokenizer.json" : p;
       const r = p ? S.ex[q] : null;

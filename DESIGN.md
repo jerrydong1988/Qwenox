@@ -258,6 +258,17 @@ Live telemetry, estimated prefill and historical aggregates have distinct captio
 
 The running model and endpoint remain tied to the active service when the user selects a different saved profile. The pending profile is shown as the next start, using attention text.
 
+### Model capability feedback
+
+For 27B HGN, Model and Inference settings show the configured embedded MTP and
+DFlash2 states and the effective next-start choice. Unsaved selections are
+labelled separately from saved selections and live engine state. DFlash2 takes
+priority when both flags are set; merely containing draft weights does not
+enable them. The external MTP file has a distinct label. Its controls and the
+vision file controls are disabled for this text-only 27B backend, with an inline
+reason. Stored paths and flags are retained; displaying unsupported capability
+must never rewrite a profile. Flash and GGUF controls retain their behavior.
+
 ### Dialogs and feedback
 
 Standard dialogs use a card width of `min(460px,92vw)` and the file browser uses `min(760px,94vw)` with a maximum height of (82vh). Actions align right and wrap when necessary. The implementation uses named native `dialog` elements opened with `showModal()`, initial control focus, Tab containment, Escape dismissal and focus restoration to the invoking control or active tab.
