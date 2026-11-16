@@ -64,3 +64,28 @@ Windows / gfx1151，同一 HGN 权重，单请求容量 64K、分块 512。新�
   `C:\Users\Jerry\Projects\qwenox-paged-20261116\build\experiment`。
 - 可复用测试：`tools/qwen27_paged_attention_test.cu`、`tools/qwen27_scheduler_test.cpp`、
   `tools/qwen27_concurrency_test.py`。现有协议/API 测试新增 `--slots` 参数。
+
+## 本地部署验收
+
+已更新 `C:\Users\Jerry\llama.cpp\Qwenox` 的引擎、启动器和 Windows 启动程序。
+API、HIP/rocBLAS/hipBLASLt、客户端同步助手及桌面图标的哈希保持不变。
+引擎入口符号链接的哈希与已验证的新引擎一致；实际加载的三项 GPU 运行库都来自
+主部署目录。新启动器的五个内嵌网页资源与验收源码逐字节相同。
+
+按用户选择，27B 方案为单请求 262144、两路、分页开启、自定义共享池 262144，
+MTP 长度 3、补偿预填充；DFlash2 长度 4 独立保留。Flash HGN 和 GGUF 两个方案
+逐项与备份对比一致。当前选中 27B；启动前选中的 GGUF 配置也包含在回滚快照中。
+
+通过正式启动器启动后，INFO/健康接口确认实际两路、每请求 256K、总池 256K。
+实际部署通过 13 项协议检查、7 项 API 检查，并用正式 HTTP API 同时完成两份
+8192-token 检索：三个标记均正确，API 和引擎的峰值活动请求数均为 2；记录确认
+零缓存、实际 MTP 且接受草稿。这不代表实际 256K 长请求已验证。
+
+验收后模型/API 已停止，测试引擎、预览启动器与临时页面已关闭，只保留一个日常
+启动器进程。必要回滚备份位于：
+
+`C:\Users\Jerry\llama.cpp\Qwenox\backups\qwen27-paged-20261116T062250Z`
+
+备份包含旧程序、配置、三个方案及前后哈希。`rollback.ps1` 默认只读校验已通过；
+显式传入 `-Execute` 才会恢复，且拒绝覆盖部署之后发生的文件修改。本轮未执行回滚。
+最终部署收据为主目录下的 `deployment-qwen27-paged-20261116.json`。
