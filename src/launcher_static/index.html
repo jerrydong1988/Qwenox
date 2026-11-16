@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Qwenox 启动器</title>
 <link rel="stylesheet" href="/launcher.css">
+<link rel="stylesheet" href="/console.css">
 </head>
 <body>
 <header>
@@ -13,7 +14,6 @@
   <span class="spacer"></span>
   <span class="restart-hint" id="restartHint" style="display:none"></span>
   <span id="hdrBtns" style="display:flex;gap:8px"></span>
-  <span id="consoleLink"></span>
   <button class="btn ghost mini" id="langBtn">EN</button>
 </header>
 <main>
@@ -37,6 +37,7 @@
 <script src="/telemetry.js"></script>
 <script src="/capacity.js"></script>
 <script src="/model-support.js"></script>
+<script src="/console.js"></script>
 <script>
 "use strict";
 // ============================================================================
@@ -45,7 +46,7 @@
 const T = {
 zh:{
   title:"启动器", profiles:"方案", new_pf:"新建", quit:"退出启动器",
-  tab_o:"运行概览", tab_w:"模型设置", tab_i:"推理设置", tab_m:"本机设置", tab_h:"客户端同步", tab_r:"日志",
+  tab_o:"运行概览", tab_w:"模型设置", tab_i:"推理设置", tab_m:"本机设置", tab_h:"客户端同步", tab_r:"日志", tab_q:"请求记录", tab_c:"对话测试", tab_u:"内存资源", tab_p:"请求覆盖",
   unsaved_name:"当前配置", unsaved_sub:"尚未存为方案", store_pf:"存为方案…",
   no_pf:"还没有方案。改好配置后点「＋ 新建」存一个。",
   t_run:"运行中", t_mod:"有修改",
@@ -67,7 +68,7 @@ zh:{
   sb_clean:"所有修改已保存", sb_dirty:"{n} 处修改未保存", sb_bad:"{n} 处需要修正，修正后才能保存",
   sb_note_m:"（含本机设置）",
   start:"启动", save_start:"保存并启动", stop:"停止", restart:"重启", restart_apply:"重启以应用",
-  restart_hint:"配置已改，重启后生效", console:"打开控制台", cleanup:"清理残留",
+  restart_hint:"配置已改，重启后生效", cleanup:"清理残留",
   st:{idle:"未启动",spawning:"启动中",waiting_engine:"引擎加载中",waiting_api:"等待 API",
       running:"运行中",stopping:"停止中",exited:"已退出",failed:"启动失败"},
   ext_engine:"引擎由外部启动", ext_api:"API 为外部进程",
@@ -139,7 +140,7 @@ en:{
   sb_clean:"All changes saved", sb_dirty:"{n} unsaved change(s)", sb_bad:"{n} field(s) need fixing before saving",
   sb_note_m:" (incl. machine settings)",
   start:"Start", save_start:"Save & start", stop:"Stop", restart:"Restart", restart_apply:"Restart to apply",
-  restart_hint:"Config changed; applies after restart", console:"Open console", cleanup:"Clean up",
+  restart_hint:"Config changed; applies after restart", cleanup:"Clean up", tab_q:"Requests", tab_c:"Chat test", tab_u:"Memory", tab_p:"Request overrides",
   st:{idle:"idle",spawning:"starting",waiting_engine:"engine loading",waiting_api:"waiting for API",
       running:"running",stopping:"stopping",exited:"exited",failed:"failed"},
   ext_engine:"engine started externally", ext_api:"API is external",
@@ -556,14 +557,14 @@ function renderTabs(){
     if (ks.length) return el("span", {class:"cnt", text:ks.length});
     return null;
   };
-  for (const id of ["o","w","i","h","m"])
+  for (const id of ["o","q","c","u","p","w","i","h","m"])
     host.append(el("button", {class:"tab" + (S.tab === id ? " on" : ""), "data-tab":id,
       onclick:() => gotoTab(id)}, [t("tab_" + id), cnt(id)]));
   const st = S.svc.state;
   const dc = st === "running" ? "ok" : ACTIVE.includes(st) ? "busy" : (st === "failed" || st === "exited") ? "bad" : "";
   host.append(el("button", {class:"tab r" + (S.tab === "r" ? " on" : ""), "data-tab":"r",
     onclick:() => gotoTab("r")}, [el("span", {class:"dot " + dc}), t("tab_r")]));
-  host.append(el("span", {class:"ctxname", text: S.sel ? t("editing") + S.sel : t("editing_unsaved")}));
+  host.append(el("span", {class:"ctxname", text: runtimeTools.isTab(S.tab) ? (S.svc.health?.model || t("st")[S.svc.state]) : S.sel ? t("editing") + S.sel : t("editing_unsaved")}));
 }
 
 function gotoTab(id){
@@ -575,9 +576,11 @@ function gotoTab(id){
 
 function renderPane(){
   const pane = $("#pane");
+  runtimeTools.detach();
   pane.innerHTML = "";
   pane.className = "pane" + (S.tab === "r" ? " runpane" : "");
   if (!S.draft) return;
+  if (runtimeTools.isTab(S.tab)) return runtimeTools.render(pane,S.tab);
   if (S.tab === "o") return renderOverview(pane);
   if (S.tab === "r") return renderRun(pane);
   if (S.tab === "h") return renderHarness(pane);
@@ -909,7 +912,7 @@ function renderSavebar(){
   bar.innerHTML = "";
   if (!S.draft) return;
   const dk = dirtyKeys(), nErr = Object.keys(validate(S.draft)).length;
-  if ((S.tab === "r" || S.tab === "o" || S.tab === "h") && !dk.length){ bar.style.display = "none"; return; }
+  if (runtimeTools.isTab(S.tab) || ((S.tab === "r" || S.tab === "o" || S.tab === "h") && !dk.length)){ bar.style.display = "none"; return; }
   bar.style.display = "";
   bar.className = "savebar" + (nErr ? " bad" : dk.length ? " dirty" : "");
   const hasM = dk.some(k => FMAP[k]?.tab === "m");
@@ -968,8 +971,6 @@ function renderHeader(){
     host.append(el("button", {class:"btn danger", disabled:st === "stopping",
       text: leftover ? t("cleanup") : t("stop"), onclick:doStop}));
   }
-  $("#consoleLink").innerHTML = "";
-  if (consoleUrl) $("#consoleLink").append(el("a", {href:consoleUrl, target:"_blank", text:t("console")}));
 }
 
 // ============================================================================
@@ -1016,7 +1017,7 @@ function fillRun(){
       ? el("div", {class:"kv", text:t("run_pf") + (rp || t("run_pf_none"))}) : "",
     el("div", {class:"kv", text:det.join("；")}),
     S.svc.api?.up && S.svc.console_url
-      ? el("div", {class:"kv", style:"margin-top:6px"}, el("a", {href:S.svc.console_url, target:"_blank", text:S.svc.console_url})) : "");
+      ? el("div", {class:"kv", style:"margin-top:6px", text:S.svc.console_url+"v1"}) : "");
   const pfBox = el("div", {class:"pf"});
   for (const it of preflight())
     pfBox.append(el("span", {class:"i " + it.st, text: it.st === "ok" ? "✓" : it.st === "bad" ? "✗" : "–"}),
@@ -1477,7 +1478,8 @@ async function doRestart(){
 
 async function doQuit(){
   const active = ACTIVE.includes(S.svc.state);
-  if (active && !(await confirmDlg(t("d_quit"), t("d_quit_b"), t("b_quit"), "danger"))) return;
+  const unsaved=isDirty()||runtimeTools.dirty();
+  if ((active||unsaved) && !(await confirmDlg(t("d_quit"), (active?t("d_quit_b"):"")+(unsaved?say(" 尚未保存的修改或进行中的对话将结束。"," Unsaved edits or active chat will be discarded."):""), t("b_quit"), "danger"))) return;
   try{ await api("/api/shutdown" + (active ? "?force=1" : ""), "POST", {}); }catch(e){}
   window.onbeforeunload = null;
   document.body.innerHTML = `<p style="position:relative;padding:40px;text-align:center;color:#9aa6c0">${t("quit_done")}</p>`;
@@ -1486,6 +1488,7 @@ async function doQuit(){
 let lastState = null;
 async function pollStatus(){
   try{ S.svc = await api("/api/status"); }catch(e){ return; }
+  runtimeTools.serviceChanged();
   const st = S.svc.state;
   if (!ACTIVE.includes(st)) LS.set("restart", null);  // 没在运行就谈不上"需要重启"
   renderHeader();
@@ -1756,6 +1759,7 @@ async function pollHistory(){
 
 // 全局事件 / 启动
 // ============================================================================
+const runtimeTools=QwenoxConsole.create({el,say,api,service:()=>S.svc,tab:()=>S.tab,toast});
 $("#btnNew").addEventListener("click", doNew);
 $("#btnQuit").addEventListener("click", doQuit);
 $("#langBtn").addEventListener("click", async () => {
@@ -1766,10 +1770,11 @@ $("#langBtn").addEventListener("click", async () => {
 document.addEventListener("keydown", ev => {
   if ((ev.ctrlKey || ev.metaKey) && (ev.key === "s" || ev.key === "S")){
     ev.preventDefault();
+    if(runtimeTools.isTab(S.tab)){runtimeTools.save();return;}
     if (!$("#modalHost").children.length) doSave();
   }
 });
-window.onbeforeunload = ev => { if (isDirty()){ ev.preventDefault(); ev.returnValue = t("leave"); return t("leave"); } };
+window.onbeforeunload = ev => { if (isDirty() || runtimeTools.dirty()){ ev.preventDefault(); ev.returnValue = t("leave"); return t("leave"); } };
 
 function applyLang(){
   document.documentElement.lang = LANG === "zh" ? "zh-CN" : "en";

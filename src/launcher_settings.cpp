@@ -406,7 +406,8 @@ struct HttpReply {
 #ifdef _WIN32
 HttpReply http_call(const std::string& method, const std::string& host, int port,
                     const std::string& path, const std::string& body,
-                    int timeout_ms, size_t max_response_bytes = 8u * 1024 * 1024) {
+                    int timeout_ms, size_t max_response_bytes = 8u * 1024 * 1024,
+                    const std::string& admin_override = "") {
     HttpReply r;
     sockaddr_in addr{};
     if (!engine_net::address(engine_net::connect_host(host), port, &addr)) {
@@ -464,7 +465,8 @@ HttpReply http_call(const std::string& method, const std::string& host, int port
                       "Connection: close\r\nContent-Type: application/json\r\n";
     const std::string access_key = api_request_key();
     if (!access_key.empty()) req += "Authorization: Bearer " + access_key + "\r\n";
-    if (const char* k = getenv("QWENOX_API_ADMIN_KEY"))
+    if (!admin_override.empty()) req += "X-Admin-Key: " + admin_override + "\r\n";
+    else if (const char* k = getenv("QWENOX_API_ADMIN_KEY"))
         if (*k) req += std::string("X-Admin-Key: ") + k + "\r\n";
     req += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
     size_t sent = 0;
@@ -1126,6 +1128,8 @@ void handle_telemetry(const http::Request& q, http::Response* r, http::Stream*) 
     send_json(r, {{"available", false}, {"reason", "unsupported"}});
 #endif
 }
+
+#include "launcher_console.inc"
 
 // ---- /api/profiles：方案（保存/切换一组「权重 + 推理设置」配置） -------------------
 // 存 data/launcher-profiles.json：{"profiles": {名字: {weights_ver, 键…}}}。
@@ -2431,7 +2435,6 @@ void tray_menu() {
         AppendMenuW(m, MF_STRING | (on ? MF_CHECKED : 0), id, text);
     };
     item(kIdOpen, TR(L"打开启动器页", L"Open launcher"), true);
-    item(kIdConsole, TR(L"打开控制台", L"Open console"), s.api_up);
     item(kIdCopyUrl, TR(L"复制 API 地址", L"Copy API URL"), s.api_up);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
 
@@ -2463,11 +2466,6 @@ void tray_command(UINT id) {
     case kIdOpen:
         open_browser(g_tray_url);
         break;
-    case kIdConsole: {
-        const TraySnap s = tray_snap();
-        if (s.api_up) open_browser(s.console_url);
-        break;
-    }
     case kIdCopyUrl: {
         const TraySnap s = tray_snap();
         const std::wstring url = to_w(s.console_url + "v1");
@@ -2766,6 +2764,13 @@ int main(int argc, char** argv) {
         });
     };
     g_harness_local = host == "127.0.0.1";
+    g_console_local = host == "127.0.0.1";
+    g_console_port = port;
+    route("GET", "/api/console/requests", handle_console_read);
+    route("GET", "/api/console/memory", handle_console_read);
+    route("GET", "/api/console/overrides", handle_console_read);
+    route("POST", "/api/console/overrides", handle_console_overrides);
+    route("POST", "/api/console/chat", handle_console_chat);
     route("POST", "/api/harness/preview", handle_harness);
     route("POST", "/api/harness/apply", handle_harness);
     route("POST", "/api/harness/verify", handle_harness);
