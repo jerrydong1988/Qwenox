@@ -35,5 +35,16 @@
     "Full GUI Agent sessions in each Harness",
     "Long context or GPU performance benchmarks"
   ],
-  "production_status": "pending"
+  "production_status": "deployed and verified",
+  "deployment_receipt": "deployment-harness-key-20261116.json",
+  "production_verification": {
+    "clients_verified": 7,
+    "model": "qwen3.8-flash-next",
+    "models_http": 200,
+    "short_generation_http": 200,
+    "hermes_native_resolver_and_sdk": "PASS",
+    "protected_files_verified": 272,
+    "final_service_state": "idle",
+    "changed_only_credential_fields": true
+  }
 }
