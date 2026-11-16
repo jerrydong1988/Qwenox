@@ -85,6 +85,13 @@ build_win.bat qwen27-test
 - `--qwen27-prefill-chunk 128`：覆盖分块长度，范围 1–512；也可设置 `GDEC_PREFILL_CHUNK`。
 - `--qwen27-trace path`：导出各层 FP32 状态；该诊断模式关闭 graph，不能用其耗时代表服务性能。
 - `--qwen27-force-batch`：诊断时强制短输入也走预填充矩阵路径。
+- `GDEC_QWEN27_PREFILL_WMMA=0`：关闭 27B 的补偿 WMMA 全注意力预填充，
+  回到原 FP32 注意力内核；默认 `1`。KV 始终以 FP32 保存。
+- `GDEC_QWEN27_FFN_WMMA=0`：关闭 27B FFN 的融合 WMMA 预填充，
+  回到原补偿 hipBLASLt 路径；默认 `1`。两项开关只接受 `0` 或 `1`。
+  `--qwen27-prefill-mode fp32` 同时绕过这两条加速路径。
+
+实现、误差门槛和 8K/32K 对照见 [WMMA 预填充记录](QWEN27_PREFILL_WMMA_20261116.md)。
 
 原生启动器可在 `service.conf` 设置 `GDEC_QWEN27_MTP="1"`、
 `GDEC_QWEN27_MTP_GAMMA="3"`、`GDEC_QWEN27_PREFILL_MODE="compensated"`。

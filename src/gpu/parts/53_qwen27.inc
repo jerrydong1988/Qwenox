@@ -3,6 +3,8 @@
 #include "../../hgn_qwen27.h"
 #include "../qwen27_gemv.h"
 #include "../qwen27_gemm.h"
+#include "../qwen27_attention.h"
+#include "../qwen27_ffn.h"
 
 namespace qwen27 {
 static void check(hipError_t e) {
@@ -206,6 +208,7 @@ class Model {
   int* device_input;
   int* batch_positions;
   float *partial_attention,*partial_ml;
+  float *prefill_partial=nullptr,*prefill_statistics=nullptr;
   hipStream_t stream=nullptr;
   DecodeGraph decode_graph;
   std::unique_ptr<Mtp> mtp;
@@ -218,6 +221,8 @@ public:
   int prefill_chunk=512;
   bool serial_prefill=false;
   bool fast_prefill=true;
+  bool wmma_prefill=true;
+  bool wmma_ffn=true;
   bool mtp_enabled=false;
   bool dflash_enabled=false;
   int dflash_gamma=4;
@@ -339,19 +344,37 @@ public:
       throw std::runtime_error("Qwen27 matrix exceeds bounded GEMM scratch");
     dim3 grid(unsigned((size_t(w.rows)*w.cols+255)/256));
     if(fast_prefill&&w.factorizable&&w.rows>=256){
+      if(!input_hi){
+        input_hi=memory.get<uint16_t>(batch_size*intermediate);
+        input_lo=memory.get<uint16_t>(batch_size*intermediate);
+      }
+      // Only the main FFN's validated NVFP4/FP8 shapes use packed WMMA.
+      // NF4 draft weights, projections, short decode and verification stay on
+      // their existing paths. Both high and residual products remain present.
+      const bool use_ffn=wmma_ffn&&
+          ((w.rows==intermediate&&w.cols==hidden)||(w.rows==hidden&&w.cols==intermediate));
+      if(use_ffn&&w.dtype==5){
+        const size_t n=size_t(count)*w.cols;
+        qwen27_gemm::split<<<unsigned((n+255)/256),256>>>(input,input_hi,input_lo,n);
+        qwen27_ffn::packed_nvfp4(input_hi,input_lo,w.data,output,count,w.rows,w.cols);
+        qwen27_gemm::rescale<<<(w.rows*count+255)/256,256>>>(w.data,output,w.dtype,w.rows,w.cols,count);
+        return;
+      }
       if(!lt){
         lt=std::make_unique<qwen27_gemm::Lt>();
         factored=memory.get<uint16_t>(size_t(hidden)*intermediate);
-        input_hi=memory.get<uint16_t>(batch_size*intermediate);
-        input_lo=memory.get<uint16_t>(batch_size*intermediate);
       }
       if(w.dtype==0)qwen27_gemm::factor<0><<<grid,256>>>(w.data,factored,w.rows,w.cols);
       else if(w.dtype==5)qwen27_gemm::factor<5><<<grid,256>>>(w.data,factored,w.rows,w.cols);
       else if(w.dtype==6)qwen27_gemm::factor<6><<<grid,256>>>(w.data,factored,w.rows,w.cols);
       size_t n=size_t(count)*w.cols;
       qwen27_gemm::split<<<unsigned((n+255)/256),256>>>(input,input_hi,input_lo,n);
-      lt->product(factored,input_lo,output,w.rows,count,w.cols,0);
-      lt->product(factored,input_hi,output,w.rows,count,w.cols,1);
+      if(use_ffn&&w.dtype==6)
+        qwen27_ffn::factored_fp8(input_hi,input_lo,factored,output,count,w.rows,w.cols);
+      else{
+        lt->product(factored,input_lo,output,w.rows,count,w.cols,0);
+        lt->product(factored,input_hi,output,w.rows,count,w.cols,1);
+      }
       if(w.dtype!=0)qwen27_gemm::rescale<<<(w.rows*count+255)/256,256>>>(w.data,output,w.dtype,w.rows,w.cols,count);
       return;
     }
@@ -400,7 +423,11 @@ public:
             k_qsa_flash<true,false,float,true><<<dim3(32,4),128>>>(bq+size_t(t)*6144,w.keys,w.values,bo+size_t(t)*6144,1,256,4,24,nullptr,0,batch_positions+t,partial_attention,partial_ml);
             k_qsa_flash_combine<<<dim3(6,4),64>>>(partial_ml,partial_attention,bo+size_t(t)*6144,6,256,batch_positions+t);
           }
-        }else k_qsa_flash<false,false,float><<<dim3((count+15)/16,24),128>>>(bq,w.keys,w.values,bo,count,256,4,24,nullptr,0,nullptr,nullptr,nullptr,pos,nullptr);
+        }else if(fast_prefill&&wmma_prefill){
+          if(!prefill_partial){const size_t slots=size_t(batch_size)*24*((maxctx+4095)/4096);prefill_partial=memory.get<float>(slots*256);prefill_statistics=memory.get<float>(slots*2);}
+          qwen27_attention::launch(bq,w.keys,w.values,bo,count,pos,prefill_partial,prefill_statistics);
+        }
+        else k_qsa_flash<false,false,float><<<dim3((count+15)/16,24),128>>>(bq,w.keys,w.values,bo,count,256,4,24,nullptr,0,nullptr,nullptr,nullptr,pos,nullptr);
         k_sigmoid_gate<<<(count*6144+255)/256,256>>>(bo,bqg,bo,count*6144);
       }
       mm(w.out,bo,bt,count);add_residual<<<(count*hidden+255)/256,256>>>(bx,bt,count*hidden);
@@ -695,7 +722,7 @@ static int listen(Model& m,const std::string& host,int port){
   if(bind(fd,reinterpret_cast<sockaddr*>(&addr),sizeof addr)||::listen(fd,16)){
     sock_close(fd);throw std::runtime_error("engine bind/listen failed");
   }
-  fprintf(stderr,"qwen27: listening on %s:%d (context %d, one slot, %s, gamma %d, prefill %s/%d)\n",host.c_str(),port,m.maxctx,m.dflash_enabled?"DFlash2":(m.mtp_enabled?"MTP":"serial"),m.dflash_enabled?m.dflash_gamma:(m.mtp_enabled?m.mtp_gamma:0),m.fast_prefill?"compensated":"FP32",m.prefill_chunk);
+  fprintf(stderr,"qwen27: listening on %s:%d (context %d, one slot, %s, gamma %d, prefill %s/%d, attention %s, FFN %s)\n",host.c_str(),port,m.maxctx,m.dflash_enabled?"DFlash2":(m.mtp_enabled?"MTP":"serial"),m.dflash_enabled?m.dflash_gamma:(m.mtp_enabled?m.mtp_gamma:0),m.fast_prefill?"compensated":"FP32",m.prefill_chunk,m.fast_prefill&&m.wmma_prefill?"compensated-WMMA":"FP32",m.fast_prefill?(m.wmma_ffn?"compensated-WMMA":"compensated-Lt"):"FP32");
   for(;;){sockfd_t client=accept(fd,nullptr,nullptr);if(client<0)continue;
     configure_send_timeout(client);
     setsockopt(client,IPPROTO_TCP,TCP_NODELAY,reinterpret_cast<const char*>(&one),sizeof one);
@@ -763,7 +790,11 @@ static int main(int argc,char** argv){
 #endif
     check(hipSetDevice(0));
     memstats_capture_hip_baseline();
-    Model model(argv[1],capacity,mtp_enabled,df_enabled,df_full_vocab);model.trace=trace;model.serial_prefill=serial_prefill;model.graph_enabled=graph_enabled;model.prefill_chunk=prefill_chunk;model.fast_prefill=fast_prefill;model.force_batch=force_batch;
+    bool wmma_prefill=true;
+    if(const char* value=getenv("GDEC_QWEN27_PREFILL_WMMA")){if(strcmp(value,"0")&&strcmp(value,"1"))throw std::runtime_error("GDEC_QWEN27_PREFILL_WMMA must be 0 or 1");wmma_prefill=!strcmp(value,"1");}
+    bool wmma_ffn=true;
+    if(const char* value=getenv("GDEC_QWEN27_FFN_WMMA")){if(strcmp(value,"0")&&strcmp(value,"1"))throw std::runtime_error("GDEC_QWEN27_FFN_WMMA must be 0 or 1");wmma_ffn=!strcmp(value,"1");}
+    Model model(argv[1],capacity,mtp_enabled,df_enabled,df_full_vocab);model.trace=trace;model.serial_prefill=serial_prefill;model.graph_enabled=graph_enabled;model.prefill_chunk=prefill_chunk;model.fast_prefill=fast_prefill;model.force_batch=force_batch;model.wmma_prefill=wmma_prefill;model.wmma_ffn=wmma_ffn;
     model.mtp_gamma=mtp_gamma;model.dflash_gamma=df_gamma;
     if(score){model.score_targets.assign(tokens.begin()+1,tokens.end());tokens.pop_back();}
     if(serving)return listen(model,host,port);
