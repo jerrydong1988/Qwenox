@@ -2743,6 +2743,7 @@ int main(int argc, char** argv) {
     g_harness_local = host == "127.0.0.1";
     route("POST", "/api/harness/preview", handle_harness);
     route("POST", "/api/harness/apply", handle_harness);
+    route("POST", "/api/harness/verify", handle_harness);
     route("GET", "/api/config", handle_config_get);
     route("POST", "/api/config", handle_config_post);
     route("GET", "/api/status", handle_status);

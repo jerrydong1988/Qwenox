@@ -1,0 +1,39 @@
+{
+  "timestamp_utc": "2026-11-16T08:25:38.836326+00:00",
+  "baseline_commit": "58c080f",
+  "scope": "Optional shared API key synchronization and client-credential connection verification",
+  "clients": [
+    "deepseek",
+    "opencode",
+    "hermes",
+    "zcode",
+    "workbuddy",
+    "octop",
+    "copilot"
+  ],
+  "tests": {
+    "synthetic_capacity_and_auth_tests": 21,
+    "packaged_auth_http": "PASS: native Windows credential store, stale key/session guards, actual API authentication probe, all seven client probes, DPAPI rollback, no secret in public results or logs",
+    "packaged_capacity_http": "PASS",
+    "launcher_web_assertions": 76,
+    "launcher_auth_assertions": 35,
+    "launcher_metrics_assertions": 19,
+    "browser": "PASS: masked preview, optional capacity-only mode, synchronized state, seven successful fixture probes, no JS errors"
+  },
+  "privacy": [
+    "Key passed only through helper process environment",
+    "Secret changes masked in previews/results",
+    "Copilot uses provider-specific Windows credential entry",
+    "DPAPI protects Windows-store backup and rollback comparison data"
+  ],
+  "rollback": "Only fields/scopes actually changed are restored; later key rotation is not overwritten",
+  "binaries": {
+    "build\\harness-key-validation\\launcher_settings.exe": "8f06586902164cfc5c38923d5eb81af7ddf6d64fa76ddd99d466c766bd0c86f7",
+    "build\\qwenox-harness-sync.exe": "d5fade198bbacacd04dc041eaa37002e7bac67f81db014ceced8eb69e477ae47"
+  },
+  "not_tested": [
+    "Full GUI Agent sessions in each Harness",
+    "Long context or GPU performance benchmarks"
+  ],
+  "production_status": "pending"
+}

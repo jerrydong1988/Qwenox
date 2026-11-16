@@ -22,16 +22,20 @@
 在推理页点击“保存并检查客户端容量”，或先保存配置，再打开“客户端同步”：
 
 1. 检查已有客户端配置，按当前 `API_MODEL` 和本地 API 地址匹配已有模型。
-2. 查看容量、输入预算及匹配的容量后缀名称如何变化，选择要更新的客户端。
+2. 查看容量、输入预算及匹配的容量后缀名称如何变化，选择要更新的客户端。默认同时同步 API Key，可取消勾选以仅同步容量。
 3. 应用变更。每个客户端先备份，再原子替换文本配置或以 SQLite 事务更新模型字段。
 
 支持 DeepSeek Harness、OpenCode、Hermes、ZCode、WorkBuddy AI、Octop 和 GitHub Copilot 的当前本地配置结构。未安装、未登记该模型、地址不同、结构未知或不可写的客户端会明确跳过或报告失败。Cursor 当前没有自动同步适配器。
 
-同步保留现有输出预算；若缩小窗口导致原输出预算不再适用，则将其缩小到不超过新窗口的四分之一。具有独立输入预算的客户端设为“窗口减输出预算”。Hermes 延续其现有模型上下文元数据结构。不会修改供应商内部 ID、模型 wire ID、默认选择、其他供应商或凭证，不创建新的供应商。
+同步保留现有输出预算；若缩小窗口导致原输出预算不再适用，则将其缩小到不超过新窗口的四分之一。具有独立输入预算的客户端设为“窗口减输出预算”。Hermes 延续其现有模型上下文元数据结构。不修改供应商内部 ID、模型 wire ID、默认选择或其他供应商，也不创建新的供应商。
 
-预览后文件变化会拒绝应用，要求重新检查；运行中的模型或上下文与已保存配置不一致时，先重启模型再同步。部分客户端失败时，界面逐项显示结果；成功项保留，可关闭失败的客户端后重新检查。客户端可能需要重开才能刷新模型列表。
+API Key 属于本机设置，对此 API 地址下的所有模型生效。DeepSeek 更新供应商 Authorization 头，OpenCode、Hermes、ZCode 更新供应商密钥，WorkBuddy 更新该地址下全部模型条目，Octop 更新供应商数据库字段，Copilot 更新该供应商的 Windows 凭据管理器条目。其他供应商的凭证保留。Hermes 若将此地址交给外部命令、环境变量或凭据池管理，会跳过并提示先调整凭据来源。
 
-同步只能从绑定回环地址的启动器调用；接口检查来源及回环 Host。接口不接受自定义文件路径或用户目录，也不将凭证放入预览、响应或日志。
+预览后文件、原凭证或启动器已保存密钥变化会拒绝应用，要求重新检查；运行中的模型、上下文或密钥与已保存配置不一致时，先重启模型再同步。部分客户端失败时，界面逐项显示结果；成功项保留，可关闭失败的客户端后重新检查。客户端可能需要重开才能刷新配置。
+
+服务启动后可点击“验证客户端连接”：重新读取各客户端已保存的凭据，请求模型列表并发送短文本生成请求，逐项展示结果。请求仅发往当前本机地址，不使用代理，也不跟随重定向；这不等同于在各 Harness GUI 中执行完整 Agent 会话。
+
+同步只能从绑定回环地址的启动器调用；接口检查来源及回环 Host。接口不接受自定义文件路径或用户目录，不将密钥放入预览、响应、日志、命令行或 IPC JSON 文件。启动器只通过辅助进程环境传递密钥；预览版本号不使用密钥哈希。
 
 ## 回滚与构建
 
@@ -43,7 +47,7 @@
 .\restore.ps1 -Client opencode
 ```
 
-可选 ID：`deepseek`、`opencode`、`hermes`、`zcode`、`workbuddy`、`octop`、`copilot`。回滚仅恢复本次同步涉及的模型字段，保留之后新增的会话、无关设置和凭证。它不回滚推理引擎或模型方案；整套部署回退应使用对应部署备份。
+可选 ID：`deepseek`、`opencode`、`hermes`、`zcode`、`workbuddy`、`octop`、`copilot`。回滚仅恢复本次同步涉及的模型与凭证字段，保留之后新增的会话和无关设置。Windows 凭据管理器的备份及凭证回滚校验数据使用当前用户的 DPAPI 保护；原配置文件的备份仍可能包含明文密钥。若同步后又修改了凭证，回滚会拒绝覆盖。它不回滚推理引擎或模型方案；整套部署回退应使用对应部署备份。
 
 网页与原生监督程序沿用 `build_win.sh web-launcher`、`build_win.sh launcher` 的构建入口。同步组件单独打包：
 
@@ -64,7 +68,7 @@ python tools/build_harness_sync.py
 配置文件和它的备份含明文密钥，应保留在受控的本机目录。
 
 客户端使用 `Authorization: Bearer <key>` 或 `X-API-Key: <key>`。
-客户端同步功能仍只同步模型与容量字段，不自动改写客户端凭证；启用密钥后需在各客户端填入相同值。
+保存密钥后，可点击“保存并检查客户端”进入同步页面，或手动打开“客户端同步”。勾选“同时同步 API Key”并应用预览，即可更新之前配置过的客户端。未启用鉴权时，同步写入兼容客户端必填要求的 `sk-local` 占位值。
 启动器的性能指标代理会自动携带当前服务的密钥；保存新密钥不会中断尚未重启的服务监控。
 直接打开推理控制台时可输入密钥连接；该密钥只在页面内存中使用，刷新后需重新输入。
 `/health` 和控制台静态页面仍公开，推理、模型列表、性能数据及管理接口需要密钥。
@@ -79,7 +83,9 @@ python tools/build_harness_sync.py
 python tools/launcher_web_test.py --launcher PATH/launcher_settings.exe
 node tools/launcher_capacity_test.cjs
 python tools/harness_sync_test.py
+python tools/harness_auth_sync_test.py
 python tools/harness_sync_http_test.py --launcher PATH/launcher_settings.exe --helper PATH/qwenox-harness-sync.exe
+python tools/harness_auth_http_test.py --launcher PATH/launcher_settings.exe --helper PATH/qwenox-harness-sync.exe
 node tools/launcher_telemetry_test.cjs
 python tools/launcher_metrics_test.py --launcher PATH/launcher_settings.exe
 python tools/launcher_auth_test.py --launcher PATH/launcher_settings.exe --start PATH/start_win.exe

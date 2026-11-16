@@ -675,7 +675,8 @@ function mkRow(f){
     const generate=el("button",{type:"button",class:"btn ghost mini",text:say("生成密钥","Generate key"),disabled:env,onclick:()=>{const bytes=crypto.getRandomValues(new Uint8Array(32));d.clearApiKey=false;inp.value="qw-"+Array.from(bytes,x=>x.toString(16).padStart(2,"0")).join("");setVal(k,inp.value);copy.disabled=false;inp.focus();}});
     const clear=el("button",{type:"button",class:"btn ghost mini",text:d.clearApiKey?say("撤销清除","Undo clear"):say("清除已保存密钥","Clear saved key"),disabled:env||!S.cfg.api_key_set,onclick:()=>{d.clearApiKey=!d.clearApiKey;d.v[k]="";renderPane();changed();}});
     line.append(inp,show,generate,copy,clear);
-    ctl.append(el("div",{class:"fhelp",text:say("生成后先复制到客户端，再保存；保存后的密钥不会回显。","Copy a generated key to your clients before saving; saved keys are never returned.")}));
+    ctl.append(el("div",{class:"fhelp",text:say("可先复制备用，或保存后使用“客户端同步”；保存后的密钥不会回显。","Copy before saving if needed, or use Client sync after saving. Saved keys are never returned.")}));
+    ctl.append(el("button",{class:"btn ghost mini",type:"button",text:say("保存并检查客户端","Save and check clients"),onclick:async()=>{if(isDirty()&&!(await saveDraft()))return;gotoTab("h");await previewHarness();}}));
   } else if (f.type === "check"){
     line.append(mkSwitch(d.v[k] === "1", env, on => setVal(k, on ? "1" : "0")));
   } else if (f.type === "select"){
@@ -1135,7 +1136,7 @@ async function reloadCfg(){
 async function reloadProfiles(){
   try{ S.prof = (await api("/api/profiles")).profiles || {}; }catch(e){ S.prof = {}; }
 }
-function resetDraft(){ S.base = draftFromCfg(); S.draft = clone(S.base); S.ex = {}; syncPreview=null; syncResult=null; }
+function resetDraft(){ S.base = draftFromCfg(); S.draft = clone(S.base); S.ex = {}; syncPreview=null; syncResult=null; syncVerifyResult=null; }
 function renderAll(){ renderSide(); renderTabs(); renderPane(); renderSavebar(); renderHeader(); scheduleCheck(); }
 
 function collectAll(){
@@ -1151,7 +1152,7 @@ function collectAll(){
 }
 function markRestartIfActive(){ if (ACTIVE.includes(S.svc.state)) LS.set("restart", "1"); }
 
-let syncPreview=null, syncResult=null, syncBusy=false, syncError="", syncSelected=new Set();
+let syncPreview=null, syncResult=null, syncVerifyResult=null, syncApiKey=true, syncBusy=false, syncError="", syncSelected=new Set();
 function capacityOf(d){
   const v={...(S.cfg?.defaults||{}),...(d?.v||{})};
   for (const k of ["MAX_CONTEXT","PARALLEL","KV_POOL_TOKENS","KV_PAGED","KV_POOL_MODE"]) if(!v[k]) v[k]=S.cfg?.defaults?.[k]||({MAX_CONTEXT:"262144",PARALLEL:"1",KV_POOL_TOKENS:"0",KV_PAGED:"1",KV_POOL_MODE:"auto"}[k]);
@@ -1198,17 +1199,21 @@ function renderCapacitySummary(){
 }
 function clientReason(c){
   if(LANG!=="zh")return c.reason||"";
-  if(c.id==="cursor")return "暂不支持自动同步，请在 Cursor 内设置模型容量。";
+  if(c.id==="cursor")return "暂不支持自动同步，请在 Cursor 内设置容量和 API Key。";
+  if((c.reason||"").includes("credential pool"))return "Hermes 的此地址使用凭据池，请先在 Hermes 中调整凭据来源。";
+  if((c.reason||"").includes("external credential"))return "客户端使用外部凭据来源，请在客户端中修改。";
   if((c.reason||"").includes("address differs"))return "API 地址与当前方案不同，已跳过。";
   if((c.reason||"").includes("not found"))return "未找到客户端配置。";
   if((c.reason||"").includes("missing or ambiguous"))return "未找到唯一匹配的模型，请检查客户端模型设置。";
   return "配置暂不可安全更新，请关闭客户端并检查模型设置后重试。";
 }
 function renderHarness(pane){
-  pane.append(el("h2",{text:say("同步客户端容量","Synchronize client limits")}));
-  pane.append(el("p",{class:"note",text:say("将当前已保存方案的上下文同步到已有的 Harness 模型条目。保留输出预算、默认模型、其他供应商和凭证；写入前自动备份。","Update the existing Harness entry for the saved model. Keep output budgets, defaults, other providers and credentials. Changes are backed up before writing.")}));
+  pane.append(el("h2",{text:say("同步客户端配置","Synchronize client settings")}));
+  pane.append(el("p",{class:"note",text:say("上下文只更新当前方案；API Key 同步到此地址下的所有模型。保留默认模型和其他供应商，写入前自动备份。","Context changes apply to the saved model; API key changes apply to all models at this address. Defaults and other providers are preserved. Changes are backed up before writing.")}));
   const values=S.cfg.values||{};
   pane.append(el("p",{class:"sync-model",text:`${values.API_MODEL||"—"} · ${fmtK(Number(values.MAX_CONTEXT))} · http://127.0.0.1:${values.API_PORT}/v1`}));
+  pane.append(el("label",{class:"sync-choice"},[el("input",{type:"checkbox",checked:syncApiKey,disabled:syncBusy,onchange:e=>{syncApiKey=e.target.checked;syncPreview=null;syncResult=null;syncVerifyResult=null;syncError="";renderPane();}}),el("span",{text:say("同时同步 API Key（此地址下所有模型）","Include API key (all models at this address)")})]));
+  pane.append(el("p",{class:"fhelp",text:syncApiKey?(S.cfg.api_key_set?say("将使用已保存的密钥；预览、结果和日志不会显示原值。","Uses the saved key; previews, results and logs never display it."):say("当前未启用 API 鉴权；客户端会使用兼容占位值。","API authentication is off; clients will use a compatible placeholder.")):say("仅同步容量，保留客户端现有密钥。","Only sync limits; keep existing client keys.")}));
   if(isDirty())pane.append(el("p",{class:"capacity-warning",text:say("有未保存参数，请先保存，再检查客户端。","Save the pending settings before checking clients.")}));
   if(LS.get("restart")==="1"&&ACTIVE.includes(S.svc.state))pane.append(el("p",{class:"capacity-warning",text:say("服务仍运行旧参数。请先重启以应用，再执行同步。","The service still uses previous settings. Restart to apply them before synchronizing.")}));
   const check=el("button",{class:"btn ghost",text:syncBusy?say("正在处理…","Working…"):say("检查客户端","Check clients"),disabled:syncBusy||isDirty(),onclick:previewHarness});pane.append(check);
@@ -1217,6 +1222,11 @@ function renderHarness(pane){
     pane.append(el("p",{class:syncResult.ok?"sync-success":"sync-error",role:"status",text:syncResult.ok?say("同步完成。若客户端尚未刷新，请重新打开客户端。","Synchronization complete. Reopen any client that has not refreshed."):say("部分客户端未能更新。成功项已保留，请关闭失败的客户端后重新检查。","Some clients could not be updated. Successful changes remain; close affected clients and check again.")}));
     for(const r of syncResult.results||[])pane.append(el("p",{text:r.name+" · "+(r.status==="updated"?say("已更新","Updated"):r.status==="current"?say("已一致","Current"):say("未更新","Not updated"))}));
     if(syncResult.backup)pane.append(el("p",{class:"sync-backup",text:say("回滚备份：","Rollback backup: ")+syncResult.backup}));
+  }
+  if(syncVerifyResult){
+    pane.append(el("p",{class:syncVerifyResult.ok?"sync-success":"sync-error",role:"status",text:syncVerifyResult.ok?say("连接验证通过：已读取客户端凭据，完成模型列表和短文本生成请求。","Connections verified using saved client credentials, model listing and short generation requests."):say("部分连接未通过，请核对服务状态和下列客户端。","Some connections failed. Check the service and the clients below.")}));
+    for(const r of syncVerifyResult.results||[])pane.append(el("p",{text:r.name+" · "+(r.status==="verified"?say("模型列表 200 · 生成 200","Models 200 · generation 200"):r.http_status?`HTTP ${r.http_status}`:say("未能连接","Connection failed"))}));
+    pane.append(el("p",{class:"fhelp",text:say("这是按客户端已保存配置进行的 API 连通验证，不会创建 Harness 对话。","These API probes use saved client settings and do not create Harness conversations.")}));
   }
   if(!syncPreview){if(!syncBusy&&!syncResult)pane.append(el("p",{class:"fhelp",text:say("检查仅读取配置。下方将显示可同步的客户端和具体改动。","Checking is read-only. Available clients and exact changes will appear here.")}));return;}
   const list=el("div",{class:"sync-clients"});pane.append(list);
@@ -1230,10 +1240,14 @@ function renderHarness(pane){
     const details=el("div",{class:"sync-details"});
     const row=el("section",{class:"sync-client"},[el("label",{class:"sync-choice"},[checkbox,el("strong",{text:c.name})]),details]);list.append(row);
     if(!c.available)details.append(el("p",{class:"fhelp",text:clientReason(c)}));
-    else if(!c.changes.length)details.append(el("p",{class:"fhelp",text:say("容量已一致，无需修改。","Limits already match; no change needed.")}));
-    else for(const change of c.changes){const label=labels[change.field]?.[LANG==="zh"?0:1]||change.field;details.append(el("p",{text:`${label}：${change.before} → ${change.after}`}));}
+    else if(!c.changes.length)details.append(el("p",{class:"fhelp",text:say("所选配置已一致，无需修改。","Selected settings already match; no change needed.")}));
+    else for(const change of c.changes){
+      if(change.secret){details.append(el("p",{text:`API Key${change.scope&&change.scope!=="provider"?" · "+change.scope:""}：`+(change.after==="no_auth"?say("切换为无需鉴权的占位值","Use an unauthenticated placeholder"):say("更新为启动器已保存的密钥","Update to the launcher's saved key"))}));continue;}
+      const label=labels[change.field]?.[LANG==="zh"?0:1]||change.field;details.append(el("p",{text:`${label}：${change.before} → ${change.after}`}));}
   }
-  updateButton();pane.append(el("div",{class:"sync-actions"},apply));
+  const clients=syncPreview.clients.filter(c=>c.available).map(c=>c.id);
+  updateButton();pane.append(el("div",{class:"sync-actions"},[apply,el("button",{class:"btn ghost",text:say("验证客户端连接","Verify client connections"),disabled:syncBusy||isDirty()||S.svc.state!=="running"||!clients.length,onclick:()=>verifyHarness(clients)})]));
+  if(S.svc.state!=="running")pane.append(el("p",{class:"fhelp",text:say("可先同步配置；启动当前模型后，再验证客户端连接。","You can synchronize now. Start the saved model to verify client connections.")}));
 }
 function syncMessage(message){
   if(LANG!=="zh")return message;
@@ -1241,6 +1255,9 @@ function syncMessage(message){
   const messages={
     "Saved configuration changed; preview again":"方案参数已变化，请重新检查客户端。",
     "Restart to apply the saved model and context before synchronizing clients":"请先重启模型以应用已保存的参数，再同步客户端。",
+    "Restart to apply the saved API key before synchronizing clients":"服务仍使用旧密钥，请先重启以应用已保存的 API Key。",
+    "Start the saved model before verifying client connections":"请先启动当前已保存的模型，再验证客户端连接。",
+    "Cannot verify the running API; check service status and retry":"未能确认当前 API 状态，请检查服务后重试。",
     "Harness sync helper is missing; reinstall the complete launcher update":"缺少客户端同步组件，请重新安装完整的启动器更新。",
     "Harness sync timed out; inspect backups and preview again":"同步超时，请核对备份并重新检查客户端状态。",
     "Another synchronization is in progress":"另一项同步正在进行，请稍后重试。",
@@ -1249,16 +1266,23 @@ function syncMessage(message){
   };return messages[message]||message;
 }
 async function previewHarness(){
-  if(syncBusy||isDirty())return;syncBusy=true;syncError="";syncResult=null;syncPreview=null;renderPane();
-  try{syncPreview=await api("/api/harness/preview","POST",{});syncSelected=new Set(syncPreview.clients.filter(c=>c.available&&c.changes.length).map(c=>c.id));}catch(e){syncError=syncMessage(e.message);}
+  if(syncBusy||isDirty())return;syncBusy=true;syncError="";syncResult=null;syncVerifyResult=null;syncPreview=null;renderPane();
+  try{syncPreview=await api("/api/harness/preview","POST",{sync_api_key:syncApiKey});syncSelected=new Set(syncPreview.clients.filter(c=>c.available&&c.changes.length).map(c=>c.id));}catch(e){syncError=syncMessage(e.message);}
   finally{syncBusy=false;if(S.tab==="h")renderPane();}
 }
 async function applyHarness(clients){
   if(syncBusy||!syncPreview||!clients.length||isDirty())return;
   const desired=syncPreview.desired,fingerprints=Object.fromEntries(syncPreview.clients.filter(c=>clients.includes(c.id)).map(c=>[c.id,c.fingerprint]));
   syncBusy=true;syncError="";renderPane();
-  try{syncResult=await api("/api/harness/apply","POST",{desired,clients,fingerprints});syncPreview=null;}
+  try{syncResult=await api("/api/harness/apply","POST",{desired,clients,fingerprints});syncVerifyResult=null;syncPreview=await api("/api/harness/preview","POST",{sync_api_key:syncApiKey});syncSelected=new Set(syncPreview.clients.filter(c=>c.available&&c.changes.length).map(c=>c.id));}
   catch(e){syncError=syncMessage(e.message);syncPreview=null;}
+  finally{syncBusy=false;if(S.tab==="h")renderPane();}
+}
+async function verifyHarness(clients){
+  if(syncBusy||!syncPreview||isDirty())return;
+  syncBusy=true;syncError="";syncVerifyResult=null;renderPane();
+  try{syncVerifyResult=await api("/api/harness/verify","POST",{desired:syncPreview.desired,clients});}
+  catch(e){syncError=syncMessage(e.message);}
   finally{syncBusy=false;if(S.tab==="h")renderPane();}
 }
 
@@ -1442,6 +1466,7 @@ async function pollStatus(){
     ++MT.epoch; clearLive("stopped"); MT.historyFetched=0;
     lastState = st;
     renderTabs(); renderSide();
+    if (S.tab === "h" && !syncBusy) renderPane();
     if (S.tab === "r"){ try{ await reloadCfg(); }catch(e){} }  // 状态变了：预检（端口等）重新取
   }
   if (S.tab === "o") { fillOverview(); fillHistory(); pollMetrics(); pollHistory(); }
