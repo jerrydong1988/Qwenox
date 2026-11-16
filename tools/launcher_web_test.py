@@ -82,7 +82,8 @@ def main():
                 check(code==200 and request('/api/config')[1]['values']['KV_POOL_TOKENS']=='524288','auto full pool')
                 before=(root/'service.conf').read_bytes()
                 code,_=request('/api/config',{'values':{'PARALLEL':'3'}})
-                check(code==400 and (root/'service.conf').read_bytes()==before,'reject oversubscribed automatic pool')
+                check(code==200 and request('/api/config')[1]['values']['KV_POOL_TOKENS']=='786432','Flash pool is not capped at 512K')
+                check(not request('/api/config')[1]['memory']['available'],'missing weights do not invent a memory estimate')
                 code,_=request('/api/config',{'values':{'KV_POOL_MODE':'shared','KV_POOL_TOKENS':'262144'}})
                 check(code==200 and request('/api/config')[1]['values']['KV_POOL_TOKENS']=='262144','explicit shared pool')
                 code,_=request('/api/config',{'values':{k:v for k,v in q27.items() if k!='weights_ver'},'weights_ver':'v1','replace_profile':True})
@@ -101,7 +102,7 @@ def main():
                 code,_=request('/api/harness/apply',{'desired':{'model':'stale'},'clients':[],'fingerprints':{}})
                 check(code==409,'reject stale sync preview')
                 request('/api/config',{'values':{k:v for k,v in flash.items() if k!='weights_ver'},'weights_ver':'v2','replace_profile':True})
-                for path in ['/api/config','/api/start','/api/stop','/api/profiles/delete','/api/harness/preview','/api/harness/apply']:
+                for path in ['/api/config','/api/memory-plan','/api/start','/api/stop','/api/profiles/delete','/api/harness/preview','/api/harness/apply']:
                     code,_=request(path,{},origin='https://example.invalid');check(code==403,'reject cross-origin '+path)
                 # Missing native supervisor produces an observable failure, not an orphan.
                 code,_=request('/api/start',{});check(code==200,'start accepted asynchronously')

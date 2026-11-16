@@ -385,15 +385,8 @@ inline bool validate_conf(const Conf& conf, std::string* err) {
         *err = "PARALLEL>1 requires KV_PAGED=1";
         return false;
     }
-    // Windows 设备内存是硬上限 95 GiB 的 arena：有效池 = max(KV_POOL_TOKENS,
-    // MAX_CONTEXT)，512K（524288）以上任何配置都放不下。
-    const long kv_pool_effective =
-        kv_pool_tokens > max_context ? kv_pool_tokens : max_context;
-    if (kv_pool_effective > 524288) {
-        *err = "effective KV pool " + std::to_string(kv_pool_effective) +
-               " tokens exceeds the 512K (524288) limit";
-        return false;
-    }
+    // Token counts do not determine allocation fit. Model-specific launchers
+    // validate physical pool bytes, actual tensor metadata and device budget.
     double rope_factor, rope_fast, rope_slow;
     if (!parse_double(cfg(conf, "ROPE_FACTOR", "1"), &rope_factor)) {
         *err = "ROPE_FACTOR must be a non-negative number";

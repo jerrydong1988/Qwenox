@@ -41,6 +41,7 @@
 #include "rope.h"
 #include "service_conf.h"
 #include "launcher_capacity.h"
+#include "launcher_memory.h"
 #include "api_key.h"
 
 #include "launch_win_icon.inc"  // kIconIco：托盘图标（tools/win_icon.py 生成）
@@ -1135,6 +1136,23 @@ int main(int argc, char** argv) {
         }
         FreeEnvironmentStringsA(environment);
     }
+    svcconf::Conf memory_conf=g_conf;
+    memory_conf["MODEL_FILE"]=model_file;memory_conf["NGRAM_FILE"]=ngram_file;
+    memory_conf["MTP_FILE"]=mtp_file;memory_conf["OVERLAY_FILE"]=overlay_file;
+    if(gguf)memory_conf["GGUF_FILE"]=model_file;
+    memory_conf["MAX_CONTEXT"]=std::to_string(max_context);memory_conf["PARALLEL"]=std::to_string(parallel);
+    memory_conf["KV_PAGED"]=std::to_string(kv_paged);memory_conf["KV_POOL_TOKENS"]=std::to_string(kv_pool_tokens);
+    const auto memory_plan=launcher_memory::evaluate(memory_conf,gguf?"gguf":"v2");
+    fflush(stdout); // fail() terminates through ExitProcess; keep --check evidence.
+    if(!memory_plan.available||!memory_plan.allowed)fail(memory_plan.error);
+    if(!memory_plan.within_arena_budget)fprintf(stderr,"Memory warning: %s\n",memory_plan.error.c_str());
+    // Honor the physical device ceiling as well as the configured arena cap.
+    const std::string admitted_cap=std::to_string(double(memory_plan.budget)/launcher_memory::GiB);
+    SetEnvironmentVariableA("GDEC_ARENA_CAP_GB",admitted_cap.c_str());
+    printf("Memory plan: %s, %s, need %s GiB / budget %s GiB (weights %s, KV %s, workspace %s, reserve %s)\n",
+           memory_plan.backend.c_str(),memory_plan.kv_precision.c_str(),launcher_memory::gib(memory_plan.required).c_str(),
+           launcher_memory::gib(memory_plan.budget).c_str(),launcher_memory::gib(memory_plan.weights).c_str(),
+           launcher_memory::gib(memory_plan.kv).c_str(),launcher_memory::gib(memory_plan.workspace).c_str(),launcher_memory::gib(memory_plan.reserve).c_str());
     if (check_only) {
         printf("程序：%s / %s\n", engine_executable().c_str(), api_executable().c_str());
         printf("实例：%ls\n", instance_mutex_name().c_str());

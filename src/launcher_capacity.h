@@ -48,8 +48,10 @@ inline Policy evaluate(const svcconf::Conf& c, const std::string& model_path) {
         if (p.parallel > 1 && !p.paged) p.error = "Concurrency requires paged KV";
         if (p.paged) p.pool = p.automatic ? p.required : std::max(p.context, p.pool);
         else p.pool = 0;
-        if (std::max(p.pool, p.context) > 524288)
-            p.error = "Required KV pool exceeds 512K (524288); reduce context/concurrency or choose a shared pool";
+        // Qwen27 currently uses a separate FP32 paged backend with this
+        // implementation ceiling. Flash pool admission is byte-budget based.
+        if (p.dense27 && p.pool > 524288)
+            p.error = "27B FP32 backend supports at most 512K KV pool tokens; memory budget is checked separately";
     }
     return p;
 }

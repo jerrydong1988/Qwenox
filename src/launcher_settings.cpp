@@ -50,6 +50,7 @@
 #include "engine_net.h"
 #include "service_conf.h"
 #include "launcher_capacity.h"
+#include "launcher_memory.h"
 #include "api_key.h"
 #include "version.h"
 #include "launcher_static_gen.inc"  // 生成物：build 脚本由 src/launcher_static/ 生成
@@ -758,6 +759,12 @@ void do_start_windows(uint64_t gen) {
     if (!port_free(api_port()) || !port_free(engine_port())) {
         start_state("failed", "引擎或 API 端口已占用，请修改端口或停止原服务"); return;
     }
+    const auto memory = launcher_memory::evaluate(conf, svcconf::conf_marker(g_conf_path, kWeightsMarker));
+    if (!memory.available || !memory.allowed) {
+        start_state("failed", memory.error);
+        return;
+    }
+    if (!memory.within_arena_budget)log_event("内存预估超过主 arena 预算，继续启动并由引擎验证实际分配。");
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
     li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -1055,6 +1062,14 @@ void send_json(http::Response* r, const json& j) {
     r->content_type = "application/json; charset=utf-8";
     r->body = j.dump();
     r->set("Cache-Control", "no-store");
+}
+
+json memory_json(const launcher_memory::Plan& p) {
+    const double unit=double(launcher_memory::GiB);
+    return {{"available",p.available},{"allowed",p.allowed},{"within_arena_budget",p.within_arena_budget},{"backend",p.backend},{"kv_precision",p.kv_precision},
+            {"weights_gib",p.weights/unit},{"kv_gib",p.kv/unit},{"workspace_gib",p.workspace/unit},
+            {"reserve_gib",p.reserve/unit},{"required_gib",p.required/unit},{"budget_gib",p.budget/unit},
+            {"device_gib",p.dedicated/unit},{"device",p.device_name},{"error",p.error}};
 }
 
 std::string query_param(const http::Request& q, const std::string& key);
@@ -1487,6 +1502,7 @@ void handle_config_get(const http::Request&, http::Response* r, http::Stream*) {
                          {"context", p.context}, {"parallel", p.parallel},
                          {"pool", p.pool}, {"required_pool", p.required},
                          {"automatic", p.automatic}, {"error", p.error}};
+        j["memory"] = memory_json(launcher_memory::evaluate(g_conf,config_wv));
     }
     // 端口与编译产物预检
     json ports;
@@ -1658,6 +1674,8 @@ void handle_config_post(const http::Request& q, http::Response* r, http::Stream*
         merged["KV_POOL_MODE"] = vals["KV_POOL_MODE"];
         if (!svcconf::validate_conf(merged, &err)) http::fail(400, err);
         if (!extra_validate(merged, &err)) http::fail(400, err);
+        // Memory pressure is advisory when saving. Native launch admission
+        // checks the current device again before starting any GPU process.
         if (!vals.empty() || !wv.empty()) {
             if (!svcconf::save_conf(g_conf_path, vals, &err,
                                     wv.empty() ? nullptr : kWeightsMarker, wv))
@@ -1676,6 +1694,19 @@ void handle_config_post(const http::Request& q, http::Response* r, http::Stream*
     if (!envov.empty()) j["env_overridden"] = std::move(envov);
     j["service"] = status_json();
     send_json(r, j);
+}
+
+void handle_memory_plan(const http::Request& q,http::Response* r,http::Stream*) {
+    const json body=json::parse(q.body,nullptr,false);
+    if(!body.is_object()||!body.contains("values")||!body["values"].is_object())http::fail(400,"Expected memory planning values");
+    const std::string wv=body.value("weights_ver","");
+    if(wv!="v1"&&wv!="v2"&&wv!="gguf")http::fail(400,"Invalid weight format");
+    svcconf::Conf conf;{std::lock_guard<std::mutex> lock(g_conf_mtx);conf=g_conf;}
+    for(auto it=body["values"].begin();it!=body["values"].end();++it){
+        if(!is_launcher_key(it.key())||it.key()=="API_KEY"||!it.value().is_string())http::fail(400,"Invalid memory planning field");
+        conf[it.key()]=it.value().get<std::string>();
+    }
+    send_json(r,memory_json(launcher_memory::evaluate(conf,wv)));
 }
 
 void handle_status(const http::Request&, http::Response* r, http::Stream*) {
@@ -2744,6 +2775,7 @@ int main(int argc, char** argv) {
     route("POST", "/api/harness/preview", handle_harness);
     route("POST", "/api/harness/apply", handle_harness);
     route("POST", "/api/harness/verify", handle_harness);
+    route("POST", "/api/memory-plan", handle_memory_plan);
     route("GET", "/api/config", handle_config_get);
     route("POST", "/api/config", handle_config_post);
     route("GET", "/api/status", handle_status);

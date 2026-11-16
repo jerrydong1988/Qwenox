@@ -95,7 +95,7 @@ def main():
                           f'MTP_FILE=""\nVISION_FILE=""\nTOKENIZER_DIR="tokenizer"\nAPI_KEY="{key}"\n')
         result = subprocess.run([str(root / 'start_win.exe'), '--check'], env=env, cwd=root,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15, creationflags=flags)
-        check(result.returncode == 0, 'native check succeeds')
+        check(result.returncode != 0 and b'Model memory estimate unavailable:' in result.stdout, 'native check rejects unreadable weight metadata')
         check(b'GDEC_API_KEY=<redacted>' in result.stdout and key.encode() not in result.stdout, 'native key forwarding redacted')
     print(f'PASS {count} launcher credential assertions')
 

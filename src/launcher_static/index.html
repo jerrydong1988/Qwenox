@@ -857,6 +857,26 @@ async function ensureModelBackend(){
   if(path!==eff(S.draft,"MODEL_FILE"))throw new Error(say("模型路径已变化，请重新保存。","Model path changed; save again."));
   acceptFileChecks(results);
 }
+let memoryPlanState={signature:null,plan:null,pending:false};
+function memoryValues(){
+  const values={...(S.cfg?.values||{}),...collectAll()},out={};
+  const keys=new Set(["MODEL_FILE","NGRAM_FILE","OVERLAY_FILE","MTP_FILE","GGUF_FILE","GGUF_MTP_FILE","MAX_CONTEXT","PARALLEL","KV_PAGED","KV_POOL_MODE","KV_POOL_TOKENS","PREFILL_CHUNK"]);
+  for(const [k,v] of Object.entries(values))if(keys.has(k)||(/^(GDEC_|SPEC_|V2_)/.test(k)&&!k.startsWith("GDEC_API_")))out[k]=v;
+  return out;
+}
+function memorySignature(){return S.draft?JSON.stringify([S.draft.wv,memoryValues()]):"";}
+function memoryBudgetLabel(p){return p.backend==="qwen27"?say("驻留参考预算","resident memory reference"):say("主 arena 预算","main arena budget");}
+function memoryBudgetMessage(p){return say(`预计需要 ${p.required_gib.toFixed(1)} GiB，超过${memoryBudgetLabel(p)} ${p.budget_gib.toFixed(1)} GiB。允许保存和启动；额外分配可能使用共享内存，实际能否运行以引擎分配结果为准。`,`Estimated ${p.required_gib.toFixed(1)} GiB exceeds the ${p.budget_gib.toFixed(1)} GiB ${memoryBudgetLabel(p)}. Saving and startup are allowed. Additional allocations may use shared memory; actual engine allocation determines success.`);}
+async function ensureMemoryPlan(){
+  const signature=memorySignature();
+  if(memoryPlanState.signature===signature&&memoryPlanState.plan)return memoryPlanState.plan;
+  memoryPlanState.pending=true;
+  try{
+    const plan=await api("/api/memory-plan","POST",{weights_ver:S.draft.wv,values:memoryValues()});
+    if(signature!==memorySignature())return null;
+    memoryPlanState={signature,plan,pending:false};return plan;
+  }finally{memoryPlanState.pending=false;}
+}
 let checkTimer = null;
 function scheduleCheck(){
   clearTimeout(checkTimer);
@@ -869,12 +889,11 @@ function scheduleCheck(){
       paths.add(f.tok ? p.replace(/[\\/]+$/, "") + "/tokenizer.json" : p);
     }
     const list = [...paths].filter(p => !(p in S.ex));
-    if (!list.length){ refreshMarks(); return; }
     try{
-      const res = await api("/api/check", "POST", {paths:list,model_path:eff(S.draft,"MODEL_FILE")});
-      acceptFileChecks(res);
+      if(list.length){const res = await api("/api/check", "POST", {paths:list,model_path:eff(S.draft,"MODEL_FILE")});acceptFileChecks(res);}
+      await ensureMemoryPlan();
     }catch(e){}
-    refreshMarks();
+    refreshMarks();renderCapacitySummary();renderSavebar();renderTabs();renderHeader();
   }, 350);
 }
 
@@ -1136,7 +1155,7 @@ async function reloadCfg(){
 async function reloadProfiles(){
   try{ S.prof = (await api("/api/profiles")).profiles || {}; }catch(e){ S.prof = {}; }
 }
-function resetDraft(){ S.base = draftFromCfg(); S.draft = clone(S.base); S.ex = {}; syncPreview=null; syncResult=null; syncVerifyResult=null; }
+function resetDraft(){ S.base = draftFromCfg(); S.draft = clone(S.base); S.ex = {}; syncPreview=null; syncResult=null; syncVerifyResult=null; memoryPlanState={signature:null,plan:null,pending:false}; }
 function renderAll(){ renderSide(); renderTabs(); renderPane(); renderSavebar(); renderHeader(); scheduleCheck(); }
 
 function collectAll(){
@@ -1166,7 +1185,7 @@ function capacityError(code){
     q27_context:["27B HGN 的单请求上限为 256K。","27B HGN supports at most 256K per request."],
     q27_chunk:["27B 预填充分段最大 512；0 表示默认值。","27B prefill chunks are limited to 512; 0 uses the default."],
     paged_required:["多路并发需要开启分页 KV。","Concurrency requires paged KV."],
-    pool_limit:["足额 KV 池超过 512K：请降低上下文或并发数，或选择自定义共享池。","The full KV pool exceeds 512K. Reduce context/concurrency or choose a custom shared pool."]
+    q27_pool_limit:["27B 当前 FP32 后端的总池实现上限为 512K，还需通过独立内存预算检查。","The current 27B FP32 backend supports at most a 512K pool and is checked against its own memory budget."]
   };return (messages[code]||[code,code])[LANG==="zh"?0:1];
 }
 function coupleCapacity(){
@@ -1181,7 +1200,8 @@ function renderCapacitySummary(){
   const host=$("#capacitySummary");if(!host)return;
   const c=capacityOf(S.draft);
   const draftMode=QwenoxModelSupport.draftState(S.draft.v).effective;
-  const signature=JSON.stringify([c,LANG,draftMode,isDirty(),Object.keys(validate(S.draft))]);
+  const memory=memoryPlanState.signature===memorySignature()?memoryPlanState.plan:null;
+  const signature=JSON.stringify([c,LANG,draftMode,isDirty(),Object.keys(validate(S.draft)),memory]);
   if(host.dataset.signature===signature)return;host.dataset.signature=signature;host.replaceChildren();
   if(!Number.isFinite(c.required))return;
   const nonpaged=eff(S.draft,"KV_PAGED")==="0";
@@ -1194,6 +1214,11 @@ function renderCapacitySummary(){
     say("非分页模式按单请求窗口分配 KV，不使用共享页池。","Non-paged KV is allocated per request, without a shared page pool."):
     say(`当前池 ${fmtK(c.pool)}。上下文包含所有输入和输出；客户端容量需单独同步。`,`Current pool: ${fmtK(c.pool)}. Context includes all input and output; synchronize client limits separately.`)}));
   for (const code of new Set(Object.values(c.errors))) host.append(el("p",{class:"sync-error",role:"alert",text:capacityError(code)}));
+  if(memory?.available){
+    host.append(el("p",{class:memory.within_arena_budget?"fhelp":"capacity-warning",text:say(`设备内存预估 ${memory.required_gib.toFixed(1)} GiB · ${memoryBudgetLabel(memory)} ${memory.budget_gib.toFixed(1)} GiB · ${memory.kv_precision}`,`Estimated device memory ${memory.required_gib.toFixed(1)} GiB · ${memoryBudgetLabel(memory)} ${memory.budget_gib.toFixed(1)} GiB · ${memory.kv_precision}`)}));
+    host.append(el("p",{class:"fhelp",text:say(`权重 ${memory.weights_gib.toFixed(1)} + KV ${memory.kv_gib.toFixed(1)} + 工作区 ${memory.workspace_gib.toFixed(1)} + 预留 ${memory.reserve_gib.toFixed(1)} GiB`,`Weights ${memory.weights_gib.toFixed(1)} + KV ${memory.kv_gib.toFixed(1)} + workspace ${memory.workspace_gib.toFixed(1)} + reserve ${memory.reserve_gib.toFixed(1)} GiB`)}));
+    if(!memory.within_arena_budget)host.append(el("p",{class:"capacity-warning",role:"status",text:memoryBudgetMessage(memory)}));
+  }else host.append(el("p",{class:"fhelp",text:memory?say("暂不能估算内存，请核对权重文件；启动前必须通过内存检查。","Memory cannot be estimated yet. Check the weight files; a memory check is required before startup."):say("正在按权重和 KV 布局估算内存…","Estimating memory from weights and KV layout…")}));
   if(c.shared)host.append(el("p",{class:"capacity-warning",text:say("共享池小于各路满上下文之和。长请求可能排队，每路上限仍保持不变。","The shared pool cannot hold every slot at full length. Long requests may queue; the per-request limit is unchanged.")}));
   host.append(el("button",{class:"btn ghost mini",text:say("保存并检查客户端容量","Save and check client limits"),disabled:syncBusy||Object.keys(validate(S.draft)).length>0,onclick:async()=>{if(isDirty()&&!(await saveDraft()))return;gotoTab("h");await previewHarness();}}));
 }
@@ -1289,6 +1314,8 @@ async function verifyHarness(clients){
 // 把草稿写进 service.conf；target 非空时再用规范化后的配置覆盖该方案
 async function commit(target){
   await ensureModelBackend();
+  const memory=await ensureMemoryPlan();
+  if(!memory)throw new Error(say("配置已变化，请重新保存。","Settings changed; save again."));
   await api("/api/config", "POST", {values:collectAll(), weights_ver:S.draft.wv});
   await reloadCfg();
   if (target){

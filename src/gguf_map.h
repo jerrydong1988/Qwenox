@@ -58,6 +58,15 @@ using Map = std::vector<uint32_t>;
 // other tensor keeps its hgn record). Each written tensor is individually
 // converted to engine order, so any subset is self-consistent.
 inline std::function<bool(const std::string&)> g_keep;
+// Host-only capacity inspection. It retains transformed tensor descriptors,
+// never materializes matrix weights or reads their payload. Inference leaves
+// this false. The launcher serializes metadata mapping and restores the flag.
+inline thread_local bool g_metadata_only = false;
+inline bool metadata(hgn::Checkpoint& ck, hgn::Tensor d, uint64_t bytes) {
+  if (!g_metadata_only) return false;
+  if (!g_keep || g_keep(d.name)) { d.data=nullptr; d.data_size=bytes; ck.add_view(d); }
+  return true;
+}
 inline void put(hgn::Checkpoint& ck, const hgn::Tensor& d, std::vector<uint8_t>&& buf) {
   if (g_keep && !g_keep(d.name)) return;
   ck.add_synthetic(d, std::move(buf));
@@ -147,6 +156,7 @@ inline void add_q8(hgn::Checkpoint& ck, const std::string& name, const gguf::Ten
     hgn::Tensor d = desc(name, 100 + t.type, dims);
     need(d.numel() == Ro * C, name + ": shape mismatch vs " + t.name);
     for (uint32_t r : rows) need(r < R, name + ": row map out of range");
+    if (metadata(ck,d,Ro*rb)) return;
     std::vector<uint8_t> buf(Ro * rb);
     par_for(Ro, [&](uint64_t r0, uint64_t r1) {
       for (uint64_t r = r0; r < r1; r++)
@@ -167,6 +177,7 @@ inline void add_q8(hgn::Checkpoint& ck, const std::string& name, const gguf::Ten
     need(d.numel() == Ro * Co, name + ": shape mismatch vs " + t.name);
     for (uint32_t r : rows) need(r < R, name + ": row map out of range");
     for (uint32_t b : blks) need(b < nbs, name + ": block map out of range");
+    if (metadata(ck,d,Ro*Co+Ro*nbo*2)) return;
     std::vector<uint8_t> buf(Ro * Co + Ro * nbo * 2);
     int8_t* q = (int8_t*)buf.data();
     uint16_t* s = (uint16_t*)(buf.data() + Ro * Co);
@@ -201,6 +212,7 @@ inline void add_q8(hgn::Checkpoint& ck, const std::string& name, const gguf::Ten
   need(d.numel() == Ro * Co, name + ": shape mismatch vs " + t.name);
   for (uint32_t r : rows) need(r < R, name + ": row map out of range");
   for (uint32_t b : blks) need(b < nbs, name + ": block map out of range");
+  if (metadata(ck,d,Ro*Co+Ro*nbo*2)) return;
   std::vector<uint8_t> buf(Ro * Co + Ro * nbo * 2);
   int8_t* q = (int8_t*)buf.data();
   uint16_t* s = (uint16_t*)(buf.data() + Ro * Co);
@@ -223,6 +235,7 @@ inline std::vector<float> rows_f32(const gguf::Tensor& t, const Map& rows = {}) 
   const uint64_t Ro = rows.empty() ? R : rows.size();
   for (uint32_t r : rows) need(r < R, t.name + ": row map out of range");
   std::vector<float> out(Ro * C);
+  if (g_metadata_only) return out;
   par_for(Ro, [&](uint64_t r0, uint64_t r1) {
     for (uint64_t r = r0; r < r1; r++)
       gguf::dequant_row(t.type, t.data + (uint64_t)(rows.empty() ? r : rows[r]) * rb,
@@ -235,6 +248,7 @@ inline void add_bf16v(hgn::Checkpoint& ck, const std::string& name, const std::v
                       std::initializer_list<uint64_t> dims) {
   hgn::Tensor d = desc(name, 0, dims);
   need(d.numel() == f.size(), name + ": bf16 shape mismatch");
+  if (metadata(ck,d,f.size()*2)) return;
   std::vector<uint8_t> buf(f.size() * 2);
   uint16_t* p = (uint16_t*)buf.data();
   for (size_t i = 0; i < f.size(); i++) p[i] = f2bf(f[i]);
@@ -248,6 +262,7 @@ inline void add_f32v(hgn::Checkpoint& ck, const std::string& name, const std::ve
                      std::initializer_list<uint64_t> dims) {
   hgn::Tensor d = desc(name, 1, dims);
   need(d.numel() == f.size(), name + ": f32 shape mismatch");
+  if (metadata(ck,d,f.size()*4)) return;
   std::vector<uint8_t> buf(f.size() * 4);
   memcpy(buf.data(), f.data(), buf.size());
   put(ck, d, std::move(buf));

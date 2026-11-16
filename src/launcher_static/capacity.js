@@ -13,7 +13,7 @@
     }
     {
       if(parallel>1&&!paged)errors.PARALLEL="paged_required";
-      if(Math.max(context,pool)>524288)errors.KV_POOL_TOKENS="pool_limit";
+      if(dense27&&pool>524288)errors.KV_POOL_TOKENS="q27_pool_limit";
     }
     return {valid:Object.keys(errors).length===0,errors,context,parallel,pool,required,automatic,dense27,shared:paged&&pool<required};
   }
