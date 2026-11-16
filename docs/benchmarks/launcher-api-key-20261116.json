@@ -36,5 +36,15 @@
     "service_state": "idle",
     "profiles_and_engine": "preserved"
   },
-  "storage": "local service.conf; masked config responses; keys absent from process arguments and logs"
+  "storage": "local service.conf; masked config responses; keys absent from process arguments and logs",
+  "production_verified": {
+    "receipt": "deployment-api-key-20261116.json",
+    "source_commit": "9793d03",
+    "protected_files_hash_checked": 271,
+    "launcher_pid": 21360,
+    "state": "idle",
+    "api_key_set": false,
+    "ui": "Observed new API Key field on live 8729 launcher",
+    "native_check": "PASS"
+  }
 }
