@@ -50,3 +50,27 @@ DFlash2 的四次请求共提出 590 个草稿，接受 358 个，实际 drafter
 原始请求、完整输出、运行日志、构建命令和 UI 截图位于隔离工作目录的
 `build/validation/`；机器可读结果见
 [验证摘要](benchmarks/qwen27-dflash-wmma-20261116.json)。
+
+## 本地部署验收
+
+2026-11-16 已更新 `C:\Users\Jerry\llama.cpp\Qwenox`，实现提交 `5057da2`。
+替换启动器、Windows 启动程序及配套 API，并补齐现有客户端同步功能使用的
+`qwenox-harness-sync.exe`。引擎、三项 GPU 运行库和桌面图标的 SHA256 保持不变。
+仅将 27B 方案中原先被后端忽略的分页 KV 标志改为专用 KV，补齐 KV 模式与
+首次输出等待配置；Flash HGN / GGUF 两个方案逐项对比未变。
+
+在实际部署路径、原有 262144 容量下，由界面分别启动 DFlash2 长度 4 与 MTP
+长度 3，INFO 与健康接口确认实际模式、容量和单请求槽。两种模式各通过 7 项
+API 检查；DFlash2 另完成精确 8192 token 的 HTTP 检索，答案正确、零缓存命中，
+日志确认实际使用 DFlash2、提出 24 个草稿并接受 22 个。这里只测试了 8K 输入，
+没有重跑 256K 长请求，也不据此宣称完整 256K 已通过。
+
+最终保留 MTP 长度 3 为默认，DFlash2 长度 4 独立保存；模型停止，只有一个日常
+启动器进程。预览启动器和测试引擎已退出。
+
+回滚目录：
+`C:\Users\Jerry\llama.cpp\Qwenox\backups\dflash-controls-20261116T044844Z`。
+其中 `manifest.json` 记录替换前后哈希和实测结果，`rollback.ps1` 默认仅校验；
+加 `-Execute` 才执行恢复，且要求模型已停止、当前文件未在部署后发生改动。
+已运行只读校验通过，未实际执行回滚。部署收据位于主目录
+`deployment-dflash-controls-20261116.json`。
