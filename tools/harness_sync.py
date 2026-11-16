@@ -108,14 +108,31 @@ def edit_auth(client,x,d,key,changes):
             changes.append({'field':'api_key','scope':label,'secret':True,'before':'configured' if before else 'empty','after':'replace' if key else 'no_auth'})
             obj[field]=after
 
-def check_hermes_pool(home,d):
+def check_hermes_pool(home,d,provider=None):
     path=home/'AppData/Local/hermes/auth.json'
     if not path.exists():return
     pools=json.loads(path.read_text(encoding='utf-8-sig')).get('credential_pool',{})
-    for name,entries in pools.items():
+    # Verification may read a sanitized config-backed pool mirror. Credential
+    # writes still reject pools, whose rotation state belongs to Hermes.
+    name=str(provider.get('name','')).strip() if provider else ''
+    key=provider.get('api_key') if provider else None
+    fingerprint='sha256:'+hashlib.sha256(key.encode('utf-8',errors='surrogatepass')).hexdigest()[:16] if isinstance(key,str) and key else None
+    known_pools={'gfx1151-engine','custom:'+name.lower()} if name else set()
+    metadata={'id','label','auth_type','priority','source','last_status','last_status_at',
+              'last_error_code','last_error_reason','last_error_message','last_error_reset_at',
+              'base_url','request_count','secret_fingerprint'}
+    for pool_name,entries in pools.items():
         if not isinstance(entries,list):continue
-        if any(isinstance(e,dict) and str(e.get('base_url','')).rstrip('/')==d['base_url'].rstrip('/') for e in entries):
-            raise SyncError('Hermes uses a credential pool for this address; configure it in Hermes')
+        relevant=pool_name in known_pools or any(isinstance(e,dict) and str(e.get('base_url','')).rstrip('/')==d['base_url'].rstrip('/') for e in entries)
+        if not relevant:continue
+        for entry in entries:
+            mirror=(provider is not None and pool_name in known_pools and isinstance(entry,dict)
+                    and not set(entry).difference(metadata)
+                    and str(entry.get('base_url','')).rstrip('/')==d['base_url'].rstrip('/')
+                    and entry.get('source')=='config:'+name and entry.get('auth_type')=='api_key'
+                    and fingerprint is not None and entry.get('secret_fingerprint')==fingerprint
+                    and entry.get('last_status') in (None,''))
+            if not mirror:raise SyncError('Hermes uses a credential pool for this address; configure it in Hermes')
 
 def edit_text(client,x,d):
     changes=[];mid=d['model'];ctx=d['context']
@@ -356,11 +373,11 @@ def restore(backup,client,home):
 def client_connections(client,d,home):
     path=home/FILES[client][1]
     if path.is_symlink() or not path.resolve().is_relative_to(home.resolve()):raise SyncError('Invalid client configuration path')
-    if client=='hermes':check_hermes_pool(home,d)
     if path.suffix=='.db':
         with database('file:'+path.as_posix()+'?mode=ro',uri=True) as db:x=snapshot_db(client,db,{**d,'sync_api_key':True})
     else:
         raw=path.read_text(encoding='utf-8-sig');x=YAML().load(raw) if path.suffix in ['.yaml','.yml'] else json.loads(raw)
+    if client=='hermes':check_hermes_pool(home,d,x['providers']['gfx1151-engine'])
     connections=[]
     for obj,field,prefix,label in auth_targets(client,x,d):
         value=obj.get(field)

@@ -66,6 +66,35 @@ class AuthTests(unittest.TestCase):
         self.assertTrue(result['ok']);self.assertNotIn('credential_backup',json.loads((Path(result['backup'])/'manifest.json').read_text()))
         self.assertEqual(self.store.read('provider'),SECRET)
 
+    def hermes_config_pool(self):
+        path=self.home/h.FILES['hermes'][1];document=json.loads(path.read_text())
+        provider=document['providers']['gfx1151-engine'];provider['name']='Qwenox'
+        path.write_text(json.dumps(document))
+        entry={'source':'config:Qwenox','auth_type':'api_key','base_url':self.desired['base_url'],
+               'secret_fingerprint':'sha256:'+h.hashlib.sha256(provider['api_key'].encode()).hexdigest()[:16]}
+        auth=path.with_name('auth.json');auth.write_text(json.dumps({'credential_pool':{'custom:qwenox':[entry]}}))
+        return auth,entry
+
+    def test_hermes_config_pool_can_verify_without_writing_pool(self):
+        auth,entry=self.hermes_config_pool();before=auth.read_bytes()
+        connections=h.client_connections('hermes',self.desired,self.home)
+        self.assertEqual(connections[0][1]['Authorization'],'Bearer '+SECRET)
+        self.assertEqual(auth.read_bytes(),before)
+        # A read-only probe does not grant permission to rotate pool credentials.
+        item=next(c for c in h.preview(self.desired,self.home,NEW)['clients'] if c['id']=='hermes')
+        self.assertFalse(item['available'])
+
+    def test_hermes_pool_verification_rejects_independent_or_stale_credentials(self):
+        auth,entry=self.hermes_config_pool()
+        for change in ({'source':'manual'},{'secret_fingerprint':'sha256:stale'},
+                       {'access_token':'independent-key'},{'last_status':'dead'},
+                       {'base_url':'http://127.0.0.1:9999/v1'}):
+            with self.subTest(change=change):
+                auth.write_text(json.dumps({'credential_pool':{'custom:qwenox':[{**entry,**change}]}}))
+                with self.assertRaises(h.SyncError):h.client_connections('hermes',self.desired,self.home)
+        auth.write_text(json.dumps({'credential_pool':{'custom:qwenox':[entry,{'source':'manual'}]}}))
+        with self.assertRaises(h.SyncError):h.client_connections('hermes',self.desired,self.home)
+
     def test_no_auth_uses_compatible_placeholder(self):
         result=h.apply(self.request(key=''),self.home,self.root,'');self.assertTrue(result['ok'])
         for c in h.FILES:

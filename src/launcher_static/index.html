@@ -701,7 +701,7 @@ function mkRow(f){
       human.textContent = Number.isNaN(n) ? "tokens" : "tokens = " + fmtK(n);
       chips.querySelectorAll(".chip").forEach(c => c.classList.toggle("on", c.dataset.v === String(n)));
     };
-    for (const [lab, v] of [["32K",32768],["64K",65536],["128K",131072],["256K",262144],["512K",524288]])
+    for (const [lab, v] of [["32K",32768],["64K",65536],["128K",131072],["256K",262144],["384K",393216],["512K",524288]])
       chips.append(el("button", {type:"button", class:"chip", "data-v":String(v), text:lab, disabled:env || (capacity.dense27 && v>262144), onclick:() => {
         if (env) return; inp.value = String(v); setVal(k, String(v)); sync(); }}));
     inp.addEventListener("input", sync);
