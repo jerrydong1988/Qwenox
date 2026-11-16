@@ -2,6 +2,7 @@
 #include "../src/launcher_memory.h"
 #include <cassert>
 #include <iostream>
+#include <fstream>
 int main(int argc,char** argv){
   assert(argc==4);
   using namespace launcher_memory;
@@ -33,5 +34,24 @@ int main(int argc,char** argv){
   assert(fp32-bf16==uint64_t(2)*12*(1048576+256)*512*2);
   env["GDEC_QSA_WMMA_BTV"]="1";
   assert(flash_workspace(env,32768,false,false)>bf16);
+#ifdef _WIN32
+  // The launcher is long lived: metadata inspection must not retain file
+  // handles or mappings, including failed parses and empty-file failures.
+  svcconf::Conf config;svcconf::load_conf(argv[1],&config);
+  const auto model=svcconf::cfg(config,"MODEL_FILE","");
+  {hgn::Checkpoint warm(model.c_str());warm.close();}
+  const auto invalid=std::filesystem::temp_directory_path()/
+      ("qwenox-memory-invalid-"+std::to_string(GetCurrentProcessId())+".hgn");
+  assert(!std::filesystem::exists(invalid));
+  DWORD before=0,after=0;GetProcessHandleCount(GetCurrentProcess(),&before);
+  for(int i=0;i<20;++i){
+    config["GDEC_MEMORY_TEST_REV"]=std::to_string(i);
+    assert(evaluate(config,"v2").available);
+    {std::ofstream file(invalid,std::ios::binary);if(i%2)file<<"invalid checkpoint";}
+    try{hgn::Checkpoint malformed(invalid.string().c_str());assert(false);}catch(const std::exception&){}
+  }
+  GetProcessHandleCount(GetCurrentProcess(),&after);
+  std::filesystem::remove(invalid);assert(after<=before+1);
+#endif
   std::cout<<"PASS real checkpoint admission, 1M budget, precision and separate 27B policy\n";
 }

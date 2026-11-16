@@ -24,7 +24,7 @@
 - Windows 预算取实际 AMD 设备专用内存容量与 `GDEC_ARENA_CAP_GB` 的较小值；后者沿用引擎默认 95 GiB。Flash 的可选 arena 预留沿用 `GDEC_ARENA_SLACK_GB`（默认 4 GiB），预算紧张时缩减。该预估不是驱动实时空闲内存保证，其他程序的占用仍可能导致实际分配失败。
 - **超过主 arena 预算只警告，允许保存和启动**，包括 Flash 的 512K × 2 路 = 1M 总池。95 GiB 是单块 arena 上限，不是整个引擎的内存上限；原有分配器可继续通过额外 `hipMalloc` 分配，可能使用共享内存。不能将超过 95 GiB 的估算直接等同于 OOM。
 - 启动时重新读取元数据并记录警告；实际启动是否成功由引擎分配结果决定。结构不支持的参数或无法读取必要元数据仍会明确报错。内存估算不是峰值承诺，启动成功也不代表任意长度、图片或并发工作负载都能运行。
-- `/api/memory-plan` 为只读草稿预估接口，不保存配置、不初始化 GPU，也不读取或返回 API Key。未就绪的权重路径不阻止先保存方案。
+- `/api/memory-plan` 为只读草稿预估接口，不保存配置、不初始化 GPU，也不读取或返回 API Key。网页通过短时 `build/qwenox-memory-probe.exe` 检查权重，结束后释放全部检查状态；结果按配置、权重和程序时间戳缓存。临时 IPC 文件不含密钥并在结束时删除。未就绪的权重路径不阻止先保存方案。
 
 1M 总池与 1M 单请求不同；本轮仅验证 8K、32K 实际输入，未进行 256K、512K 或 1M 长输入验证。
 
@@ -70,6 +70,8 @@ python tools/build_harness_sync.py
 ```
 
 将生成的 `build/qwenox-harness-sync.exe` 随启动器部署，运行同步功能无需目标机器另装 Python。缺少组件时界面提示安装完整更新。首次输出等待设置还需要使用当前源码构建的 API（`build_win.sh api`）；旧 API 不读取该设置。`launcher_settings.exe --no-browser --no-tray` 可用于隔离测试，不增加托盘图标；日常启动不使用 `--no-tray`。
+
+`build_win.sh web-launcher` 同时生成 `build/qwenox-memory-probe.exe`，需随网页启动器一起部署。内存检查辅助程序只读权重元数据；不启动推理、不增加托盘入口，也不执行客户端同步。
 
 ## 验证入口
 

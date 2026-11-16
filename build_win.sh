@@ -153,7 +153,7 @@ build_launcher() {
     fi
     echo "[编译] start_win.exe"
     LAUNCH_SRC=(-O2 -std=c++17 -D_CRT_SECURE_NO_WARNINGS src/launch_win.cpp
-                -lws2_32 -lshell32 -luser32 "${GUI_LDFLAGS[@]}" -o start_win.exe)
+                -lws2_32 -lshell32 -luser32 -ladvapi32 "${GUI_LDFLAGS[@]}" -o start_win.exe)
     if ! "$CXX" "${LAUNCH_SRC[@]}" ${RES[@]+"${RES[@]}"}; then
       [[ ${#RES[@]} -gt 0 ]] || exit 1
       echo "提示：带图标资源链接失败，改为不带文件图标重试" >&2
@@ -166,6 +166,8 @@ build_web_launcher() {
     [[ -x "$CXX" ]] || { echo "找不到 TheRock clang++: $CXX" >&2; exit 1; }
     "$CXX" -O2 -std=c++17 tools/gen_static_inc.cpp -o build/gen_static_inc.exe
     ./build/gen_static_inc.exe src/launcher_static src/launcher_static_gen.inc
+    "$CXX" -O2 -std=c++17 -D_CRT_SECURE_NO_WARNINGS -Ithird_party \
+      tools/launcher_memory_probe.cpp -ladvapi32 -o build/qwenox-memory-probe.exe
     local gui=(-mwindows) res=()
     if "$CXX" -dumpmachine | grep -q msvc; then
         gui=(-Xlinker -subsystem:windows -Xlinker -entry:mainCRTStartup)

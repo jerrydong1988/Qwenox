@@ -50,7 +50,6 @@
 #include "engine_net.h"
 #include "service_conf.h"
 #include "launcher_capacity.h"
-#include "launcher_memory.h"
 #include "api_key.h"
 #include "version.h"
 #include "launcher_static_gen.inc"  // 生成物：build 脚本由 src/launcher_static/ 生成
@@ -737,6 +736,7 @@ void monitor_windows(uint64_t gen, int64_t deadline, std::string ah, int ap) {
     }
 }
 
+json memory_for(const svcconf::Conf&,const std::string&);
 void do_start_windows(uint64_t gen) {
     auto start_state = [gen](const std::string& state, const std::string& detail) {
         std::lock_guard<std::mutex> lk(g_mtx);
@@ -759,12 +759,12 @@ void do_start_windows(uint64_t gen) {
     if (!port_free(api_port()) || !port_free(engine_port())) {
         start_state("failed", "引擎或 API 端口已占用，请修改端口或停止原服务"); return;
     }
-    const auto memory = launcher_memory::evaluate(conf, svcconf::conf_marker(g_conf_path, kWeightsMarker));
-    if (!memory.available || !memory.allowed) {
-        start_state("failed", memory.error);
+    const auto memory = memory_for(conf, svcconf::conf_marker(g_conf_path, kWeightsMarker));
+    if (!memory.value("available",false) || !memory.value("allowed",false)) {
+        start_state("failed", memory.value("error",std::string("Cannot inspect model memory")));
         return;
     }
-    if (!memory.within_arena_budget)log_event("内存预估超过主 arena 预算，继续启动并由引擎验证实际分配。");
+    if (!memory.value("within_arena_budget",false))log_event("内存预估超过主 arena 预算，继续启动并由引擎验证实际分配。");
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
     li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -1064,13 +1064,7 @@ void send_json(http::Response* r, const json& j) {
     r->set("Cache-Control", "no-store");
 }
 
-json memory_json(const launcher_memory::Plan& p) {
-    const double unit=double(launcher_memory::GiB);
-    return {{"available",p.available},{"allowed",p.allowed},{"within_arena_budget",p.within_arena_budget},{"backend",p.backend},{"kv_precision",p.kv_precision},
-            {"weights_gib",p.weights/unit},{"kv_gib",p.kv/unit},{"workspace_gib",p.workspace/unit},
-            {"reserve_gib",p.reserve/unit},{"required_gib",p.required/unit},{"budget_gib",p.budget/unit},
-            {"device_gib",p.dedicated/unit},{"device",p.device_name},{"error",p.error}};
-}
+#include "launcher_memory_client.inc"
 
 std::string query_param(const http::Request& q, const std::string& key);
 
@@ -1502,7 +1496,7 @@ void handle_config_get(const http::Request&, http::Response* r, http::Stream*) {
                          {"context", p.context}, {"parallel", p.parallel},
                          {"pool", p.pool}, {"required_pool", p.required},
                          {"automatic", p.automatic}, {"error", p.error}};
-        j["memory"] = memory_json(launcher_memory::evaluate(g_conf,config_wv));
+        j["memory"] = memory_for(g_conf,config_wv);
     }
     // 端口与编译产物预检
     json ports;
@@ -1706,7 +1700,7 @@ void handle_memory_plan(const http::Request& q,http::Response* r,http::Stream*) 
         if(!is_launcher_key(it.key())||it.key()=="API_KEY"||!it.value().is_string())http::fail(400,"Invalid memory planning field");
         conf[it.key()]=it.value().get<std::string>();
     }
-    send_json(r,memory_json(launcher_memory::evaluate(conf,wv)));
+    send_json(r,memory_for(conf,wv));
 }
 
 void handle_status(const http::Request&, http::Response* r, http::Stream*) {

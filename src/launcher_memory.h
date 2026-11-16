@@ -10,9 +10,6 @@
 #include <mutex>
 #include <sstream>
 #include <iomanip>
-#ifdef _WIN32
-#include <dxgi1_4.h>
-#endif
 
 namespace launcher_memory {
 constexpr uint64_t GiB=uint64_t(1)<<30;
@@ -23,23 +20,26 @@ inline Device device() {
 #ifdef _WIN32
   ULONGLONG kb=0;if(GetPhysicallyInstalledSystemMemory(&kb))d.installed=kb*1024;
   MEMORYSTATUSEX ms{};ms.dwLength=sizeof ms;if(GlobalMemoryStatusEx(&ms))d.host_available=ms.ullAvailPhys;
-  HMODULE dll=LoadLibraryW(L"dxgi.dll");if(!dll)return d;
-  using Factory=HRESULT(WINAPI*)(REFIID,void**);
-  auto create=reinterpret_cast<Factory>(GetProcAddress(dll,"CreateDXGIFactory1"));
-  IDXGIFactory1* factory=nullptr;
-  if(create&&SUCCEEDED(create(__uuidof(IDXGIFactory1),reinterpret_cast<void**>(&factory)))){
-    IDXGIAdapter1* adapter=nullptr;
-    for(UINT i=0;SUCCEEDED(factory->EnumAdapters1(i,&adapter));++i){
-      DXGI_ADAPTER_DESC1 desc{};
-      if(SUCCEEDED(adapter->GetDesc1(&desc))&&desc.VendorId==0x1002&&!(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE)&&desc.DedicatedVideoMemory>d.dedicated){
-        d.dedicated=desc.DedicatedVideoMemory;
-        char text[256]{};WideCharToMultiByte(CP_UTF8,0,desc.Description,-1,text,sizeof text,nullptr,nullptr);d.name=text;
-      }
-      adapter->Release();adapter=nullptr;
+  // Read the installed adapter's 64-bit memory size without loading DXGI or
+  // initializing a graphics device in the long-lived launcher process.
+  HKEY adapters=nullptr;
+  if(RegOpenKeyExW(HKEY_LOCAL_MACHINE,L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}",0,KEY_READ,&adapters)!=ERROR_SUCCESS)return d;
+  for(DWORD i=0;;++i){
+    wchar_t subkey[256]{};DWORD chars=256;
+    const LONG status=RegEnumKeyExW(adapters,i,subkey,&chars,nullptr,nullptr,nullptr,nullptr);
+    if(status==ERROR_NO_MORE_ITEMS)break;
+    if(status!=ERROR_SUCCESS)continue;
+    HKEY adapter=nullptr;if(RegOpenKeyExW(adapters,subkey,0,KEY_READ,&adapter)!=ERROR_SUCCESS)continue;
+    wchar_t name[256]{};DWORD bytes=sizeof name;uint64_t memory=0;DWORD size=sizeof memory,type=0;
+    const bool named=RegGetValueW(adapter,nullptr,L"DriverDesc",RRF_RT_REG_SZ,nullptr,name,&bytes)==ERROR_SUCCESS;
+    const bool sized=RegQueryValueExW(adapter,L"HardwareInformation.qwMemorySize",nullptr,&type,reinterpret_cast<BYTE*>(&memory),&size)==ERROR_SUCCESS;
+    if(named&&sized&&size==sizeof memory&&(type==REG_QWORD||type==REG_BINARY)&&wcsstr(name,L"AMD")&&memory>d.dedicated){
+      d.dedicated=memory;char text[1024]{};
+      WideCharToMultiByte(CP_UTF8,0,name,-1,text,sizeof text,nullptr,nullptr);d.name=text;
     }
-    factory->Release();
+    RegCloseKey(adapter);
   }
-  FreeLibrary(dll);
+  RegCloseKey(adapters);
 #endif
   return d;
 }
@@ -85,6 +85,7 @@ inline Metadata metadata(const svcconf::Conf& c,bool gguf,bool q27,const Env& en
   auto value=[&](const char* k,const char* fallback){auto it=env.find(k);return it==env.end()?std::string(fallback):it->second;};
   const bool mtp27=value("GDEC_QWEN27_MTP","0")=="1",df27=value("GDEC_QWEN27_DFLASH","0")=="1";
   std::unique_ptr<hgn::Checkpoint> ck;
+  struct CheckpointScope { std::unique_ptr<hgn::Checkpoint>& ck;~CheckpointScope(){if(ck)ck->close();} } checkpoint_scope{ck};
   std::unique_ptr<gguf::File> base,draft;
   struct MappingScope { bool meta=gguf_map::g_metadata_only,native=gguf_map::g_native_dense;~MappingScope(){gguf_map::g_metadata_only=meta;gguf_map::g_native_dense=native;} } scope;
   if(gguf){

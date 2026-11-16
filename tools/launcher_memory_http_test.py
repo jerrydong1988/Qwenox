@@ -20,7 +20,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix='qwenox-memory-http-') as temporary:
         root=Path(temporary);os.symlink(Path(args.build).resolve(),root/'build',target_is_directory=True)
         shutil.copy2(args.start,root/'start_win.exe')
-        (root/'service.conf').write_text(f'API_PORT="{port}"\nENGINE_PORT="{ep}"\nAPI_KEY=""\n')
+        secret='fixture-memory-secret'
+        (root/'service.conf').write_text(f'API_PORT="{port}"\nENGINE_PORT="{ep}"\nAPI_KEY="{secret}"\n')
         with (root/'test.log').open('wb') as log:
             child=subprocess.Popen([str(Path(args.launcher).resolve()),'--root',str(root),'--no-browser','--no-tray','--port',str(web)],env=env,stdout=log,stderr=log,creationflags=subprocess.CREATE_NO_WINDOW)
             try:
@@ -40,6 +41,7 @@ def main():
                     assert call('/api/memory-plan',{'weights_ver':wv,'values':{'API_KEY':'fixture-not-echoed'}})[0]==400
                     assert call('/api/config',{'weights_ver':wv,'values':vals,'replace_profile':True})[0]==200
                     cfg=call('/api/config')[1];assert cfg['values']['KV_POOL_TOKENS']=='1048576' and cfg['memory']['allowed'] and not cfg['memory']['within_arena_budget']
+                    assert secret not in json.dumps(cfg) and cfg['api_key_set']
                     assert call('/api/profiles',{'name':'1M '+wv,'data':dict(vals,weights_ver=wv)})[0]==200
                     assert call('/api/profiles')[1]['profiles']['1M '+wv]['KV_POOL_TOKENS']=='1048576'
                     # Complete runtime; --check exercises startup planning,
@@ -48,6 +50,8 @@ def main():
                         with socket.socket() as connection:assert connection.connect_ex(('127.0.0.1',p))!=0
                     result=subprocess.run([str(root/'start_win.exe'),'--check'],cwd=root,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,creationflags=subprocess.CREATE_NO_WINDOW,timeout=20)
                     assert result.returncode==0 and b'Memory warning:' in result.stdout
+                    assert secret.encode() not in result.stdout
+                    assert not list((root/'data').glob('memory-ipc-*'))
                 call('/api/shutdown?force=1',{});child.wait(timeout=10)
             finally:
                 if child.poll() is None:child.terminate();child.wait(timeout=10)

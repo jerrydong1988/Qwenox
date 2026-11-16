@@ -107,7 +107,14 @@ inline float fp8e4m3_to_f32(uint8_t v) {
 class Checkpoint {
 public:
   Checkpoint() = default;  // empty; filled via add_synthetic (pure GGUF)
-  explicit Checkpoint(const char* path) { map_file(path); }
+  explicit Checkpoint(const char* path) {
+    try { map_file(path); }
+    catch (...) { while (!maps_.empty()) unmap_last(); throw; }
+  }
+  // Explicit release for host-only inspectors. Inference callers retain the
+  // existing process-lifetime mapping contract unless they opt in to close().
+  // Any borrowed tensor pointers become invalid after this call.
+  void close() { while (!maps_.empty()) unmap_last(); }
   Checkpoint(const Checkpoint&) = delete;
   Checkpoint& operator=(const Checkpoint&) = delete;
 
@@ -357,24 +364,25 @@ private:
     if (fh == INVALID_HANDLE_VALUE)
       throw std::runtime_error(os_last_error((std::string("open ") + path).c_str()));
     LARGE_INTEGER sz;
-    if (!GetFileSizeEx(fh, &sz)) throw std::runtime_error("GetFileSizeEx");
+    if (!GetFileSizeEx(fh, &sz)) { CloseHandle(fh); throw std::runtime_error("GetFileSizeEx"); }
     size_t len = (size_t)sz.QuadPart;
     HANDLE mh =
         CreateFileMappingA(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
-    if (!mh) throw std::runtime_error("CreateFileMapping");
+    if (!mh) { CloseHandle(fh); throw std::runtime_error("CreateFileMapping"); }
     const uint8_t* p = (const uint8_t*)MapViewOfFile(mh, FILE_MAP_READ, 0, 0, len);
     CloseHandle(mh);
-    if (!p) throw std::runtime_error("MapViewOfFile");
+    if (!p) { CloseHandle(fh); throw std::runtime_error("MapViewOfFile"); }
     maps_.push_back({p, len, (void*)fh, path});
 #else
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) throw std::runtime_error(std::string("open ") + path + ": " + strerror(errno));
     struct stat st;
-    if (fstat(fd, &st) < 0) throw std::runtime_error("fstat");
+    if (fstat(fd, &st) < 0) { close(fd); throw std::runtime_error("fstat"); }
     size_t len = (size_t)st.st_size;
     const uint8_t* p =
         (const uint8_t*)mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (p == MAP_FAILED) throw std::runtime_error("mmap");
+    if (p == MAP_FAILED) { close(fd); throw std::runtime_error("mmap"); }
+    close(fd); // mmap retains the file; no descriptor is needed after mapping.
     // advise random? leave default; page cache shared with the running server
     maps_.push_back({p, len, nullptr, path});
 #endif
