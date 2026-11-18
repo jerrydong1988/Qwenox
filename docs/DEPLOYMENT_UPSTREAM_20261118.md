@@ -1,5 +1,10 @@
 # Validated API deployment — 2026-11-18
 
+Follow-up: the client context differences recorded below were subsequently
+resolved by the separately authorized
+[Harness context synchronization](HARNESS_CONTEXT_20261118.md), preserving keys
+and output budgets.
+
 Installed the API built and tested from `07c6bec860e18394239c2cc45ec86618ec119155`
 into `C:/Users/Jerry/llama.cpp/Qwenox/build/gdec-api-win.exe`.
 Its SHA-256 is
