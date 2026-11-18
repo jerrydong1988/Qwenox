@@ -1,5 +1,9 @@
 # Upstream selection — 2026-11-18
 
+Subsequent authorized deployment is documented in
+[DEPLOYMENT_UPSTREAM_20261118.md](DEPLOYMENT_UPSTREAM_20261118.md).
+The source-selection boundary below describes the earlier integration request.
+
 Reviewed official range:
 [`4cb0312..b8a4059`](https://github.com/IIIIIllllIIIIIlllll/Qwenox/compare/4cb03125fda8e601dba4030cdb95310f9cc63da6...b8a405908b1819600d70ffe056054215773db9af),
 25 commits. `git fetch origin --prune` obtained the changes, and a subsequent
