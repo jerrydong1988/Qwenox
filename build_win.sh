@@ -102,8 +102,15 @@ build_engine() {
 }
 
 build_bench() {
+    local objdir=build/.bench-obj
+    local cxx="$TR/lib/llvm/bin/clang++.exe"
+    mkdir -p "$objdir"
+    "$cxx" -O2 -std=c++17 -D_CRT_SECURE_NO_WARNINGS -D_CRT_NONSTDC_NO_DEPRECATE \
+      -Isrc/api -Ithird_party -Ithird_party/miniz \
+      -c src/api/tokenizer.cpp -o "$objdir/tokenizer.obj" || return 1
     echo "[编译] build/qwenox-bench.exe"
     "$HIPCC" "${FLAGS[@]}" -std=c++17 -Ithird_party src/gpu/bench_main.cpp \
+      -Xlinker "$objdir/tokenizer.obj" \
       -o build/qwenox-bench.exe.tmp \
       && mv -f build/qwenox-bench.exe.tmp build/qwenox-bench.exe
 }

@@ -182,6 +182,21 @@ def handle(conn):
                 continue
 
             seed = int(fields[fields.index("SAMPLE") + 5]) if "SAMPLE" in fields else 0
+            # Byte-tokenizer Responses fixtures: real reasoning, tool ordering,
+            # UTF-8 fragmentation, cached usage, and failures before/after SSE.
+            if 719100 <= seed <= 719107:
+                reasoning = "先检查输入。Let me check."
+                call = "<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>"
+                variants = [reasoning + "</think>\n\n42", reasoning,
+                            reasoning + "</think>\n\n" + call, reasoning,
+                            reasoning, "", reasoning + "</think>\n\n" + call.replace("read_file", "unknown_file"),
+                            "42"]
+                tokens = [1024 + b for b in variants[seed - 719100].encode()]
+                for token in tokens:
+                    send_line(conn, f"T {req} {token} -0.1")
+                reason = "error" if seed in (719104, 719105) else "length" if seed == 719103 else "done"
+                send_line(conn, f"D {req} {reason} {n_ids} {len(tokens)} 1.0 2.0 0 0 0 7 0")
+                continue
             # Byte-tokenizer fixtures: identify the case from the original prompt
             # even in greedy mode (which carries no seed in the wire protocol).
             prompt = bytes(t - 1024 for t in ids if 1024 <= t < 1280).decode(errors="replace")

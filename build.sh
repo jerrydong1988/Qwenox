@@ -224,9 +224,13 @@ build_engine() {
 }
 
 build_bench() {
+  local objdir=build/.bench-obj
+  mkdir -p "$objdir"
+  "$CXX" -O2 -std=c++17 -Isrc/api -Ithird_party -Ithird_party/miniz \
+    -c src/api/tokenizer.cpp -o "$objdir/tokenizer.o" || return 1
   compile build/qwenox-bench 8 600 "$HIPCC" -O3 -Werror -std=c++17 \
     --offload-arch="$GPU_ARCH" -Ithird_party src/gpu/bench_main.cpp \
-    -lrocblas -lhipblaslt "${BUNDLE_RPATH[@]}"
+    -Xlinker "$objdir/tokenizer.o" -lrocblas -lhipblaslt "${BUNDLE_RPATH[@]}"
 }
 
 API_FLAGS=(-O2 -std=c++17 -Isrc/api -Ithird_party -Wall -Wextra -Wpedantic

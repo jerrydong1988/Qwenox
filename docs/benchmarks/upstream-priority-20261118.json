@@ -1,0 +1,137 @@
+{
+  "date": "2026-11-18",
+  "maintained_base": "30e91a5165da5f0e50765b76a4c3286ba834f78d",
+  "upstream_range": {
+    "from": "4cb03125fda8e601dba4030cdb95310f9cc63da6",
+    "to": "b8a405908b1819600d70ffe056054215773db9af",
+    "commits": 25
+  },
+  "ported_from": [
+    "0e5826a7ae6fa4c2717abad0c46c2eee9fa71406",
+    "74837f642529a51e8b18e8101bc23eb1c23407e8",
+    "97aa9271b7a7b1cbc7eb3a259796aaf5178c666b"
+  ],
+  "kind": "Responses compatibility and host benchmark build; inference kernels unchanged",
+  "binaries": {
+    "candidate_api_sha256": "3cd2dae0b7dec251396ac7e5143ac020ea1732aae6ad5a94425dd65add0a3b6f",
+    "baseline_api_sha256": "002c0d4414d30d601bc4b6bb68933332e6f9aedbd92ca81d257981e375354d0f",
+    "candidate_bench_sha256": "101b888fd0d4a6b8f0221420461863e35d843e196e65915c19def45e36f893cd"
+  },
+  "cpu_checks": {
+    "responses_single_slot": 158,
+    "responses_two_slots_including_baseline_contrast": 160,
+    "full_api": 90,
+    "tool_resume_two_slots": 395,
+    "strict_tool_failure": 495,
+    "messages": 26,
+    "auth": 59,
+    "disconnect_two_slots": 49,
+    "literal_cache": 36,
+    "metrics": 6
+  },
+  "build_checks": {
+    "windows_api": "pass",
+    "windows_bench_with_host_tokenizer": "pass",
+    "bench_no_args_exit": 0,
+    "bench_invalid_args_exit": 2,
+    "bash_syntax": [
+      "build.sh",
+      "build_win.sh"
+    ],
+    "linux_gcc11": "not rerun"
+  },
+  "real_models": [
+    {
+      "profile": "Flash GGUF · UD-IQ4_XS · 256K",
+      "requests": 12,
+      "baseline_candidate_answers_tools_status_equal": true,
+      "candidate_reasoning_verified": true,
+      "max_context": 8192,
+      "kv_pool_tokens": 16384,
+      "max_prompt_tokens": 299,
+      "loaded_modules": [
+        {
+          "ModuleName": "libhipblaslt.dll",
+          "FileName": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\libhipblaslt.dll"
+        },
+        {
+          "ModuleName": "amdhip64_7.dll",
+          "FileName": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\amdhip64_7.dll"
+        },
+        {
+          "ModuleName": "rocblas.dll",
+          "FileName": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\rocblas.dll"
+        }
+      ],
+      "flash_flags": {
+        "GDEC_GR_COMBINE_SIG": "1",
+        "GDEC_AXPY_SG_OUT": "1",
+        "GDEC_LT_BUCKET": "1",
+        "GDEC_V2_HT_DEQ_EXACT": ""
+      }
+    },
+    {
+      "profile": "27B HGN · 256K",
+      "requests": 12,
+      "baseline_candidate_answers_tools_status_equal": true,
+      "candidate_reasoning_verified": true,
+      "max_context": 8192,
+      "kv_pool_tokens": 16384,
+      "max_prompt_tokens": 299,
+      "loaded_modules": [
+        {
+          "ModuleName": "amdhip64_7.dll",
+          "FileName": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\amdhip64_7.dll"
+        },
+        {
+          "ModuleName": "rocblas.dll",
+          "FileName": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\rocblas.dll"
+        },
+        {
+          "ModuleName": "libhipblaslt.dll",
+          "FileName": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\libhipblaslt.dll"
+        }
+      ],
+      "flash_flags": {
+        "GDEC_GR_COMBINE_SIG": "0",
+        "GDEC_AXPY_SG_OUT": "0",
+        "GDEC_LT_BUCKET": "0",
+        "GDEC_V2_HT_DEQ_EXACT": "1"
+      }
+    },
+    {
+      "profile": "Flash HGN · 384K",
+      "requests": 12,
+      "baseline_candidate_answers_tools_status_equal": true,
+      "candidate_reasoning_verified": true,
+      "max_context": 8192,
+      "kv_pool_tokens": 16384,
+      "max_prompt_tokens": 299,
+      "loaded_modules": [
+        {
+          "ModuleName": "libhipblaslt.dll",
+          "FileName": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\libhipblaslt.dll"
+        },
+        {
+          "ModuleName": "amdhip64_7.dll",
+          "FileName": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\amdhip64_7.dll"
+        },
+        {
+          "ModuleName": "rocblas.dll",
+          "FileName": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\build\\rocblas.dll"
+        }
+      ],
+      "flash_flags": {
+        "GDEC_GR_COMBINE_SIG": "1",
+        "GDEC_AXPY_SG_OUT": "1",
+        "GDEC_LT_BUCKET": "1",
+        "GDEC_V2_HT_DEQ_EXACT": "1"
+      }
+    }
+  ],
+  "installed_runtime_updated": false,
+  "protected_files_unchanged": true,
+  "long_context_test": false,
+  "performance_claim": false,
+  "raw_evidence": "build/upstream-priority-20261118/"
+}

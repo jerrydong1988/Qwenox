@@ -2,7 +2,9 @@
 #include "gdec.cpp"
 
 #include "../api/tokenizer.h"
-#include "../api/tokenizer.cpp"
+// Compile tokenizer.cpp as a separate host object. Including it in this HIP
+// translation unit makes the device pass parse nlohmann/json unnecessarily
+// and fails with some Linux clang/libstdc++ combinations.
 
 #include <cctype>
 #include <cerrno>
