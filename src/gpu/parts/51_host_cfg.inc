@@ -2760,10 +2760,8 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     // Tail state is valid for this request, but is never persisted/restored;
     // the next warm request above forces a full recompute.
     if (use_spec || chain_mtp) mtp_live = true;
-    if (g.sample) {  // d_logits still holds the last position's logits
-      m.get_logits(lbuf);
-      cur = smp.sample(lbuf, &cur_lp);
-    }
+    if (g.sample)  // d_logits still holds the last position's logits
+      cur = m.sample_serial(smp, lbuf, &cur_lp);
     double pre_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t0)
                         .count();
@@ -2861,10 +2859,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
       }
       cur = m.forward(pause_tok);
       hist.push_back(pause_tok);
-      if (g.sample) {
-        m.get_logits(lbuf);
-        cur = smp.sample(lbuf, &cur_lp);
-      }
+      if (g.sample) cur = m.sample_serial(smp, lbuf, &cur_lp);
       m.yield_point();
       if (eos.count(cur)) {
         reason = "done";
@@ -2994,10 +2989,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
               rckpt::save(m, hist, false))
             fprintf(stderr, "%s ckpt: saved %zu tokens (after token %d, req %lld)\n",
                     log_ts(), hist.size(), fed, (long long)g.req);
-          if (g.sample) {
-            m.get_logits(lbuf);
-            cur = smp.sample(lbuf, &cur_lp);
-          }
+          if (g.sample) cur = m.sample_serial(smp, lbuf, &cur_lp);
         }
         dl_tick();
         if (cancel) break;

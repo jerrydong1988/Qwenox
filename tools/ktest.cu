@@ -1225,6 +1225,27 @@ int main() {
       }
     }
     check("router_topk_b", mx, 1e-5);
+    // Compare single-wave launches against the previous decode kernel,
+    // including its reduction order when several experts tie.
+    std::fill(lg.begin() + N, lg.begin() + 2 * N, 0.f);
+    for (int i = 2 * N; i < P * N; i++) lg[i] = (float)(i % 7);
+    TCK(hipMemcpy(dlg, lg.data(), lg.size() * sizeof(float), hipMemcpyHostToDevice));
+    k_router_topk<<<P, 512>>>(dlg, dids, dws, N, K);
+    TCK(hipMemcpy(ids.data(), dids, P * 16 * sizeof(int), hipMemcpyDeviceToHost));
+    TCK(hipMemcpy(ws.data(), dws, P * 16 * sizeof(float), hipMemcpyDeviceToHost));
+    TCK(hipMemset(dids, 0xff, P * 16 * sizeof(int)));
+    TCK(hipMemset(dws, 0, P * 16 * sizeof(float)));
+    for (int t = 0; t < P; t++)
+      k_router_topk_w32<K><<<1, 32>>>(dlg + t * N, dids + t * 16, dws + t * 16, 1);
+    std::vector<int> wave_ids(P * 16);
+    std::vector<float> wave_ws(P * 16);
+    TCK(hipMemcpy(wave_ids.data(), dids, P * 16 * sizeof(int), hipMemcpyDeviceToHost));
+    TCK(hipMemcpy(wave_ws.data(), dws, P * 16 * sizeof(float), hipMemcpyDeviceToHost));
+    bool identical = true;
+    for (int t = 0; t < P; t++)
+      identical &= !memcmp(ids.data() + t * 16, wave_ids.data() + t * 16, K * sizeof(int)) &&
+                   !memcmp(ws.data() + t * 16, wave_ws.data() + t * 16, K * sizeof(float));
+    check("router_topk_single_wave_bits", identical ? 0 : 1, 0);
     TCK(hipFree(dlg));
     TCK(hipFree(dids));
     TCK(hipFree(dws));

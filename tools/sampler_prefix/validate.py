@@ -45,7 +45,7 @@ def main():
             'normalization': 'CRLF to LF; trailing whitespace at excerpt end stripped'}
 
     extract('gpu-kernels.inc', '21_kernels_ple.inc', '__global__ void k_corr_apply', '// [tgk-end]')
-    extract('gpu-dispatch.inc', '40_model.inc', '  bool sms_topk_rows(', '  // prepare_sparse on candidate row')
+    extract('gpu-dispatch.inc', '40_model.inc', '  bool sms_topk_rows(', '\n  }', True)
     extract('round-upload.inc', '40_model.inc', '  template <typename Sampler>\n  bool sms_round_shared(', '  // Per-row draft-prefix penalties.')
     extract('prefix-upload.inc', '40_model.inc', '  template <typename Sampler>\n  bool sms_prefix_upload(', '  // Corrections + two-pass radix top-k')
     extract('host-sampler.inc', '51_host_cfg.inc', 'struct HostSampler {', '\n};', True)

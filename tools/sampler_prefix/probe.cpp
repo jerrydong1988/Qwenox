@@ -25,6 +25,11 @@ hipError_t probe_copy(void* dst,const void* src,size_t bytes,hipMemcpyKind kind,
 }
 #include "gpu-kernels.inc"
 #include "host-sampler.inc"
+#ifdef _WIN32
+// Allow source snapshots from before mapped readback. This probe checks the
+// hipMemcpy fallback; tg_kernels_test compares mapped and device copies.
+template <int Rows, int Cap> struct TopkReadback;
+#endif
 struct CorrectionOracle:HostSampler {
   void apply(std::vector<float>& logits) {
 #include "host-correction-body.inc"
@@ -32,6 +37,10 @@ struct CorrectionOracle:HostSampler {
 };
 struct Probe {
   static constexpr int SMS_ROWS=65,SMS_TCAP=512,SMS_PCAP=64;
+#ifdef _WIN32
+  TopkReadback<SMS_ROWS,SMS_TCAP>* h_sm_readback=nullptr;
+  TopkReadback<SMS_ROWS,SMS_TCAP>* d_sm_readback=nullptr;
+#endif
   static constexpr int SMS_BIAS_CAP=20480,SMS_HIST_CAP=120000;
   int sm_nb=0,sm_nh=0;
   int *d_sm_bids=nullptr,*d_sm_hids=nullptr,*d_sm_pids=nullptr,*d_sm_pn=nullptr;

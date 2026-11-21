@@ -713,6 +713,11 @@ struct GpuModel {
   int* d_sm_cand_ids = nullptr;    // [SMS_ROWS][SMS_TCAP]
   float* d_sm_cand_vals = nullptr; // [SMS_ROWS][SMS_TCAP]
   int* d_sm_cand_n = nullptr;      // [SMS_ROWS]
+#ifdef _WIN32
+  using SamplerReadback = TopkReadback<SMS_ROWS, SMS_TCAP>;
+  SamplerReadback* h_sm_readback = nullptr;
+  SamplerReadback* d_sm_readback = nullptr;
+#endif
   int* d_sm_bids = nullptr;        // bias list (shared per round)
   float* d_sm_bvals = nullptr;
   int* d_sm_hids = nullptr;        // penalty list from sampler hist (shared)
@@ -1285,10 +1290,31 @@ struct GpuModel {
                 (int)ckpt.at("mtp.fc_hidden.weight").dtype);
       }
     }
+#ifdef _WIN32
+    if (!env_zero("QWENOX_WIN_SMALLCOPY") && !env_zero("GDEC_SMS_GPU")) {
+      hipError_t status = hipHostMalloc((void**)&h_sm_readback, sizeof(SamplerReadback),
+                                        hipHostMallocMapped | hipHostMallocCoherent);
+      if (status == hipSuccess) {
+        status = hipHostGetDevicePointer((void**)&d_sm_readback, h_sm_readback, 0);
+        if (status != hipSuccess) {
+          CK(hipHostFree(h_sm_readback));
+          h_sm_readback = nullptr;
+        }
+      }
+      if (status != hipSuccess) {
+        (void)hipGetLastError();
+        fprintf(stderr, "sampling: mapped readback unavailable (%s), using hipMemcpy\n",
+                hipGetErrorString(status));
+      }
+    }
+#endif
     fprintf(stderr, "gdec: state allocated (maxctx=%d)\n", maxctx);
   }
 
   ~GpuModel() {
+#ifdef _WIN32
+    if (h_sm_readback) CK(hipHostFree(h_sm_readback));
+#endif
     if (ple_lookahead_host_) {
       // No batch-local job can outlive its caller/model. Shutdown only: drain
       // possible device reads before releasing the lazily allocated buffer.
@@ -2072,7 +2098,7 @@ struct GpuModel {
     snprintf(buf, sizeof buf, "layers.%d.mlp.gate.weight", l);
     gemv(wview(ckpt.at(buf)), x, d_router);
     int k = g_cfg.topk;
-    k_router_topk<<<1, 512, 0, g_str>>>(d_router, d_topids, d_topw, g_cfg.experts, k);
+    router_topk(d_router, d_topids, d_topw, 1, k);
     if (dbg) {
       int hi[16];
       float hw[16];
@@ -4624,20 +4650,19 @@ struct GpuModel {
     KP_SUB_END();
   }
 
+  void router_topk(const float* logits, int* ids, float* weights, int P, int k) {
+    static const bool wave32 = !env_zero("GDEC_ROUTER_W32");
+    if (wave32 && g_cfg.experts == 512 && k == 10)
+      k_router_topk_w32<10><<<(P + 7) / 8, P == 1 ? 32 : 256, 0, g_str>>>(
+          logits, ids, weights, P);
+    else
+      k_router_topk<<<P, 512, 0, g_str>>>(logits, ids, weights, g_cfg.experts, k);
+  }
   // MoE: router batched; expert GEMVs grouped over P*k slots (naive: full
   // weight traffic per token — correct but slow; optimized in a later phase).
   // Returns true when the HC write-back of the moe output was fused into the
   // reduce (B2-1; only on the LUT sg_fuse paths with try_hcw set): R is
   // updated, acc/d_yb are not written and the caller skips gr_write_b.
-  void router_topk_b(int P, int k) {
-    static const bool wave32 = !env_zero("GDEC_ROUTER_W32");
-    if (wave32 && g_cfg.experts == 512 && k == 10)
-      k_router_topk_w32<10><<<(P + 7) / 8, 256, 0, g_str>>>(
-          d_routerb, d_topidsb, d_topwb, P);
-    else
-      k_router_topk<<<P, 512, 0, g_str>>>(
-          d_routerb, d_topidsb, d_topwb, g_cfg.experts, k);
-  }
   bool moe_b(int l, int P, bool try_hcw = false) {
     PrefillProfileSpan profile_moe(prefill_profile_, PrefillGpuProfile::Moe);
     char buf[128];
@@ -4647,7 +4672,7 @@ struct GpuModel {
     snprintf(buf, sizeof buf, "layers.%d.mlp.gate.weight", l);
     gemm(wview(ckpt.at(buf)), d_xb, d_routerb, P);
     int k = g_cfg.topk;
-    router_topk_b(P, k);
+    router_topk(d_routerb, d_topidsb, d_topwb, P, k);
     profile_router.stop();
     // GDEC_MOE_UNION_LOG=1: distinct experts across the P rows (P<=8, i.e.
     // verify); decides whether naive-MoE expert dedup is worth it.
@@ -6574,8 +6599,7 @@ struct GpuModel {
     snprintf(buf, sizeof buf, "%s.gate.weight", pfx);
     gemv(wview(ckpt.at(buf)), x, d_router);
     int k = g_cfg.topk;
-    k_router_topk<<<1, 512, 0, g_str>>>(d_router, d_topids, d_topw, g_cfg.experts,
-                                        k);
+    router_topk(d_router, d_topids, d_topw, 1, k);
     if (gg_mtp_on()) {  // GGUF sidecar experts (Q8_0)
       moe_gguf(g_ggx_mtp, x, d_topids, d_topw, d_moeacc, 1);
     } else {
@@ -7069,7 +7093,7 @@ struct GpuModel {
     snprintf(buf, sizeof buf, "%s.gate.weight", pfx);
     gemm(wview(ckpt.at(buf)), d_xb, d_routerb, P);
     int k = g_cfg.topk, E = g_cfg.experts, npairs = P * k;
-    router_topk_b(P, k);
+    router_topk(d_routerb, d_topidsb, d_topwb, P, k);
     if (gg_mtp_on()) {  // GGUF sidecar experts; overwrites d_moeaccb
       moe_gguf(g_ggx_mtp, d_xb, d_topidsb, d_topwb, d_moeaccb, P);
       mtp_moe_b_shared(P);
@@ -7518,6 +7542,13 @@ struct GpuModel {
       h_sm_ci.push_back(b.first);
       h_sm_cv.push_back(b.second);
     }
+    // Finish growing the staging vectors before enqueuing copies that read them.
+    if (sm_nh) {
+      for (auto& h : s.hist) {
+        h_sm_ci.push_back(h.first);
+        h_sm_cv.push_back(s.presence + s.frequency * (float)h.second);
+      }
+    }
     if (sm_nb) {
       CK(hipMemcpyAsync(d_sm_bids, h_sm_ci.data(), sm_nb * 4,
                         hipMemcpyHostToDevice, g_str));
@@ -7525,10 +7556,6 @@ struct GpuModel {
                         hipMemcpyHostToDevice, g_str));
     }
     if (sm_nh) {
-      for (auto& h : s.hist) {
-        h_sm_ci.push_back(h.first);
-        h_sm_cv.push_back(s.presence + s.frequency * (float)h.second);
-      }
       CK(hipMemcpyAsync(d_sm_hids, h_sm_ci.data() + sm_nb, sm_nh * 4,
                         hipMemcpyHostToDevice, g_str));
       CK(hipMemcpyAsync(d_sm_hvals, h_sm_cv.data() + sm_nb, sm_nh * 4,
@@ -7595,18 +7622,22 @@ struct GpuModel {
   // or read a pristine copy -- hence the scratch bounce when corrections
   // exist).
   bool sms_topk_rows(float* x, int stride, int rows, int k, bool use_pfx,
-                     int* out_ids, float* out_vals) {
+                     int* out_ids, float* out_vals, float* correction_scratch = nullptr) {
+    if (rows < 1 || rows > SMS_ROWS) return false;
     float* src = x;
     if (sm_nb > 0 || sm_nh > 0 || use_pfx) {
-      if (!d_sm_scratch)
-        DALLOC(&d_sm_scratch, (size_t)SMS_ROWS * g_cfg.vocab * 4);
-      CK(hipMemcpyAsync(d_sm_scratch, x, (size_t)rows * stride * 4,
+      if (!correction_scratch) {
+        if (!d_sm_scratch)
+          DALLOC(&d_sm_scratch, (size_t)SMS_ROWS * g_cfg.vocab * 4);
+        correction_scratch = d_sm_scratch;
+      }
+      CK(hipMemcpyAsync(correction_scratch, x, (size_t)rows * stride * 4,
                         hipMemcpyDeviceToDevice, g_str));
       k_corr_apply<<<dim3(1, rows), 256, 0, g_str>>>(
-          d_sm_scratch, stride, d_sm_bids, d_sm_bvals, sm_nb, d_sm_hids,
+          correction_scratch, stride, d_sm_bids, d_sm_bvals, sm_nb, d_sm_hids,
           d_sm_hvals, sm_nh, d_sm_pids, d_sm_pvals,
           use_pfx ? d_sm_pn : nullptr, SMS_PCAP);
-      src = d_sm_scratch;
+      src = correction_scratch;
     }
     k_tk_init<<<rows, 32, 0, g_str>>>(d_sm_ctrl, k);
     CK(hipMemsetAsync(d_sm_hist, 0, (size_t)rows * 4096 * sizeof(unsigned),
@@ -7624,19 +7655,39 @@ struct GpuModel {
     k_tk_collect<<<dim3(8, rows), 256, 0, g_str>>>(
         src, stride, stride, d_sm_ctrl, d_sm_cand_ids, d_sm_cand_vals,
         d_sm_cand_n, SMS_TCAP);
-    std::vector<int> cn(rows);
-    CK(hipMemcpy(cn.data(), d_sm_cand_n, rows * 4, hipMemcpyDeviceToHost));
+    int counts[SMS_ROWS];
+    const int* cn = counts;
+    const int* candidate_ids = nullptr;
+    const float* candidate_values = nullptr;
+#ifdef _WIN32
+    // The sampler owns the current slot until the readback and draw finish.
+    // g_str is non-null while building a decode graph.
+    if (h_sm_readback && !g_str) {
+      k_tk_readback<<<rows, 128, 0, g_str>>>(d_sm_cand_n, d_sm_cand_ids,
+                                             d_sm_cand_vals, d_sm_readback);
+      CK(hipGetLastError());
+      CK(hipStreamSynchronize(g_str));
+      cn = h_sm_readback->counts;
+      candidate_ids = h_sm_readback->ids;
+      candidate_values = h_sm_readback->values;
+    } else
+#endif
+      CK(hipMemcpy(counts, d_sm_cand_n, rows * sizeof(int), hipMemcpyDeviceToHost));
     for (int r = 0; r < rows; r++)
       if (cn[r] < k || cn[r] > SMS_TCAP) return false;
-    CK(hipMemcpy(h_sm_ids.data(), d_sm_cand_ids, (size_t)rows * SMS_TCAP * 4,
-                 hipMemcpyDeviceToHost));
-    CK(hipMemcpy(h_sm_vals.data(), d_sm_cand_vals,
-                 (size_t)rows * SMS_TCAP * 4, hipMemcpyDeviceToHost));
+    if (!candidate_ids) {
+      CK(hipMemcpy(h_sm_ids.data(), d_sm_cand_ids, (size_t)rows * SMS_TCAP * sizeof(int),
+                   hipMemcpyDeviceToHost));
+      CK(hipMemcpy(h_sm_vals.data(), d_sm_cand_vals, (size_t)rows * SMS_TCAP * sizeof(float),
+                   hipMemcpyDeviceToHost));
+      candidate_ids = h_sm_ids.data();
+      candidate_values = h_sm_vals.data();
+    }
     std::vector<int> ord;
     for (int r = 0; r < rows; r++) {
       const int m = cn[r];
-      const int* ids = h_sm_ids.data() + (size_t)r * SMS_TCAP;
-      const float* vals = h_sm_vals.data() + (size_t)r * SMS_TCAP;
+      const int* ids = candidate_ids + (size_t)r * SMS_TCAP;
+      const float* vals = candidate_values + (size_t)r * SMS_TCAP;
       ord.resize(m);
       for (int j = 0; j < m; j++) ord[j] = j;
       std::sort(ord.begin(), ord.end(), [&](int a, int b) {
@@ -7649,6 +7700,22 @@ struct GpuModel {
       }
     }
     return true;
+  }
+
+  // Serial decode has no live verify rows. Borrow the first d_logits_b row
+  // for corrections so a failed top-k can still sample pristine d_logits.
+  template <typename Sampler>
+  int sample_serial(Sampler& s, std::vector<float>& dense, float* lp) {
+    static const bool enabled = !env_zero("QWENOX_SMS_SERIAL");
+    if (enabled && sms_gpu_active(s) && sms_round_shared(s) &&
+        sms_topk_rows(d_logits, g_cfg.vocab, 1, s.top_k, false,
+                      sms_out_ids.data(), sms_out_vals.data(), d_logits_b)) {
+      typename Sampler::SDist dist;
+      sms_prep(s, 0, true, dist);
+      return s.draw_sparse(dist, lp, true);
+    }
+    get_logits(dense);
+    return s.sample(dense, lp);
   }
 
   // prepare_sparse on candidate row `row` (draft: row 0 of the d_logits
@@ -9269,9 +9336,8 @@ struct GpuModel {
         forward(cur);
         if (!ple_on) chist.push_back(cur);
         ple_ringpos = pos % 9;  // graph advances the device scalar
-        get_logits(p_row);
         float lp_s = 0.0f;
-        int nx = sampler.sample(p_row, &lp_s);
+        int nx = sample_serial(sampler, p_row, &lp_s);
         if (emit && !emit(nx, lp_s)) break;
         out.push_back(nx);
         cur = nx;

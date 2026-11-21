@@ -404,6 +404,32 @@ __global__ void k_tk_collect(const float* __restrict__ x, int n, int stride,
   }
 }
 
+#ifdef _WIN32
+// One block publishes one row into coherent, mapped host memory. Preserve the
+// real count on overflow so the caller can repeat sampling on the dense logits.
+template <int Rows, int Cap>
+struct TopkReadback {
+  int counts[Rows];
+  int ids[Rows * Cap];
+  float values[Rows * Cap];
+};
+
+template <int Rows, int Cap>
+__global__ void k_tk_readback(const int* counts, const int* ids, const float* values,
+                              TopkReadback<Rows, Cap>* host) {
+  const int row = blockIdx.x, count = counts[row];
+  if (threadIdx.x == 0) host->counts[row] = count;
+  if (count <= Cap) {
+    for (int j = threadIdx.x; j < count; j += blockDim.x) {
+      const int i = row * Cap + j;
+      host->ids[i] = ids[i];
+      host->values[i] = values[i];
+    }
+  }
+  __threadfence_system();
+}
+#endif
+
 // [tgk-end]
 
 __global__ void k_batch_nll(const float* __restrict__ logits, int vocab,
