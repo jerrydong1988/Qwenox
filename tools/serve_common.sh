@@ -23,7 +23,7 @@ serve_init() {
     *) fail "$usage" ;;
   esac
   source "$ROOT/service.conf"
-  export QWENOX_PLE_IO_TIMEOUT_MS QWENOX_SEND_TIMEOUT
+  export QWENOX_PLE_IO_TIMEOUT_MS QWENOX_SEND_TIMEOUT QWENOX_API_CORS
   export GDEC_GR_COMBINE_SIG GDEC_AXPY_SG_OUT GDEC_LT_BUCKET GDEC_QWEN27_GPU_GREEDY
   ENGINE_HOST="${ENGINE_HOST:-127.0.0.1}"
   # 旧版 service.conf 没有这几项时的缺省值（与 service.conf 相同）
@@ -41,11 +41,10 @@ serve_init() {
   if [[ -f "$ROOT/build/bundled-runtime.conf" ]]; then
     # --bundle 产物优先使用随包库；kernel db 使用绝对路径，不依赖 cwd。
     [[ -d "$ROOT/build/lib" ]] || fail '缺少 build/lib，请重新运行 bash build.sh --bundle'
-    export LD_LIBRARY_PATH="$ROOT/build/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    export ROCBLAS_TENSILE_LIBPATH="$ROOT/build/lib/rocblas/library"
-    export HIPBLASLT_TENSILE_LIBPATH="$ROOT/build/lib/hipblaslt/library"
-    [[ -d "$ROCBLAS_TENSILE_LIBPATH" && -d "$HIPBLASLT_TENSILE_LIBPATH" ]] || \
-      fail '缺少 rocBLAS/hipBLASLt kernel db，请重新运行 bash build.sh --bundle'
+    local bundle_arch
+    bundle_arch=$(sed -n 's/^GPU_ARCH=//p' "$ROOT/build/bundled-runtime.conf")
+    source "$ROOT/tools/bundled_runtime.sh"
+    use_bundled_runtime "$ROOT/build/lib" "${bundle_arch%$'\r'}" || fail '请检查随包 GPU_ARCH 和 kernel db'
     local pattern
     for pattern in 'libamdhip64.so.*' 'librocblas.so.*' 'libhipblaslt.so.*' \
                    'libpng16.so.*' 'libjpeg.so.*' 'libwebp.so.*'; do
@@ -88,7 +87,7 @@ serve_init() {
   (( PARALLEL == 1 || KV_PAGED )) || fail 'PARALLEL>1 需要 KV_PAGED=1'
   (( ENGINE_PORT <= 65535 && API_PORT <= 65535 && ENGINE_PORT != API_PORT )) || fail '端口必须为不同的 1–65535 整数'
   (( MTP_GAMMA <= 8 )) || fail 'MTP_GAMMA 范围为 0–8（0=引擎按模式自选 greedy 4 / 采样自适应）'
-  for cmd in flock ss systemctl stat awk pgrep setsid; do command -v "$cmd" >/dev/null || fail "缺少命令：$cmd"; done
+  for cmd in flock ss systemctl stat awk readlink setsid; do command -v "$cmd" >/dev/null || fail "缺少命令：$cmd"; done
   systemctl --user show-environment >/dev/null || fail 'systemd 用户会话不可用，请通过普通用户 SSH 登录运行'
   ENGINE_EXE="$ROOT/build/qwenox-engine"
   [[ -x "$ENGINE_EXE" ]] || ENGINE_EXE="$ROOT/build/gdec"
@@ -114,7 +113,8 @@ serve_run() {
   for port in "$ENGINE_PORT" "$API_PORT"; do
     [[ -z "$(ss -H -ltn "sport = :$port")" ]] || fail "端口 $port 已被占用"
   done
-  if processes="$(pgrep -af '(^|/)(gdec[^/[:space:]]*|flash_serve|serve_api\.py)([[:space:]]|$)')"; then
+  source "$ROOT/tools/service_processes.sh"
+  if processes="$(running_service_processes)"; then
     fail "已有引擎或 API 进程，请先停止：$processes"
   fi
   available="$(awk '/MemAvailable:/{print int($2/1048576)}' /proc/meminfo)"

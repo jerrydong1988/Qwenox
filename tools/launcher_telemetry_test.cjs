@@ -23,8 +23,12 @@ for(const invalid of [null,{},sample({sample_ms:NaN}),sample({output_tokens_tota
 }
 const saved={API_HOST:'0.0.0.0',API_PORT:'18861',API_MODEL:'next-model'};
 equal(t.connection({state:'idle'},saved),{mode:'saved',model:'next-model',url:'http://127.0.0.1:18861/v1'});
+equal(t.connection({state:'idle'},saved,'lan.example').url,'http://lan.example:18861/v1');
+equal(t.connection({state:'idle'},saved,'[::1]').url,'http://[::1]:18861/v1');
+equal(t.connection({state:'idle'},{...saved,API_HOST:'192.168.1.2'},'lan.example').url,'http://192.168.1.2:18861/v1');
 const running={state:'running',api:{up:true},health:{model:'actual-model'},console_url:'http://127.0.0.1:18862/'};
 equal(t.connection(running,saved),{mode:'running',model:'actual-model',url:'http://127.0.0.1:18862/v1'});
+equal(t.connection(running,saved,'lan.example').url,'http://127.0.0.1:18862/v1');
 equal(t.connection({...running,console_url:'http://127.0.0.1:18862/v1'},saved).url,'http://127.0.0.1:18862/v1');
 equal(t.connection({state:'waiting_engine',api:{up:false}},saved),{mode:'waiting',model:'',url:''});
 equal(t.connection({...running,health:null},saved).model,'');

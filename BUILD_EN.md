@@ -72,6 +72,9 @@ HIPCC=/opt/rocm/bin/hipcc GPU_ARCH=gfx1151 bash build.sh
   for `GPU_ARCH`. The binaries contain an `$ORIGIN/lib` RPATH and `start_hgn.sh` /
   `start_gguf.sh` explicitly select the bundled files, so deployments should copy the whole
   `build/` directory and do not need these runtimes installed separately.
+  The launch scripts select `library/<GPU_ARCH>/` for each packaged BLAS library
+  using `build/bundled-runtime.conf`. Flat databases use `library/`. The bundled
+  kernel self-test uses the same lookup.
 
 ## Compile options (for reference)
 

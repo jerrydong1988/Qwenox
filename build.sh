@@ -40,7 +40,8 @@ case "$TARGET" in
   *) usage >&2; exit 2 ;;
 esac
 command -v flock >/dev/null || { echo '缺少 flock，请安装 util-linux' >&2; exit 1; }
-if processes="$(pgrep -af '(^|/)(qwenox[^/[:space:]]*|gdec[^/[:space:]]*|flash_serve|serve_api\.py)([[:space:]]|$)')"; then
+source "$ROOT/tools/service_processes.sh"
+if processes="$(running_service_processes)"; then
   echo "已有引擎或 API 在运行，请先在原终端停止服务：$processes" >&2
   exit 1
 fi
@@ -265,6 +266,7 @@ build_api() {
 }
 
 build_test() {
+  run 1 30 bash tools/linux_runtime_test.sh || return 1
   run 8 180 python3 tools/kv_admission_test.py --cxx "$CXX" || return 1
   run 8 180 python3 tools/kv_page_test.py --cxx "$CXX" || return 1
   run 8 180 python3 tools/kvsnap_writer_test.py --cxx "$CXX" || return 1
@@ -290,11 +292,9 @@ case "$TARGET" in
     build_test
     if (( BUNDLE_RUNTIME )); then
       bundle_gpu_runtime build/ktest
-      run 8 600 env \
-        "LD_LIBRARY_PATH=$ROOT/build/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-        "ROCBLAS_TENSILE_LIBPATH=$ROOT/build/lib/rocblas/library" \
-        "HIPBLASLT_TENSILE_LIBPATH=$ROOT/build/lib/hipblaslt/library" \
-        build/ktest
+      source "$ROOT/tools/bundled_runtime.sh"
+      use_bundled_runtime "$ROOT/build/lib" "$GPU_ARCH"
+      run 8 600 build/ktest
     else
       run 8 600 build/ktest
     fi

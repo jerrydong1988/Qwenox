@@ -65,6 +65,8 @@ HIPCC=/opt/rocm/bin/hipcc GPU_ARCH=gfx1151 bash build.sh
   `GPU_ARCH` 对应的 rocBLAS/hipBLASLt kernel db。二进制带
   `$ORIGIN/lib` RPATH，`start_hgn.sh` / `start_gguf.sh` 也会显式使用这套私有库；部署时把整个
   `build/` 一起复制即可，目标机器不需要另装这些运行库。
+  启动脚本按 `build/bundled-runtime.conf` 的 `GPU_ARCH` 为 rocBLAS 和 hipBLASLt
+  分别选择 `library/<GPU_ARCH>/`，旧版平铺数据库使用 `library/`。打包自检使用相同规则。
 
 ## 编译选项(供参考)
 

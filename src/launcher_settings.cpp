@@ -564,7 +564,7 @@ struct Svc {
 #else
     pid_t child_pid = -1;  // start_*.sh 脚本进程（进程组组长）
 #endif
-    std::string running_api_url;
+    std::string running_api_bind_host;
     json running_health = json::object();
     std::string owned_api_host, owned_engine_host;
     int owned_api_port = 0, owned_engine_port = 0;
@@ -616,7 +616,14 @@ HANDLE g_run_job = nullptr;
 std::string newest_log(const std::string& prefix);
 
 bool poll_engine_from_api(uint64_t expected = UINT64_MAX) {
-    const auto host = api_connect_host(); const auto port = api_port();
+    std::string bind_host;
+    long port = 8731;
+    {
+        std::lock_guard<std::mutex> lock(g_conf_mtx);
+        bind_host = svcconf::cfg(g_conf, "API_HOST", "0.0.0.0");
+        svcconf::parse_int(svcconf::cfg(g_conf, "API_PORT", "8731"), &port);
+    }
+    const auto host = engine_net::connect_host(bind_host);
     const auto observed_key = api_request_key();
     HttpReply r = http_call("GET", host, port, "/health", "", 1500);
     if (r.status != 200) return false;
@@ -638,7 +645,10 @@ bool poll_engine_from_api(uint64_t expected = UINT64_MAX) {
     g_svc.eng_external = g_svc.api_proc == nullptr;
     g_svc.api_external = g_svc.eng_external;
     g_svc.owned_api_host = host; g_svc.owned_api_port = port;
-    g_svc.running_api_url = "http://" + host + ":" + std::to_string(port) + "/";
+    // Older external APIs only attest to the address we actually probed.
+    g_svc.running_api_bind_host = bind_host == "0.0.0.0" &&
+        j.contains("api_bind_wildcard") && j["api_bind_wildcard"] == true
+        ? "0.0.0.0" : host;
     return true;
 }
 
@@ -654,7 +664,7 @@ void do_stop_windows(uint64_t expected = UINT64_MAX, const std::string& final_st
             if (g_svc.eng_external) return;
             ++g_gen; // cancel a start still in its preflight/probe phase
             g_svc.api_up = false; g_svc.eng_state = "stopped";
-            g_svc.running_api_url.clear();
+            g_svc.running_api_bind_host.clear();
             set_state_locked(final_state, final_detail);
             return;
         }
@@ -695,7 +705,7 @@ void do_stop_windows(uint64_t expected = UINT64_MAX, const std::string& final_st
     }
     std::lock_guard<std::mutex> lk(g_mtx);
     if (stopped_gen != g_gen) return;
-    g_svc.api_pid = 0; g_svc.api_up = false; g_svc.running_api_url.clear();
+    g_svc.api_pid = 0; g_svc.api_up = false; g_svc.running_api_bind_host.clear();
     g_svc.eng_state = "stopped";
     set_state_locked(reaped ? final_state : "failed", reaped ? final_detail : "进程回收超时，请查看日志后重试");
     log_event("已停止原生启动器及其引擎/API 子进程");
@@ -794,11 +804,11 @@ void do_start_windows(uint64_t gen) {
         g_run_job = job; g_svc.api_proc = pi.hProcess;
         g_svc.api_pid = 0; // supervisor pid is not the API pid
         g_svc.api_external = g_svc.eng_external = false;
-        g_svc.owned_api_host = engine_net::connect_host(svcconf::cfg(conf, "API_HOST", "127.0.0.1"));
+        g_svc.running_api_bind_host = svcconf::cfg(conf, "API_HOST", "127.0.0.1");
+        g_svc.owned_api_host = engine_net::connect_host(g_svc.running_api_bind_host);
         g_svc.owned_api_port = std::stoi(svcconf::cfg(conf, "API_PORT", "8731"));
         g_svc.owned_engine_host = engine_net::connect_host(svcconf::cfg(conf, "ENGINE_HOST", "127.0.0.1"));
         g_svc.owned_engine_port = std::stoi(svcconf::cfg(conf, "ENGINE_PORT", "8730"));
-        g_svc.running_api_url = "http://" + engine_net::connect_host(svcconf::cfg(conf, "API_HOST", "127.0.0.1")) + ":" + svcconf::cfg(conf, "API_PORT", "8731") + "/";
     }
     ResumeThread(pi.hThread); CloseHandle(pi.hThread);
     long seconds = 1800;
@@ -835,7 +845,7 @@ bool cmdline_is_launch_script(pid_t pid) {
            s.find("start_gguf.sh") != std::string::npos;
 }
 
-void monitor_linux(uint64_t gen) {
+void monitor_linux(uint64_t gen, std::string engine_host, int ep, std::string api_host, int ap) {
     for (;;) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
         pid_t pid;
@@ -853,6 +863,7 @@ void monitor_linux(uint64_t gen) {
                 clear_pidfile();
                 std::lock_guard<std::mutex> lk(g_mtx);
                 g_svc.child_pid = -1;
+                g_svc.running_api_bind_host.clear();
                 g_svc.api_up = false;
                 g_svc.eng_state = "stopped";
                 if (g_svc.state == "running" || g_svc.state == "waiting_api") {
@@ -870,9 +881,9 @@ void monitor_linux(uint64_t gen) {
         // 引擎探活用 SNAP 安静动词（引擎日志不留 connected/disconnected；裸 TCP
         // 连接会被记成 "client connected and closed" 噪音，一秒一条）。
         const std::string eng_snap =
-            snap_probe(engine_connect_host(), engine_port(), 500);
+            snap_probe(engine_host, ep, 500);
         const bool eng_up = !eng_snap.empty();
-        const bool api_up = tcp_connect(api_connect_host(), api_port(), 500);
+        const bool api_up = tcp_connect(api_host, ap, 500);
         std::unique_lock<std::mutex> lk(g_mtx);
         g_svc.api_up = api_up;
         if (eng_up) g_svc.snap = eng_snap;  // 顺带喂给 tooltip / 悬浮窗
@@ -986,13 +997,17 @@ void do_start_linux(uint64_t gen) {
     {
         std::lock_guard<std::mutex> lk(g_mtx);
         g_svc.child_pid = pid;
+        g_svc.running_api_bind_host = svcconf::cfg(conf, "API_HOST", "0.0.0.0");
+        g_svc.owned_api_port = static_cast<int>(ap);
         g_svc.run_log = log;
         g_svc.eng_state = "starting";
         set_state_locked("spawning", "引擎加载中");
     }
     write_pidfile(pid, log);
     log_event("已启动 " + script + "（pid " + std::to_string(pid) + "），日志 " + log);
-    std::thread(monitor_linux, gen).detach();
+    std::thread(monitor_linux, gen,
+        engine_net::connect_host(svcconf::cfg(conf, "ENGINE_HOST", engine_net::kDefaultHost)), ep,
+        engine_net::connect_host(svcconf::cfg(conf, "API_HOST", "0.0.0.0")), ap).detach();
 }
 
 void do_stop_linux() {
@@ -1019,6 +1034,7 @@ void do_stop_linux() {
     }
     std::lock_guard<std::mutex> lk(g_mtx);
     g_svc.child_pid = -1;
+    g_svc.running_api_bind_host.clear();
     g_svc.api_up = false;
     g_svc.eng_state = "stopped";
     set_state_locked("idle", "");
@@ -1032,7 +1048,40 @@ bool state_active(const std::string& s) {
            s == "running" || s == "stopping";
 }
 
-json status_json() {
+// Only the address displayed to this client uses its HTTP Host. Internal API
+// requests always use the connection endpoint captured by the supervisor.
+std::string browser_host(const std::string& authority) {
+    const std::string loopback = engine_net::kDefaultHost;
+    if (authority.empty() || authority.size() > 260 || authority.find('\0') != std::string::npos) return loopback;
+    size_t end = authority.find(':');
+    if (authority.front() == '[') {
+        end = authority.find(']');
+        in6_addr addr{};
+        if (end == std::string::npos ||
+            inet_pton(AF_INET6, authority.substr(1, end - 1).c_str(), &addr) != 1)
+            return loopback;
+        ++end;
+    } else {
+        const auto host = authority.substr(0, end);
+        if (host.empty() || host.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-.") != std::string::npos)
+            return loopback;
+    }
+    if (end < authority.size()) {
+        const auto port = authority.substr(end + 1);
+        if (authority[end] != ':' || port.empty() || port.size() > 5 ||
+            port.find_first_not_of("0123456789") != std::string::npos) return loopback;
+        const int number = std::stoi(port);
+        if (number < 1 || number > 65535) return loopback;
+    }
+    return engine_net::connect_host(authority.substr(0, end));
+}
+
+std::string client_api_url(const std::string& bind_host, const std::string& port, const http::Request& q) {
+    return "http://" + (bind_host == "0.0.0.0" ? browser_host(q.header("host")) : bind_host) + ":" + port + "/";
+}
+
+json status_json(const http::Request& q) {
     std::lock_guard<std::mutex> lk(g_mtx);
     json j;
     j["state"] = g_svc.state;
@@ -1053,7 +1102,8 @@ json status_json() {
     api["pid"] = g_svc.api_pid;
     j["api"] = api;
     j["run_log"] = g_svc.run_log;
-    j["console_url"] = g_svc.running_api_url;
+    j["console_url"] = g_svc.running_api_bind_host.empty() ? "" :
+        client_api_url(g_svc.running_api_bind_host, std::to_string(g_svc.owned_api_port), q);
     j["health"] = g_svc.api_up ? g_svc.running_health : json(nullptr);
     return j;
 }
@@ -1428,7 +1478,7 @@ void handle_static(const http::Request& q, http::Response* r, http::Stream*) {
     r->body = http::error_json("not found", "not_found", "not_found");
 }
 
-void handle_config_get(const http::Request&, http::Response* r, http::Stream*) {
+void handle_config_get(const http::Request& q, http::Response* r, http::Stream*) {
     json j;
 #ifdef _WIN32
     j["platform"] = "windows";
@@ -1522,7 +1572,7 @@ void handle_config_get(const http::Request&, http::Response* r, http::Stream*) {
     bins["scripts"] = file_exists("start_hgn.sh") && file_exists("start_gguf.sh");
 #endif
     j["binaries"] = std::move(bins);
-    j["service"] = status_json();
+    j["service"] = status_json(q);
     send_json(r, j);
 }
 
@@ -1690,7 +1740,7 @@ void handle_config_post(const http::Request& q, http::Response* r, http::Stream*
     j["saved"] = true;
     j["applied"] = "next_start";
     if (!envov.empty()) j["env_overridden"] = std::move(envov);
-    j["service"] = status_json();
+    j["service"] = status_json(q);
     send_json(r, j);
 }
 
@@ -1707,8 +1757,8 @@ void handle_memory_plan(const http::Request& q,http::Response* r,http::Stream*) 
     send_json(r,memory_for(conf,wv));
 }
 
-void handle_status(const http::Request&, http::Response* r, http::Stream*) {
-    json j = status_json();
+void handle_status(const http::Request& q, http::Response* r, http::Stream*) {
+    json j = status_json(q);
 #ifdef _WIN32
     j["platform"] = "windows";
 #else
@@ -1718,8 +1768,7 @@ void handle_status(const http::Request&, http::Response* r, http::Stream*) {
     std::lock_guard<std::mutex> lk(g_conf_mtx);
     const std::string host = svcconf::cfg(g_conf, "API_HOST", "0.0.0.0");
     if (j.value("console_url", std::string()).empty())
-        j["console_url"] = "http://" + engine_net::connect_host(host) + ":" +
-                           svcconf::cfg(g_conf, "API_PORT", "8731") + "/";
+        j["console_url"] = client_api_url(host, svcconf::cfg(g_conf, "API_PORT", "8731"), q);
     send_json(r, j);
 }
 
@@ -1810,16 +1859,16 @@ void shutdown_launcher(bool force) {
 
 #include "launcher_harness.inc"
 
-void handle_start(const http::Request&, http::Response* r, http::Stream*) {
+void handle_start(const http::Request& q, http::Response* r, http::Stream*) {
     const std::string err = request_start();
     if (!err.empty()) http::fail(409, err);
-    send_json(r, status_json());
+    send_json(r, status_json(q));
 }
 
-void handle_stop(const http::Request&, http::Response* r, http::Stream*) {
+void handle_stop(const http::Request& q, http::Response* r, http::Stream*) {
     const std::string err = request_stop();
     if (!err.empty()) http::fail(409, err);
-    send_json(r, status_json());
+    send_json(r, status_json(q));
 }
 
 // 读文件尾部（最多 max_bytes），按行截到完整行。
@@ -1890,7 +1939,9 @@ void handle_logs(const http::Request& q, http::Response* r, http::Stream*) {
     const std::string which = query_param(q, "which");
     std::string path;
     if (which == "launcher") {
+#ifdef _WIN32
         path = newest_log("launcher-win-");
+#endif
         if (path.empty()) path = g_log_path;
     } else if (which == "engine") {
 #ifdef _WIN32
@@ -2740,14 +2791,19 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lk(g_mtx);
             g_svc.child_pid = static_cast<pid_t>(pid);
             g_svc.run_log = logp;
-            const bool eng = tcp_connect(engine_connect_host(), engine_port(), 500);
-            const bool api = tcp_connect(api_connect_host(), api_port(), 500);
+            const auto eh = engine_connect_host();
+            const int ep = engine_port(), ap = api_port();
+            g_svc.running_api_bind_host = svcconf::cfg(g_conf, "API_HOST", "0.0.0.0");
+            g_svc.owned_api_port = ap;
+            const auto ah = engine_net::connect_host(g_svc.running_api_bind_host);
+            const bool eng = tcp_connect(eh, ep, 500);
+            const bool api = tcp_connect(ah, ap, 500);
             g_svc.api_up = api;
             g_svc.eng_state = eng ? "running" : "starting";
             set_state_locked(api ? "running" : (eng ? "waiting_api" : "waiting_engine"),
                              "接管了已在运行的服务");
             log_event("接管已在运行的服务脚本（pid " + std::to_string(pid) + "）");
-            std::thread(monitor_linux, g_gen).detach();
+            std::thread(monitor_linux, g_gen, eh, ep, ah, ap).detach();
         } else {
             clear_pidfile();  // 陈旧 pidfile
         }

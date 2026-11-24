@@ -40,7 +40,8 @@ def main():
         (root / "build" / "hipblaslt" / "library").mkdir(parents=True)
         (root / "bin").mkdir()
         (root / "models" / "tokenizer").mkdir(parents=True)
-        for name in ("start_hgn.sh", "start_gguf.sh", "start_win.sh", "tools/serve_common.sh"):
+        for name in ("start_hgn.sh", "start_gguf.sh", "start_win.sh", "tools/serve_common.sh",
+                     "tools/service_processes.sh", "tools/bundled_runtime.sh"):
             (root / name).write_text((source / name).read_text(encoding="utf-8"),
                                      encoding="utf-8", newline="\n")
         for name in ("gdec", "gdec-api", "gdec-win.exe", "gdec-api-win.exe",
@@ -54,7 +55,7 @@ def main():
         for shard in range(1, 5):
             (root / "models" / f"Qwen3.8-Flash-Next-UD-Q4_K_XL-{shard:05d}-of-00004.gguf").touch()
         (root / "models" / "tokenizer" / "tokenizer.json").write_text("{}")
-        for name, body in {"ss": "exit 0", "pgrep": "exit 1",
+        for name, body in {"ss": "exit 0",
                            "awk": 'if [[ "$1" == BEGIN* ]]; then exec /usr/bin/awk "$@"; fi\necho 2000',
                            "netstat": "exit 0", "flock": "exit 0", "systemctl": "exit 0",
                            "setsid": "exit 0"}.items():

@@ -275,8 +275,8 @@ bool Server::listen(const std::string& host_port, std::string* err) {
     return true;
 }
 
-void Server::on(const std::string& method, const std::string& path, Handler h) {
-    routes_.push_back(Route{method, path, std::move(h)});
+void Server::on(const std::string& method, const std::string& path, Handler h, bool cors) {
+    routes_.push_back(Route{method, path, std::move(h), cors});
 }
 
 void Server::set_not_found(Handler h) { not_found_ = std::move(h); }
@@ -487,7 +487,8 @@ bool Server::write_response(sock_t fd, const Request& req, const Response& res) 
         out += k + ": " + v + "\r\n";
     }
     if (!has_ct) out += "Content-Type: " + res.content_type + "\r\n";
-    if (!has_cl) out += "Content-Length: " + std::to_string(res.body.size()) + "\r\n";
+    if (!has_cl && res.status != 204)
+        out += "Content-Length: " + std::to_string(res.body.size()) + "\r\n";
     if (!has_conn)
         out += std::string("Connection: ") + (req.keep_alive() ? "keep-alive" : "close") + "\r\n";
     out += "\r\n";
@@ -517,10 +518,14 @@ void Server::serve_connection(sock_t fd, const std::string& remote) {
         req.remote = remote;
 
         const Route* hit = nullptr;
+        const Route* preflight = nullptr;
+        const std::string requested_method = req.method == "OPTIONS" && !req.header("origin").empty()
+            ? req.header("access-control-request-method") : "";
         bool method_exists = false;
         for (const Route& r : routes_) {
             if (r.path == req.path) {
                 method_exists = true;
+                if (r.cors && r.method == requested_method) preflight = &r;
                 if (r.method == req.method) {
                     hit = &r;
                     break;
@@ -529,6 +534,7 @@ void Server::serve_connection(sock_t fd, const std::string& remote) {
         }
 
         Response res;
+        if (preflight || (hit && hit->cors)) res.set("Access-Control-Allow-Origin", "*");
         SseStream st(fd);
         st.set_headers(req.headers);
         st.set_response_headers(&res.headers);
@@ -553,8 +559,16 @@ void Server::serve_connection(sock_t fd, const std::string& remote) {
 
         bool ok = true;
         try {
-            if (request_filter_) request_filter_(req, &res, &st);
-            if (hit != nullptr) {
+            // A browser preflight carries no API key and invokes no handler.
+            // All actual requests go through the existing authentication filter.
+            if (!preflight && request_filter_) request_filter_(req, &res, &st);
+            if (preflight) {
+                res.status = 204;
+                res.set("Access-Control-Allow-Methods", preflight->method);
+                res.set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, *");
+                res.set("Access-Control-Max-Age", "600");
+                res.set("Vary", "Origin, Access-Control-Request-Method");
+            } else if (hit != nullptr) {
                 hit->handler(req, &res, &st);
             } else if (method_exists) {
                 res.status = 405;

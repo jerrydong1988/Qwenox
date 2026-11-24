@@ -92,11 +92,12 @@ def main():
         for file in ['build/qwenox-engine-win.exe', 'build/qwenox-win.exe', 'model.hgn', 'tokenizer/tokenizer.json']:
             (root / file).write_bytes(b'fixture')
         config.write_text(f'API_PORT="{ap}"\nENGINE_PORT="{ep}"\nMODEL_FILE="model.hgn"\nNGRAM_FILE="model.hgn"\n'
-                          f'MTP_FILE=""\nVISION_FILE=""\nTOKENIZER_DIR="tokenizer"\nAPI_KEY="{key}"\n')
+                          f'MTP_FILE=""\nVISION_FILE=""\nTOKENIZER_DIR="tokenizer"\nAPI_KEY="{key}"\nQWENOX_API_CORS="0"\n')
         result = subprocess.run([str(root / 'start_win.exe'), '--check'], env=env, cwd=root,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15, creationflags=flags)
         check(result.returncode != 0 and b'Model memory estimate unavailable:' in result.stdout, 'native check rejects unreadable weight metadata')
         check(b'GDEC_API_KEY=<redacted>' in result.stdout and key.encode() not in result.stdout, 'native key forwarding redacted')
+        check(b'runtime QWENOX_API_CORS=0' in result.stdout, 'native launcher forwards browser policy')
     print(f'PASS {count} launcher credential assertions')
 
 

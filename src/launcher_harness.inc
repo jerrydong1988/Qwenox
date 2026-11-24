@@ -123,9 +123,11 @@ void handle_harness(const http::Request& q,http::Response* r,http::Stream*) {
             std::lock_guard<std::mutex> lk(g_mtx);
             if(verify && g_svc.state!="running")http::fail(409,"Start the saved model before verifying client connections");
             if(state_active(g_svc.state)) {
+                const auto running_base = "http://" + g_svc.owned_api_host + ":" +
+                                          std::to_string(g_svc.owned_api_port) + "/v1";
                 if(g_svc.state!="running" || g_svc.running_health.value("model",std::string())!=desired["model"].get<std::string>() ||
                    g_svc.running_health.value("context",0L)!=desired["context"].get<long>() ||
-                   g_svc.running_api_url+"v1"!=desired["base_url"].get<std::string>())
+                   running_base!=desired["base_url"].get<std::string>())
                     http::fail(409,"Restart to apply the saved model and context before synchronizing clients");
                 if(sync_api_key||verify) {
                     if(running_key!=saved_key || g_svc.running_health.value("api_key_required",false)!=!saved_key.empty())
@@ -135,10 +137,14 @@ void handle_harness(const http::Request& q,http::Response* r,http::Stream*) {
             }
         }
         if(probe_auth) {
+#ifdef _WIN32
             const auto reply=http_call("GET","127.0.0.1",api_port(),"/v1/models","",1500);
             if(reply.status==401 || reply.status==403)
                 http::fail(409,"Restart to apply the saved API key before synchronizing clients");
             if(reply.status!=200)http::fail(409,"Cannot verify the running API; check service status and retry");
+#else
+            http::fail(501,"Harness synchronization is available on Windows");
+#endif
         }
         request["clients"]=body["clients"];
         if(!verify)request["fingerprints"]=body["fingerprints"];

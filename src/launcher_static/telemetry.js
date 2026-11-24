@@ -22,11 +22,11 @@
     }
     return proposed ? accepted/proposed : null;
   }
-  function connection(service={}, values={}){
+  function connection(service={}, values={}, pageHost=root.location?.hostname){
     const active=service.api?.up || ["spawning","waiting_engine","waiting_api","running","stopping"].includes(service.state);
     function base(address){
       try{const u=new URL(address);if(!["http:","https:"].includes(u.protocol)||u.username||u.password)return "";
-        if(u.hostname==="0.0.0.0")u.hostname="127.0.0.1";
+        if(u.hostname==="0.0.0.0")u.hostname=pageHost && pageHost!=="0.0.0.0" ? pageHost : "127.0.0.1";
         u.search="";u.hash="";u.pathname=u.pathname.replace(/\/+$/,"").replace(/\/v1$/,"")+"/v1";return u.href;
       }catch{return "";}
     }

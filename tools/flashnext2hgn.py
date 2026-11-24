@@ -759,8 +759,12 @@ def write_start_script(outdir, name, has_mtp, has_vision, engine_dir,
         raise SystemExit(f"engine binary not found in {engine_dir} "
                          f"(tried {', '.join(cands)}); pass --engine-bin")
 
-    engine_bin = pick("gdec", "gdec")
-    api_bin = pick("gdec-api")
+    engine_bin = pick("gdec", "qwenox-engine")
+    api_bin = pick("gdec-api", "qwenox-api")
+    # The emitted launcher can travel with the weights, without the source tree.
+    with open(os.path.join(os.path.dirname(__file__), "service_processes.sh"),
+              encoding="utf-8") as helper:
+        process_check = helper.read().rstrip()
     run_capped = os.path.realpath(os.path.join(engine_dir, os.pardir,
                                                "tools", "run_capped.sh"))
     if not os.path.exists(run_capped):
@@ -786,7 +790,8 @@ LOG_API="$LOG_DIR/api.log"
 for port in "$ENGINE_PORT" "$API_PORT"; do
   [[ -z "$(ss -H -ltn "sport = :$port")" ]] || {{ echo "端口 $port 已被占用" >&2; exit 1; }}
 done
-if procs="$(pgrep -af '(^|/)(gdec[^/[:space:]]*|serve_api\\.py)([[:space:]]|$)')"; then
+{process_check}
+if procs="$(running_service_processes)"; then
   echo "已有引擎/API 进程在跑：$procs" >&2; exit 1
 fi
 
@@ -847,7 +852,7 @@ echo "就绪:http://127.0.0.1:$API_PORT/v1(引擎日志 $LOG_ENGINE)"
 wait -n "$engine_pid" "$api_pid"
 """
     path = os.path.join(outdir, "start.sh")
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(script)
     os.chmod(path, 0o755)
     return path

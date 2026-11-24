@@ -1941,6 +1941,9 @@ void handle_dashboard(const http::Request&, http::Response* r, http::Stream*) {
 void handle_health(const http::Request&, http::Response* r, http::Stream*) {
     json j;
     j["status"] = "ok";
+    const size_t colon = g_cfg.listen.rfind(':');
+    j["api_bind_wildcard"] = colon == std::string::npos || colon == 0 ||
+                             g_cfg.listen.substr(0, colon) == "0.0.0.0";
     j["api_key_required"] = !g_cfg.api_key.empty();
     j["model"] = g_cfg.model;
     j["endpoints"] = json::array(
@@ -3176,9 +3179,14 @@ int main(int argc, char** argv) {
     fprintf(stderr, "qwenox: listening on :%d model=%s ctx=%d slots=%d\n", srv.port(),
             g_cfg.model.c_str(), engine_capacity().context, engine_capacity().slots);
 
+    // Enable browser clients on the public model API. The launcher shares
+    // http::Server and deliberately registers no CORS-enabled routes.
+    const char* cors_setting = std::getenv("QWENOX_API_CORS");
+    const bool inference_cors = cors_setting && *cors_setting
+        ? std::string(cors_setting) == "1" : !g_cfg.api_key.empty();
     srv.on("GET", "/", handle_dashboard);
     srv.on("GET", "/dashboard", handle_dashboard);
-    srv.on("GET", "/v1/models", handle_models);
+    srv.on("GET", "/v1/models", handle_models, inference_cors);
     srv.on("GET", "/health", handle_health);
     srv.on("GET", "/memory", handle_memory);
     srv.on("GET", "/cache", handle_cache);
@@ -3190,13 +3198,13 @@ int main(int argc, char** argv) {
     });
     srv.on("GET", "/admin/overrides", handle_overrides_get);
     srv.on("POST", "/admin/overrides", handle_overrides_post);
-    srv.on("POST", "/v1/completions", handle_completions);
-    srv.on("POST", "/v1/chat/completions", handle_chat);
-    srv.on("POST", "/v1/messages", handle_messages);
-    srv.on("POST", "/v1/messages/count_tokens", handle_messages_count);
-    srv.on("POST", "/v1/tokenize", handle_tokenize);
-    srv.on("POST", "/v1/detokenize", handle_detokenize);
-    srv.on("POST", "/v1/responses", handle_responses);
+    srv.on("POST", "/v1/completions", handle_completions, inference_cors);
+    srv.on("POST", "/v1/chat/completions", handle_chat, inference_cors);
+    srv.on("POST", "/v1/messages", handle_messages, inference_cors);
+    srv.on("POST", "/v1/messages/count_tokens", handle_messages_count, inference_cors);
+    srv.on("POST", "/v1/tokenize", handle_tokenize, inference_cors);
+    srv.on("POST", "/v1/detokenize", handle_detokenize, inference_cors);
+    srv.on("POST", "/v1/responses", handle_responses, inference_cors);
 
     EngineReprobe recovery(!engine_probed);
     srv.run();
