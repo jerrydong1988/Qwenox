@@ -256,12 +256,12 @@ int main() {
   check(ple_prefetch::chunk_size(8193, 8192, 8448) == 8193, "merged tail");
   check(ple_prefetch::chunk_size(8449, 8192, 8448) == 8192, "unmerged tail");
   check(ple_prefetch::chunk_size(32, 8192, 8448) == 32, "small chunk");
-  for (unsigned row_bytes : {160u, 90u})
+  for (unsigned row_bytes : {160u, 90u, 110u})
     for (size_t prefix_count : {0u, 1u, 9u}) test_equivalence(row_bytes, prefix_count);
   test_overlap();
   test_reuse_fence();
   test_independent_requests();
   test_cleanup_and_errors();
-  std::puts("PASS PLE prefetch: FP8/IQ4 rows, history, tails, overlap, reuse, cleanup");
+  std::puts("PASS PLE prefetch: FP8/IQ4_NL/Q5_0 rows, history, tails, overlap, reuse, cleanup");
   return 0;
 }

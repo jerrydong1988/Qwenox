@@ -156,7 +156,7 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
   // 权重：Windows 下专家也进 arena（无 hipHostRegister 直读；PLE 表/配置留盘）
   for (auto& kv : ck.tensors()) {
     const Tensor& t = kv.second;
-    if (t.dtype == 10 || t.dtype == 11 || t.dtype == 4) continue;
+    if (hgn::flash_host_only_dtype(t.dtype)) continue;
     add(t.data_size);
     if ((t.dtype == 16 || t.dtype == 24) &&
         (!v2_upstream_dense() || (v2_reference_head() && t.name=="lm_head.weight"))) add(t.numel()*2);
@@ -463,7 +463,7 @@ static void gguf_experts_open() {
         tg != gguf::IQ3_S)
       throw std::runtime_error(std::string("GDEC_GGUF: gate/up type ") +
                                gguf::type_name(t[0]->type) + " unsupported");
-    if (td != gguf::Q5_1 && td != gguf::Q8_0 && td != gguf::IQ4_NL)
+    if (td != gguf::Q5_0 && td != gguf::Q5_1 && td != gguf::Q8_0 && td != gguf::IQ4_NL)
       throw std::runtime_error(std::string("GDEC_GGUF: down type ") +
                                gguf::type_name(t[2]->type) + " unsupported");
     for (auto* x : t) {
@@ -605,7 +605,8 @@ static void gguf_dense_apply(Checkpoint& ck) {
   }
   size_t n = gguf_map::build(ck, *g_gguf, g_gguf_mtp);
   // PLE n-gram table: a hgn base keeps its fp8 table by default (KLD 0.0453
-  // vs 0.0511 with the GGUF's IQ4_NL one); pure GGUF / GDEC_GGUF_PLE=1 use IQ4_NL.
+  // vs 0.0511 with the tested IQ4_NL table); pure GGUF / GDEC_GGUF_PLE=1
+  // retain the GGUF table's own encoding.
   const char* pe = getenv("GDEC_GGUF_PLE");
   const bool ple = (pe && !strcmp(pe, "1")) || !ck.find("layers.1.ple.ngram_embedding.weight");
   if (ple) gguf_map::add_ple_table(ck, *g_gguf);
@@ -629,7 +630,7 @@ static void gguf_dense_apply(Checkpoint& ck) {
           "gguf dense: %zu tensors from GGUF%s (%d q8g32, %d native %.2f GiB, %.2f GiB synthetic, "
           "%.1f s)%s\n",
           n, g_gguf_mtp ? " + MTP sidecar" : "", n8, nn, nbytes / 1073741824.0,
-          bytes / 1073741824.0, s, ple ? "; PLE table IQ4_NL" : "");
+          bytes / 1073741824.0, s, ple ? "; mapped GGUF PLE table" : "");
 }
 // After GpuModel construction: free host copies of large synthetic tensors
 // (the device arena has them). Small ones stay: ensure_hcnorm/ensure_norm256
@@ -644,7 +645,11 @@ static void gguf_dense_release(Checkpoint& ck) {
 // tiny u64 config arrays) into one big device allocation at startup ----------
 static std::unordered_map<std::string, const uint8_t*> g_devtensor;
 
-// parallel loader: N worker threads memcpy page-cache -> pinned staging -> H2D
+#ifdef _WIN32
+#include "../arena_file_reads.h"
+#endif
+
+// parallel loader: N worker threads copy weights through pinned staging.
 static void load_arena(const Checkpoint& ck) {
   // Expert weights (~65 GiB) never enter the arena: they are hipHostRegister'd
   // per tensor and kernels read the host pointers directly (gfx1151 unified
@@ -662,7 +667,7 @@ static void load_arena(const Checkpoint& ck) {
   size_t total = 0, xbytes = 0;
   for (auto& kv : ck.tensors()) {
     const Tensor& t = kv.second;
-    if (t.dtype == 10 || t.dtype == 11 || t.dtype == 4) continue;  // PLE table / u64 config
+    if (hgn::flash_host_only_dtype(t.dtype)) continue;
     if (is_gguf_experts(t.name)) continue;  // served from GGUF
 #ifndef _WIN32
     if (is_experts(t.name)) {
@@ -712,7 +717,7 @@ static void load_arena(const Checkpoint& ck) {
   size_t off = 0;
   for (auto& kv : ck.tensors()) {
     const Tensor& t = kv.second;
-    if (t.dtype == 10 || t.dtype == 11 || t.dtype == 4) continue;
+    if (hgn::flash_host_only_dtype(t.dtype)) continue;
     if (is_gguf_experts(t.name)) continue;
 #ifndef _WIN32
     if (is_experts(t.name)) continue;  // 已在上面登记 host 指针
@@ -766,10 +771,10 @@ static void load_arena(const Checkpoint& ck) {
     }
   };
 #ifdef _WIN32
-  // Windows: memcpy 缺页读在主机 RAM 紧张时因 page cache 逐出抖动退化到
-  // ~30 MB/s。改用 hgn.h 保持打开的 OVERLAPPED|NO_BUFFERING 句柄直接
-  // ReadFile 进 pinned slot（4 线程 x 4 槽 x 16 MiB），再 H2D —— 完全不进
-  // page cache，无逐出抖动。扇区对齐：offset/length/buffer 均按 4096。
+  // Only files contributing arena jobs need direct reads. A pure n-gram
+  // sidecar keeps its buffered mapping and can reuse resident file pages.
+  ArenaFileReads direct_reads;
+  for (auto& j : jobs) j.os_handle = direct_reads.for_mapping(j.os_handle);
   constexpr size_t WCHUNK = 16ull << 20;
   constexpr int WSLOTS = 4;
   struct WSlot {

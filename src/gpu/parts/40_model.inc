@@ -605,7 +605,7 @@ struct GpuModel {
   int64_t ple_mult[3], ple_vsz[16], ple_voff[16];
   const Tensor* ple_table = nullptr;
   float ple_tscale = 1.f;
-  bool ple_iq4 = false;  // table is the GGUF IQ4_NL view (dtype 11, g_ple_rb 90)
+  int ple_gguf_type = -1;  // native GGUF row encoding, or -1 for HGN FP8
   int ple_ringpos = 0;           // host mirror for direct mode
   int* d_token = nullptr;        // device scalars for graph-replayable kernels
   int* d_pos = nullptr;
@@ -1176,11 +1176,11 @@ struct GpuModel {
         throw std::runtime_error(
             "PLE n-gram table (layers.1.ple.ngram_embedding.weight) not found: hgn v2 keeps it "
             "in a separate file — set NGRAM_FILE (gdec: pass that .hgn as an overlay)");
-      ple_iq4 = ple_table->dtype == 11;
-      if (ple_iq4) {
-        // GGUF IQ4_NL table: 90 B rows, no global scale. The batch-read fd is
-        // re-pointed at the shard that holds it (mmapped from offset 0).
-        g_ple_rb = 90;
+      g_ple_off_ok = false;
+      if (ple_table->dtype == hgn::kPleIq4Nl || ple_table->dtype == hgn::kPleQ5_0) {
+        ple_gguf_type = ple_table->dtype == hgn::kPleIq4Nl ? gguf::IQ4_NL : gguf::Q5_0;
+        g_ple_rb = (unsigned)gguf::row_bytes(ple_gguf_type, 160);
+        // Re-point the batch reader at the shard containing these packed rows.
         if (g_gguf)
           for (const auto& mp : g_gguf->mappings())
             if (ple_table->data >= mp.base && ple_table->data < mp.base + mp.len) {
@@ -1193,8 +1193,8 @@ struct GpuModel {
 #endif
             }
       } else {
+      g_ple_rb = 160;
       memcpy(&ple_tscale, ple_table->data + ple_table->numel(), 4);
-      g_ple_off_ok=false;
       // io_uring / IOCP path: file offset of the PLE table in the file that
       // holds it. open_base opened the base .hgn; a separate n-gram file
       // (NGRAM_FILE, passed as an overlay — hgn v2 ships the table on its
@@ -2510,8 +2510,8 @@ struct GpuModel {
   float* ple_e = nullptr;  // pinned
   // one raw table row (g_ple_rb bytes) -> 160 f32
   void ple_deq(const uint8_t* p, float* dst) const {
-    if (ple_iq4) {
-      gguf::dequant_row(gguf::IQ4_NL, p, dst, 160);
+    if (ple_gguf_type >= 0) {
+      gguf::dequant_row(ple_gguf_type, p, dst, 160);
       return;
     }
     for (int i = 0; i < 160; i++) dst[i] = hgn::fp8e4m3_to_f32(p[i]) * ple_tscale;
@@ -2547,8 +2547,7 @@ struct GpuModel {
     for (int h = 0; h < 16; h++) ple_deq(addrs[h], dst + h * 160);
   }
   // raw variant: staging keeps the g_ple_rb row bytes per head (fp8 codes or
-  // IQ4_NL blocks); dequant happens on GPU (k_ple_fp8_dequant /
-  // k_ple_iq4nl_dequant). ~4x less host work per token.
+  // native GGUF blocks); dequant happens on the GPU.
   void ple_rows_fp8(int t, uint8_t* dst) {
     auto cat = [&](int back) -> int64_t {
       int j = t - back;
@@ -5544,12 +5543,14 @@ struct GpuModel {
   // estimated token count. hipEventQuery is non-blocking (hipErrorNotReady
   // is the expected answer for in-flight layers), so this never serializes
   // the pipeline the way the GDEC_PHASE sync profiling does.
-  void prog_print(int P) {
+  void prog_print(int P, int last_recorded_layer) {
     auto now = std::chrono::steady_clock::now();
     double iv = std::chrono::duration<double>(now - prog_last).count();
     if (iv < 1.0) return;
     int done = -1;
-    for (int k = g_cfg.layers - 1; k >= 0; --k)
+    // Layers are recorded in order. Higher event slots still belong to an
+    // earlier chunk (possibly another request) until this chunk records them.
+    for (int k = last_recorded_layer; k >= 0; --k)
       if (prog_ev[k] && hipEventQuery(prog_ev[k]) == hipSuccess) {
         done = k;
         break;
@@ -5573,7 +5574,7 @@ struct GpuModel {
     if (!prog_ev[l])
       CK(hipEventCreateWithFlags(&prog_ev[l], hipEventDisableTiming));
     CK(hipEventRecord(prog_ev[l], g_str));
-    prog_print(P);
+    prog_print(P, l);
   }
   // The layer enqueue is fully asynchronous: every probe above fires within
   // the first fraction of a second of host time, then the host blocks on the
@@ -5582,7 +5583,7 @@ struct GpuModel {
   void prog_wait(int P) {
     if (!prog_ev[g_cfg.layers - 1]) return;
     while (hipEventQuery(prog_ev[g_cfg.layers - 1]) == hipErrorNotReady) {
-      prog_print(P);
+      prog_print(P, g_cfg.layers - 1);
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
   }
@@ -6314,7 +6315,11 @@ struct GpuModel {
             std::chrono::duration<double, std::milli>(wait_done - wait_start).count();
       }
       // dequant staging -> f32 d_eb on GPU (zero-copy read of pinned staging)
-      if (ple_iq4) {
+      if (ple_gguf_type == gguf::Q5_0) {
+        const size_t nb = (size_t)P * 2560 / 32;
+        k_ple_q50_dequant<<<(unsigned)((nb + 255) / 256), 256, 0, g_str>>>(
+            ple_current_device, d_eb, nb);
+      } else if (ple_gguf_type == gguf::IQ4_NL) {
         size_t nb = (size_t)P * 2560 / 32;
         k_ple_iq4nl_dequant<<<(unsigned)((nb + 255) / 256), 256, 0, g_str>>>(
             ple_current_device, d_eb, nb);

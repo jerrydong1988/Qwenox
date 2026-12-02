@@ -39,10 +39,12 @@ models/
   `GDEC_GGUF=<该分片> GDEC_GGUF_DENSE=1`，基座 Checkpoint 为空，全部张量来自 GGUF。MTP sidecar 由启动器
   以 `GDEC_GGUF_MTP` 显式传入（空串 = 不用）；直接运行引擎且没设 `GDEC_GGUF_MTP` 时，引擎自动使用分片
   目录里唯一的 `mtp-*.gguf`。
-- PLE n-gram 表直接用 GGUF 里的 IQ4_NL（90 B/行，约 27 GiB；hgn fp8 为 160 B/行 47.7 GiB），
-  prefill 在 GPU 上解量化（`k_ple_iq4nl_dequant`），decode 在 CPU 上解量化；`PLE_URING=1` 的 io_uring 批量读
+- PLE n-gram 表保留 GGUF 原生格式。每行 160 个值，IQ4_NL 占 90 B，Q5_0 占 110 B，
+  对应的 CPU decode 与 GPU prefill 均按原编码解量化。`PLE_URING=1` 的 io_uring 批量读
   改为指向表所在的分片。
-- 目前只支持 Linux（`GDEC_GGUF_DENSE` 还没移植到 Windows；Windows 启动器只读 service.conf 的 hgn 一段）。
+- Windows 原生启动器的 GGUF 方案和 Linux 的 `start_gguf.sh` 均支持这两种 PLE 编码。
+  Q5_0 路由专家 down 权重也可直接用于单行 GEMV 和批量 WMMA。Windows 预填充的大批量行读取
+  优先使用映射，连续两个冷批次将余下行交给 IOCP。`QWENOX_PLE_MAP=0` 可选择原有读取路径。
 
 ## 用法：混合模式（过渡，仍需 hgn；只用于验证脚本直接运行引擎，启动器会清掉这些变量）
 
@@ -61,7 +63,7 @@ export GDEC_GGUF_MTP=$D/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf          # G3.1/
 | `GDEC_GGUF_MTP=<sidecar>` | MTP 头从 Q8_0 sidecar 读：非专家张量需 `GDEC_GGUF_DENSE=1`；路由专家（Q8_0 gate/up/down）只要同时设了 `GDEC_GGUF` 就原地映射，走同一套 MoE kernel |
 | `GDEC_GGUF_MTP_EXPERTS=0` | 调试用：MTP 路由专家仍取 hgn |
 | `--vision-tower <mmproj.gguf>` | 路径以 `.gguf` 结尾时按 llama.cpp mmproj（clip / qwen3vl_merger）加载，转成与 hgn 视觉文件相同的 bf16 张量（`gguf_map::build_vision`） |
-| `GDEC_GGUF_PLE=1` | 混合模式下 PLE n-gram 表也用 GGUF 的 IQ4_NL（默认保留 hgn 的 fp8 表，KLD 更好，见下） |
+| `GDEC_GGUF_PLE=1` | 混合模式下使用 GGUF 的 IQ4_NL 或 Q5_0 PLE 表。默认使用 HGN 的 FP8 表，下方 KLD 对照测量的是 IQ4_NL。 |
 | `GDEC_GGUF_DENSE_FILTER=a,b,...` | 调试用：只有名字包含其中某个子串的张量来自 GGUF（`!` 前缀表示取反），用于二分定位 |
 
 ## 转换规则（gguf_map.h）
@@ -125,7 +127,7 @@ export GDEC_GGUF_MTP=$D/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf          # G3.1/
   视觉塔：333 个张量与 hgn 视觉文件逐位相同；离线 `--vision-test` 前向的 35 个层 dump 逐字节相同
   （`tools/g3_vision_verify.sh`）。加载 1.2 s（hgn 1.0 s）。
 
-- **G3.3（纯 GGUF 启动）。** 和混合模式唯一的数值差别是 PLE n-gram 表：GGUF 里只有 IQ4_NL，
+- **G3.3（纯 GGUF 启动）。** 这组历史对照的 GGUF 使用 IQ4_NL PLE n-gram 表，
   比 hgn 的 fp8 粗，KLD 0.0453 → 0.0511。此时引擎和 llama.cpp 用的是逐字节相同的权重（llama.cpp 0.049），
   剩下的 +0.002 来自计算路径（bf16 KV 等）。表变小后 prefill 反而略快（页缓存压力小）。
 

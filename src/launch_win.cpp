@@ -118,7 +118,8 @@ bool file_exists(const std::string& path) {
 
 static bool engine_runtime_key(const std::string& name) {
     return name.compare(0, 5, "GDEC_") == 0 || name == "QWENOX_PLE_IO_TIMEOUT_MS" ||
-           name == "QWENOX_SEND_TIMEOUT" || name == "QWENOX_GG_WMMA" || name == "QWENOX_API_CORS";
+           name == "QWENOX_SEND_TIMEOUT" || name == "QWENOX_PLE_MAP" ||
+           name == "QWENOX_GG_WMMA" || name == "QWENOX_API_CORS";
 }
 
 std::string engine_executable() {

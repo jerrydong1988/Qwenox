@@ -1,0 +1,168 @@
+{
+  "date": "2026-12-02",
+  "maintained_base": "6d7aad3d2fd69c5b0f53b39461c3a526dacbac23",
+  "upstream_base": "8b5792d3b77e2b4ef9427e0b024abebf2569519c",
+  "upstream_tip": "75ad85f3e35826f6f582a57cbe88d5d080ab7582",
+  "upstream_new_commits": 51,
+  "upstream_tag": "v0.1.5",
+  "github_archived_at_review": true,
+  "review": {
+    "ported": [
+      "22fbd23",
+      "34b7b9e",
+      "2646cdc",
+      "b84d46e",
+      "eb4facf"
+    ],
+    "adaptive_estimator_requires_different_scoring": [
+      "74bdb9d"
+    ],
+    "control_vectors_absent": [
+      "b89f7ee"
+    ],
+    "launcher_draft_policy": [
+      "80366c3",
+      "69f7968",
+      "bf027f3"
+    ],
+    "kv_layout_and_default_profiles": [
+      "a77221b",
+      "5214f5e"
+    ],
+    "exact_serial_sampler_already_integrated": [
+      "03563da"
+    ],
+    "warmup_and_benchmark_policy": [
+      "57c3b05",
+      "3e1cd4f"
+    ],
+    "already_8192_on_windows_or_related_docs": [
+      "96bc698",
+      "69becf2",
+      "7c6071e",
+      "2c42b8c",
+      "5e6c4bd"
+    ],
+    "system_power_or_standby_cache_tools": [
+      "3a48c0c",
+      "e307f55",
+      "908bd21",
+      "5971072",
+      "2908aad",
+      "dafc1db"
+    ],
+    "checkpoint_and_verify_architecture": [
+      "913fb7b",
+      "a0e38ac",
+      "3b19bdb",
+      "cb76aaa"
+    ],
+    "graph_kernel_or_numerical_policy": [
+      "f68e295",
+      "64e8d29",
+      "c258cd6",
+      "c11ab7d",
+      "b2be06d",
+      "653de12",
+      "0765ea1",
+      "8af53a4",
+      "6ac992e",
+      "6b5f579",
+      "54bd2f9",
+      "5b8a0b8",
+      "db94c74"
+    ],
+    "documentation_merges_release_tags": [
+      "9a48b51",
+      "55dd029",
+      "53d15f5",
+      "f840410",
+      "8e492fa",
+      "b869241",
+      "eecb06f",
+      "75ad85f"
+    ]
+  },
+  "older_prerequisite": "8b022cb5693eca72753773c624ed773389f6f76c",
+  "registered_budget_bytes": 1073741824,
+  "engine_sha256": "4fee969da8a60293a54771cf104c4057094ec88bf2fce1eb6ed24fc768ff83ff",
+  "gfx1151_kernel_checks": 265,
+  "windows_iocp_checks": 22,
+  "q50_kernel_checks": [
+    "ple_q50_mapped_bits          maxrel=0.000e+00 tol=0e+00  PASS",
+    "moe_q50_down_gemv            maxrel=0.000e+00 tol=0e+00  PASS",
+    "moe_q50_down_wmma_vs_cpu     maxrel=3.964e-08 tol=8e-06  PASS",
+    "moe_q50_down_wmma_vs_q51     maxrel=0.000e+00 tol=0e+00  PASS"
+  ],
+  "progress_reference": "stale event: layer=0 got=128 expected=64",
+  "progress_fixed": "PASS current chunk layers only; estimates 64, 80, 96, 112",
+  "linux_socket_reference_and_candidate": "PASS active listener blocked by both revisions; TIME_WAIT blocked only by baseline",
+  "previous_gguf_map_q5": "gguf_map: per_layer_token_embd: expected IQ4_NL [rows][160]",
+  "control": {
+    "concurrent_model_processes": 1,
+    "request_context": 1024,
+    "prefill_chunk": 128,
+    "disk_snapshots": false,
+    "performance_benchmark": false
+  },
+  "live": [
+    {
+      "case": "q5",
+      "weight_file": "Qwen3.8-Flash-Next-Uncensored-Q4_K_M-00001-of-00003.gguf",
+      "answer": "42",
+      "finish_reason": "stop",
+      "prompt_tokens": 28,
+      "output_tokens": 2,
+      "free_gpu_before_gib": 107.72,
+      "estimated_required_gib": 84.963,
+      "competing_workload_observations": []
+    },
+    {
+      "case": "hgn",
+      "weight_file": "qwen38-flash-next-v2.hgn",
+      "answer": "42",
+      "finish_reason": "stop",
+      "prompt_tokens": 28,
+      "output_tokens": 2,
+      "free_gpu_before_gib": 107.72,
+      "estimated_required_gib": 69.371,
+      "competing_workload_observations": []
+    },
+    {
+      "case": "iq4",
+      "weight_file": "Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+      "answer": "42",
+      "finish_reason": "stop",
+      "prompt_tokens": 28,
+      "output_tokens": 2,
+      "free_gpu_before_gib": 107.72,
+      "estimated_required_gib": 82.918,
+      "competing_workload_observations": []
+    }
+  ],
+  "multichunk": {
+    "prompt_tokens": 320,
+    "emitted_tokens": [
+      1,
+      2,
+      3
+    ],
+    "completed_token_estimates": [
+      0,
+      128,
+      256,
+      320,
+      320
+    ]
+  },
+  "other_local_repack": {
+    "configuration": "UD-IQ4_XS 00001-of-00003 path missing at review",
+    "present_shards": 4,
+    "unsupported_expert_types": [
+      "IQ3_XXS",
+      "IQ2_S",
+      "Q2_0"
+    ],
+    "reader_diagnostic": "gguf: unsupported type for blk.0.ffn_gate_exps.weight"
+  }
+}

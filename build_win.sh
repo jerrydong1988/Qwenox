@@ -200,6 +200,7 @@ build_eng_cli() {
 }
 
 build_test() {
+    python tools/ple_table_test.py --cxx "$TR/lib/llvm/bin/clang++.exe"
     python tools/kv_admission_test.py --cxx "$TR/lib/llvm/bin/clang++.exe"
     python tools/kv_page_test.py --cxx "$TR/lib/llvm/bin/clang++.exe"
     python tools/kvsnap_writer_test.py --cxx "$TR/lib/llvm/bin/clang++.exe"

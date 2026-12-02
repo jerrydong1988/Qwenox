@@ -120,9 +120,8 @@ class File {
     size_t len = 0;
     std::string path;
     int fd = -1;
-    // Windows: the file handle stays open (OVERLAPPED | NO_BUFFERING, like
-    // hgn.h) so the weight loader can ReadFile shard ranges straight into
-    // pinned staging, bypassing the page cache (32 GiB host RAM).
+    // Windows: buffered mapping handle. Arena uploads reopen the same file
+    // object for direct I/O only when this shard has weights to upload.
     void* os_handle = nullptr;
   };
 
@@ -245,7 +244,7 @@ class File {
 #ifdef _WIN32
     HANDLE fh = CreateFileA(path.c_str(), GENERIC_READ,
                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                            OPEN_EXISTING, FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING, nullptr);
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (fh == INVALID_HANDLE_VALUE) throw std::runtime_error("gguf: open " + path);
     LARGE_INTEGER sz;
     if (!GetFileSizeEx(fh, &sz)) {
@@ -381,6 +380,21 @@ inline void dequant_row(uint32_t t, const uint8_t* src, float* y, uint64_t k) {
       uint16_t dh; memcpy(&dh, src, 2);
       float d = h2f(dh);
       for (int j = 0; j < 32; j++) y[b * 32 + j] = d * (float)(int8_t)src[2 + j];
+    }
+    return;
+  }
+  if (t == Q5_0) {
+    for (uint64_t b = 0; b < k / 32; b++, src += 22) {
+      uint16_t dh; memcpy(&dh, src, 2);
+      uint32_t qh; memcpy(&qh, src + 2, 4);
+      const float d = h2f(dh);
+      for (int j = 0; j < 16; j++) {
+        const uint8_t q = src[6 + j];
+        const int lo = (q & 15) | (((qh >> j) & 1) << 4);
+        const int hi = (q >> 4) | (((qh >> (j + 16)) & 1) << 4);
+        y[b * 32 + j] = (lo - 16) * d;
+        y[b * 32 + j + 16] = (hi - 16) * d;
+      }
     }
     return;
   }

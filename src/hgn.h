@@ -21,6 +21,7 @@
 //   dtype 11 IQ4_NL rows (GGUF PLE n-gram table, a borrowed view of the mmap):
 //            per row cols/32 blocks of 18 B [fp16 d][16 B nibbles];
 //            w[32b+j] = d * kvalues_iq4nl[lo nibble of byte j], w[32b+16+j] = .. hi
+//   dtype 12 Q5_0 rows (GGUF PLE): five 22-byte blocks per 160-element row.
 #pragma once
 
 #include <cmath>
@@ -47,6 +48,14 @@
 #endif
 
 namespace hgn {
+
+inline constexpr uint32_t kPleIq4Nl = 11;
+inline constexpr uint32_t kPleQ5_0 = 12;
+
+// Flash keeps the n-gram table mapped and its u64 configuration on the host.
+inline bool flash_host_only_dtype(uint32_t dtype) {
+  return dtype == 4 || dtype == 10 || dtype == kPleIq4Nl || dtype == kPleQ5_0;
+}
 
 #pragma pack(push, 1)
 struct Header {
@@ -321,7 +330,7 @@ public:
   struct Mapping {
     const uint8_t* base;
     size_t len;
-    void* os_handle = nullptr;  // Windows: 保持打开的句柄（OVERLAPPED|NO_BUFFERING，pload 直读用）
+    void* os_handle = nullptr;  // Windows: original buffered mapping handle
     std::string path;           // as given to the constructor / add_overlay
   };
   // mapping that holds p (tensor data pointer), or nullptr
@@ -354,13 +363,11 @@ private:
     // MapViewOfFile 等价 mmap：映射整个文件（64 位 VA，115 GiB 无压力），
     // 页按需从文件调入，不由 pagefile 支撑。os_map_ro 语义与
     // mmap(PROT_READ, MAP_PRIVATE) 一致（对只读场景逐字节相同）。
-    // 句柄保持打开并带 OVERLAPPED|NO_BUFFERING：pload 的 ReadFile 直读路径
-    // 用它绕过 page cache（映射 memcpy 缺页读在主机 RAM 紧张时退化严重）；
-    // NO_BUFFERING 只影响 ReadFile，不影响映射本身。
+    // A PLE-only sidecar needs the file cache. Arena uploads reopen only the
+    // file objects that actually supply device weights for unbuffered reads.
     HANDLE fh = CreateFileA(path, GENERIC_READ,
                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                            nullptr, OPEN_EXISTING,
-                            FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING, nullptr);
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (fh == INVALID_HANDLE_VALUE)
       throw std::runtime_error(os_last_error((std::string("open ") + path).c_str()));
     LARGE_INTEGER sz;

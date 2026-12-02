@@ -11,8 +11,8 @@
 // 热行走缓存、冷行高队列深度下 NVMe 随机读（QD=512）。
 static uint64_t g_ple_foff = 0;  // file offset of the PLE table in that file
 static bool g_ple_off_ok = false;
-// bytes per PLE row (160 codes): 160 = hgn fp8 (dtype 10), 90 = GGUF IQ4_NL
-// (dtype 11, 5 x 18 B blocks). Staging holds 16 raw rows per token back to back.
+// Bytes per 160-value PLE row: HGN FP8 160, GGUF IQ4_NL 90 or Q5_0 110.
+// Staging holds 16 raw rows per token back to back.
 static unsigned g_ple_rb = 160;
 
 #ifndef _WIN32
@@ -350,11 +350,38 @@ struct PleWin {
       return;
     }
     const auto started = std::chrono::steady_clock::now();
-    run_rows(addrs, staging, table_va, n);
+    static const bool use_mapping = [] {
+      const char* value = getenv("QWENOX_PLE_MAP");
+      return !(value && !strcmp(value, "0"));
+    }();
+    size_t mapped = 0;
+    if (use_mapping && n >= DEPTH)
+      mapped = run_mapped<std::chrono::steady_clock>(addrs, staging, table_va, n);
+    else
+      run_rows(addrs, staging, table_va, n);
     if (n >= 512)
-      fprintf(stderr, "[ple-row-io] rows=%zu bytes=%zu total_ms=%.3f\n", n,
+      fprintf(stderr, "[ple-row-io] rows=%zu bytes=%zu total_ms=%.3f mapped_rows=%zu\n", n,
               n * (size_t)g_ple_rb, std::chrono::duration<double, std::milli>(
-                  std::chrono::steady_clock::now() - started).count());
+                  std::chrono::steady_clock::now() - started).count(), mapped);
+  }
+
+  // Warm batches avoid one kernel I/O request per row. After two consecutive
+  // cold batches give only the unread suffix back to the queued reader.
+  template <typename Clock>
+  size_t run_mapped(const uint64_t* addrs, uint8_t* staging, uint64_t table_va, size_t n) {
+    size_t copied = 0;
+    unsigned cold_batches = 0;
+    while (copied < n) {
+      const size_t count = std::min(DEPTH, n - copied);
+      const auto start = Clock::now();
+      for (size_t i = 0; i < count; ++i) mapped_row(addrs, staging, copied + i);
+      copied += count;
+      const auto elapsed = Clock::now() - start;
+      cold_batches = elapsed > std::chrono::microseconds(100 * count) ? cold_batches + 1 : 0;
+      if (cold_batches == 2) break;
+    }
+    if (copied < n) run_rows(addrs + copied, staging + copied * g_ple_rb, table_va, n - copied);
+    return copied;
   }
 
   static void mapped_row(const uint64_t* addrs, uint8_t* staging, size_t row) {

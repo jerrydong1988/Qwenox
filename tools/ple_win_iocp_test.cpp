@@ -122,7 +122,7 @@ struct Batch {
 static void positive(const char* path) {
   DWORD before = 0, after = 0;
   require(GetProcessHandleCount(GetCurrentProcess(), &before), "handle count");
-  for (unsigned width : {90u, 160u, 320u}) {
+  for (unsigned width : {90u, 110u, 160u, 320u}) {
     g_ple_rb = width;
     fixture(path);
     {
@@ -165,8 +165,39 @@ static void positive(const char* path) {
   }
   require(GetProcessHandleCount(GetCurrentProcess(), &after), "final handle count");
   require(after <= before, "reader leaked handles");
-  printf("PASS: 90/160/320-byte rows; depth boundaries; split; shared/8-pump concurrency; locks; handles\n");
+  printf("PASS: 90/110/160/320-byte rows; depth boundaries; split; shared/8-pump concurrency; locks; handles\n");
 }
+
+#ifdef PLE_TEST_MAPPED_PREFIX
+struct ColdBatchClock {
+  // Cold, hot, cold, cold. Only the final consecutive pair triggers IOCP.
+  static std::chrono::microseconds now() {
+    static unsigned calls = 0;
+    const auto batch = calls / 2;
+    const bool end = calls++ % 2;
+    return std::chrono::microseconds(100000 * batch + (end && batch != 1 ? 60000 : 0));
+  }
+};
+
+static void mapped(const char* path) {
+  g_ple_rb = 110;
+  fixture(path);
+  PleWin reader;
+  require(reader.setup(path), "mapped fixture setup");
+  injection_reset();
+  Batch(512, 41).run(reader);
+  require(g_read_calls == 0, "mapped batch submitted file I/O");
+  Batch(16, 42).run(reader);
+  require(g_read_calls == 16, "small batch lost queued reads");
+  injection_reset();
+  Batch batch(4 * PleWin::DEPTH + 37, 43);
+  const auto copied = reader.run_mapped<ColdBatchClock>(batch.addrs.data(), batch.data(),
+                                                        table_va(), batch.addrs.size());
+  require(copied == 4 * PleWin::DEPTH && g_read_calls == 37, "wrong cold suffix");
+  batch.check();
+  puts("PASS mapped rows, small IOCP batch and cold suffix offsets");
+}
+#endif
 static void recovered(const char* path, const std::string& mode) {
   const bool split = mode.find("split") != std::string::npos;
   const bool short_file = mode.find("short") != std::string::npos;
@@ -198,6 +229,10 @@ int main(int argc, char** argv) {
     require(argc == 3, "usage: test MODE FIXTURE");
     const std::string mode = argv[1];
     const char* path = argv[2];
+    _putenv_s("QWENOX_PLE_MAP", mode == "mapped" || mode.rfind("page-", 0) == 0 ? "1" : "0");
+#ifdef PLE_TEST_MAPPED_PREFIX
+    if (mode == "mapped") { mapped(path); return 0; }
+#endif
     if (mode.rfind("page-", 0) == 0) _putenv_s("GDEC_PLE_PAGE_IO", "1");
     if (mode == "positive" || mode == "page-positive") {
       positive(path);

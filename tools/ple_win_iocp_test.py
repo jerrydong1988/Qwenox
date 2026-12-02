@@ -43,7 +43,9 @@ def main():
     try:
         (work / "ple_win_under_test.inc").write_text(text[start:end], encoding="utf-8")
         binary = work / "ple_win_iocp_test.exe"
+        mapped = "size_t run_mapped(" in text[start:end]
         command = [compiler, "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror",
+                   *(["-DPLE_TEST_MAPPED_PREFIX"] if mapped else []),
                    "-D_CRT_SECURE_NO_WARNINGS", "-I", str(work),
                    str(root / "tools/ple_win_iocp_test.cpp"), "-o", str(binary)]
         compiled = subprocess.run(command, capture_output=True, text=True, timeout=120)
@@ -51,7 +53,7 @@ def main():
         (work / "compile.stderr").write_text(compiled.stderr, encoding="utf-8")
         compiled.check_returncode()
         rows = []
-        modes = ["positive", "run-null", "run-foreign", "run-unaligned",
+        modes = ["positive", *(["mapped"] if mapped else []), "run-null", "run-foreign", "run-unaligned",
                  "split-null", "split-foreign", "split-unaligned", "run-short", "split-short",
                  "run-submit-first", "run-submit-mid", "split-submit-first", "split-submit-mid",
                  "run-completion", "split-completion", "run-timeout", "split-timeout",
@@ -63,7 +65,7 @@ def main():
                 result = subprocess.run([str(binary), mode, str(fixture)], capture_output=True,
                                         text=True, timeout=45)
                 recovery = any(word in mode for word in ("short", "submit", "completion", "timeout"))
-                passed = result.returncode == 0 if mode.endswith("positive") or recovery else (
+                passed = result.returncode == 0 if mode == "mapped" or mode.endswith("positive") or recovery else (
                     result.returncode != 0 and "completion outside active batch" in result.stderr)
                 if mode.startswith("page-") and recovery:
                     passed = passed and "using mapped rows" in result.stderr

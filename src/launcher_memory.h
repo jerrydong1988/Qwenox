@@ -94,6 +94,7 @@ inline Metadata metadata(const svcconf::Conf& c,bool gguf,bool q27,const Env& en
     auto sidecar=path("GGUF_MTP_FILE");if(!sidecar.empty()){draft=std::make_unique<gguf::File>();draft->open(sidecar);}
     ck=std::make_unique<hgn::Checkpoint>();gguf_map::g_metadata_only=true;gguf_map::g_native_dense=value("GDEC_GGUF_NATIVE","1")!="0";
     gguf_map::build(*ck,*base,draft.get());
+    gguf_map::add_ple_table(*ck,*base);
     auto experts=[&](const gguf::File& file,int start,int end){for(int i=start;i<end;++i)for(const char* part:{"gate","up","down"})m.weights+=align256(file.at("blk."+std::to_string(i)+".ffn_"+part+"_exps.weight").nbytes);};
     experts(*base,0,48);if(draft)experts(*draft,48,49);
   }else{
@@ -116,7 +117,7 @@ inline Metadata metadata(const svcconf::Conf& c,bool gguf,bool q27,const Env& en
       if(t.name.find("candidate_selector.predecessor")!=std::string::npos||t.name.find("candidate_selector.successor")!=std::string::npos)continue;
       m.weights+=align256(t.ndims==2?t.data_size:t.numel()*4);
     }else{
-      if(t.dtype==4||t.dtype==10||t.dtype==11)continue;
+      if(hgn::flash_host_only_dtype(t.dtype))continue;
       m.weights+=align256(t.data_size);
       if((t.dtype==16||t.dtype==24)&&(!dense_upstream||(reference_head&&t.name=="lm_head.weight")))m.weights+=align256(t.numel()*2);
     }

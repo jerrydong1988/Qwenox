@@ -12,7 +12,7 @@
 //   * BF16 indexer q_proj(512)+k_proj(128) -> one bf16 index_qk_proj(640)
 //   * PLE config KV arrays -> dtype 4 u64
 // Routed experts are NOT built here (read in place by 26_kernels_moe_gguf.inc);
-// the PLE n-gram table is a borrowed view (add_ple_table, dtype 11 IQ4_NL).
+// the PLE n-gram table is a borrowed IQ4_NL or Q5_0 view.
 //
 // GGUF vs HF/engine transforms (semantics from gufo reference.cpp, MIT;
 // verified numerically against hgn by tools/g3_map_check.cpp):
@@ -420,16 +420,19 @@ inline size_t build(hgn::Checkpoint& ck, const gguf::File& g, const gguf::File* 
   return ck.synthetic_count() - n0;
 }
 
-// PLE n-gram table: per_layer_token_embd.weight (IQ4_NL [rows][160], same row
-// order as the hgn fp8 table) as a zero-copy dtype 11 view of the mmap; the
-// engine streams 90 B rows from it (40_model.inc ple_rows*, 10_ple_io.inc).
+// Borrow the PLE rows in their original GGUF encoding. The staging reader
+// streams 90 bytes per IQ4_NL row or 110 bytes per Q5_0 row.
 inline void add_ple_table(hgn::Checkpoint& ck, const gguf::File& g) {
   const std::string name = "layers.1.ple.ngram_embedding.weight";
   if (g_keep && !g_keep(name)) return;
   const gguf::Tensor& t = g.at("per_layer_token_embd.weight");
-  need(t.type == gguf::IQ4_NL && t.ne[0] == 160 && t.row_bytes() == 90,
-       "per_layer_token_embd: expected IQ4_NL [rows][160]");
-  hgn::Tensor d = desc(name, 11, {t.rows(), 160});
+  need(t.ne[0] == 160 && (t.type == gguf::IQ4_NL || t.type == gguf::Q5_0),
+       "per_layer_token_embd: expected IQ4_NL or Q5_0 [rows][160]");
+  const uint64_t rb = t.type == gguf::IQ4_NL ? 90 : 110;
+  need(t.rows() && t.row_bytes() == rb && t.nbytes % rb == 0 && t.nbytes / rb == t.rows(),
+       "per_layer_token_embd: inconsistent packed row count");
+  hgn::Tensor d = desc(name, t.type == gguf::IQ4_NL ? hgn::kPleIq4Nl : hgn::kPleQ5_0,
+                       {t.rows(), 160});
   d.data = t.data;
   d.data_size = t.nbytes;
   ck.add_view(d);

@@ -267,6 +267,7 @@ build_api() {
 
 build_test() {
   run 1 30 bash tools/linux_runtime_test.sh || return 1
+  run 1 120 python3 tools/ple_table_test.py --cxx "$CXX" || return 1
   run 8 180 python3 tools/kv_admission_test.py --cxx "$CXX" || return 1
   run 8 180 python3 tools/kv_page_test.py --cxx "$CXX" || return 1
   run 8 180 python3 tools/kvsnap_writer_test.py --cxx "$CXX" || return 1

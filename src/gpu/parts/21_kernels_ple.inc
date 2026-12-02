@@ -113,6 +113,26 @@ __global__ void k_ple_iq4nl_dequant(const uint8_t* __restrict__ src,
   }
 }
 
+// PLE Q5_0 uses five 22-byte blocks per row. The high bits are not
+// necessarily four-byte aligned in a packed staging buffer.
+__global__ void k_ple_q50_dequant(const uint8_t* __restrict__ src,
+                                  float* __restrict__ dst, size_t nblk) {
+  const size_t b = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (b >= nblk) return;
+  const uint8_t* p = src + b * 22;
+  const float d = __half2float(__ushort_as_half((uint16_t)(p[0] | (p[1] << 8))));
+  uint32_t qh;
+  memcpy(&qh, p + 2, sizeof(qh));
+#pragma unroll
+  for (int j = 0; j < 16; j++) {
+    const uint8_t q = p[6 + j];
+    const int lo = (q & 15) | (((qh >> j) & 1) << 4);
+    const int hi = (q >> 4) | (((qh >> (j + 16)) & 1) << 4);
+    dst[b * 32 + j] = (lo - 16) * d;
+    dst[b * 32 + j + 16] = (hi - 16) * d;
+  }
+}
+
 // --- argmax over n floats -> writes int id
 __global__ void k_argmax(const float* __restrict__ x, int n, int* __restrict__ out) {
   __shared__ float bv[1024];

@@ -385,6 +385,9 @@ bool port_free(int port) {
     if (s == INVALID_SOCKET) return true;
 #else
     if (s < 0) return true;
+    // Match the Linux listener's bind semantics after a recently closed connection.
+    int reuse = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
 #endif
     sockaddr_in addr{};
     addr.sin_family = AF_INET;

@@ -3138,6 +3138,100 @@ int main() {
     TCK(hipHostFree(hb));
   }
 
+  // Q5_0 PLE: build the packed rows from known codes and compare both CPU
+  // decode and the kernel reading production-style mapped staging bitwise.
+  {
+    const size_t rows = 17 * 16, blocks = rows * 5, n = rows * 160;
+    const uint16_t scales[] = {0x3c00, 0xbc00, 0x3400, 0x0001, 0x8000};
+    const float values[] = {1.f, -1.f, .25f, 0x1p-24f, -0.f};
+    uint8_t *host = nullptr, *device = nullptr;
+    TCK(hipHostMalloc((void**)&host, blocks * 22, hipHostMallocDefault));
+    TCK(hipHostGetDevicePointer((void**)&device, host, 0));
+    std::vector<float> expected(n), cpu(n);
+    for (size_t b = 0; b < blocks; ++b) {
+      uint8_t* p = host + b * 22;
+      memcpy(p, &scales[b % 5], 2);
+      uint32_t high = 0;
+      for (unsigned j = 0; j < 16; ++j) {
+        const unsigned lo = (b + j * 3) % 32, hi = (b * 3 + j * 5) % 32;
+        high |= (lo >> 4) << j;
+        high |= (hi >> 4) << (j + 16);
+        p[6 + j] = (uint8_t)((lo & 15) | ((hi & 15) << 4));
+        expected[b * 32 + j] = ((int)lo - 16) * values[b % 5];
+        expected[b * 32 + j + 16] = ((int)hi - 16) * values[b % 5];
+      }
+      memcpy(p + 2, &high, 4);
+    }
+    for (size_t row = 0; row < rows; ++row)
+      gguf::dequant_row(gguf::Q5_0, host + row * 110, cpu.data() + row * 160, 160);
+    float* out = dalloc(n);
+    k_ple_q50_dequant<<<(unsigned)((blocks + 255) / 256), 256>>>(device, out, blocks);
+    auto gpu = dget(out, n);
+    const bool ok = !memcmp(cpu.data(), expected.data(), n * sizeof(float)) &&
+                    !memcmp(gpu.data(), expected.data(), n * sizeof(float));
+    check("ple_q50_mapped_bits", ok ? 0 : 1, 0);
+    TCK(hipFree(out));
+    TCK(hipHostFree(host));
+  }
+
+  // Q5_0 down projection: check GEMV against a scalar dot product and WMMA
+  // against both that reference and an equivalent packed Q5_1 matrix on GPU.
+  {
+    constexpr int M = 128, K = 64, P = 7, rb = K / 32 * 22;
+    std::vector<uint8_t> weights(M * rb);
+    std::vector<uint8_t> equivalent(M * (K / 32) * 24);
+    for (size_t b = 0; b < weights.size() / 22; ++b) {
+      uint8_t* p = weights.data() + b * 22;
+      const uint16_t scale = b % 2 ? 0xb800 : 0x3400;
+      memcpy(p, &scale, 2);
+      for (int j = 2; j < 22; ++j) p[j] = (uint8_t)(b * 71 + j * 29);
+      uint8_t* q51 = equivalent.data() + b * 24;
+      const uint16_t bias = b % 2 ? 0x4800 : 0xc400;  // -16 * scale
+      memcpy(q51, &scale, 2); memcpy(q51 + 2, &bias, 2);
+      memcpy(q51 + 4, p + 2, 20);
+    }
+    std::vector<float> x(P * K), ref(P * M);
+    std::vector<__half> xh(P * K);
+    for (int i = 0; i < P * K; ++i) {
+      x[i] = (float)((i * 3) % 7 - 3);
+      xh[i] = __float2half(x[i]);
+    }
+    for (int row = 0; row < M; ++row) {
+      float w[K];
+      gguf::dequant_row(gguf::Q5_0, weights.data() + row * rb, w, K);
+      for (int p = 0; p < P; ++p)
+        for (int j = 0; j < K; ++j) ref[p * M + row] += w[j] * x[p * K + j];
+    }
+    auto* dw = dup(weights); auto* dx = dup(x); auto* dxh = dup(xh);
+    auto* ids = dup(std::vector<int>(P, 0)); auto* mix = dup(std::vector<float>(P, 1.f));
+    auto* tiles = dup(std::vector<MoeTile>{{0, 0, P}});
+    auto* count = dup(std::vector<int>{1});
+    auto* out = dalloc(ref.size());
+    moegg::with_dn_type(moegg::kQ50, [&](auto type) {
+      constexpr int T = decltype(type)::value;
+      k_moe_gg_gemv_dn<T, 8, 1><<<(P * M + 31) / 32, 256>>>(dw, dx, ids, mix, out, M, K, 1, P);
+    });
+    bool gemv_ok = moegg::gemv_dn_ok(moegg::kQ50) && dget(out, ref.size()) == ref;
+    TCK(hipMemset(out, 0xff, ref.size() * sizeof(float)));
+    bool wmma_ok = gguf_moe::moe_ggx_down(moegg::kQ50, dw, dxh, tiles, count, 1, out, M, K, 0);
+    auto q50 = dget(out, ref.size());
+    auto* dq51 = dup(equivalent);
+    TCK(hipMemset(out, 0xff, ref.size() * sizeof(float)));
+    wmma_ok &= gguf_moe::moe_ggx_down(moegg::kQ51, dq51, dxh, tiles, count, 1, out, M, K, 0);
+    auto q51 = dget(out, ref.size());
+    double error = 0, peak = 1;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      error = std::max(error, std::fabs((double)q50[i] - ref[i]));
+      peak = std::max(peak, std::fabs((double)ref[i]));
+    }
+    check("moe_q50_down_gemv", gemv_ok ? 0 : 1, 0);
+    check("moe_q50_down_wmma_vs_cpu", error / peak, K * std::numeric_limits<float>::epsilon());
+    check("moe_q50_down_wmma_vs_q51", wmma_ok && !memcmp(q50.data(), q51.data(), ref.size() * sizeof(float)) ? 0 : 1, 0);
+    TCK(hipFree(dq51));
+    for (void* p : {(void*)dw, (void*)dx, (void*)dxh, (void*)ids, (void*)mix,
+                    (void*)tiles, (void*)count, (void*)out}) TCK(hipFree(p));
+  }
+
   // ---- 17. index select: radix-select vs sort-based, byte-identical ----
   {
     int fails17 = 0;
