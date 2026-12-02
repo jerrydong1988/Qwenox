@@ -1,5 +1,4 @@
-// gguf_dequant_ref_check.cpp — bit-exact check of gguf::dequant_row (IQ3_S, Q6_K)
-// against llama.cpp ggml-quants.c reference functions copied verbatim below
+// Bit-exact GGUF row checks. The IQ3_S and Q6_K references are copied from ggml-quants.c
 // (llama.cpp commit 85c5522, MIT License, Copyright (c) 2023-2026 The ggml authors).
 // Build: g++ -O1 -std=c++17 -I src tools/gguf_dequant_ref_check.cpp -o /tmp/gdrc && /tmp/gdrc
 #include <cstdint>
@@ -8,6 +7,7 @@
 #include <cmath>
 #include <cassert>
 #include <random>
+#include <vector>
 #include "gguf.h"
 #define QK_K 256
 #define GGML_RESTRICT
@@ -99,6 +99,31 @@ void dequantize_row_q6_K(const block_q6_K * GGML_RESTRICT x, float * GGML_RESTRI
         }
     }
 }
+// Reference hashes of float32 bits from llama.cpp 9a278b02b, ggml-quants.c.
+// Exercise sign codes, independent IQ2_S half-block scales, half-aligned
+// blocks, and positive/negative zero and subnormal scales.
+static bool check_expert_rows(gguf::Type type, unsigned elements, unsigned bytes, uint64_t expected) {
+  constexpr unsigned blocks = 1024;
+  if (gguf::row_bytes(type, blocks * elements) != blocks * bytes) return false;
+  std::mt19937 rng(42 + type);
+  std::vector<uint8_t> packed(2 + blocks * bytes);
+  uint8_t* data = packed.data() + 2;
+  for (unsigned i = 0; i < blocks * bytes; ++i) data[i] = static_cast<uint8_t>(rng());
+  constexpr uint16_t scales[] = {0, 0x8000, 1, 0x8002, 0x03ff, 0x0400, 0x2955, 0xbc01};
+  for (unsigned b = 0; b < blocks; ++b) std::memcpy(data + b * bytes, &scales[b % 8], 2);
+  std::vector<float> out(blocks * elements);
+  gguf::dequant_row(type, data, out.data(), out.size());
+  uint64_t hash = UINT64_C(14695981039346656037);
+  for (float value : out) {
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    hash = (hash ^ bits) * UINT64_C(1099511628211);
+  }
+  printf("%s: %zu elements, ggml reference -> %s\n", gguf::type_name(type), out.size(),
+         hash == expected ? "PASS" : "FAIL");
+  return hash == expected;
+}
+
 int main() {
   int failures = 0;
   std::mt19937 rng(1);
@@ -119,5 +144,8 @@ int main() {
     failures += bad != 0;
     printf("%s: %zu elems, mismatches %ld, max|y| %.4g -> %s\n", t ? "Q6_K" : "IQ3_S", a.size(), bad, mx, bad ? "FAIL" : "PASS");
   }
+  failures += !check_expert_rows(gguf::IQ3_XXS, 256, 98, UINT64_C(0x7af3bcde3052b635));
+  failures += !check_expert_rows(gguf::IQ2_S,   256, 82, UINT64_C(0x2b0befb75e547ddd));
+  failures += !check_expert_rows(gguf::Q2_0,     64, 18, UINT64_C(0xb893716fefcf4325));
   return failures ? 1 : 0;
 }

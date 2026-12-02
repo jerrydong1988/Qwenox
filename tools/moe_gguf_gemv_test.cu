@@ -50,6 +50,13 @@ int main(int argc, char** argv) {
     return 2;
   }
   std::string path = argv[1];
+  // A 96-element Q2_0 down row would end halfway through a 64-value block.
+  // Reject before enqueueing any work or reading expert buffers.
+  if (moe_gg_gemv(gguf::IQ2_S, gguf::Q2_0, nullptr, nullptr, nullptr, nullptr, nullptr,
+                  nullptr, nullptr, nullptr, 1, 256, 96, 16, 0)) {
+    fprintf(stderr, "accepted a partial Q2_0 down block\n");
+    return 1;
+  }
   int layer = 0, P = 1, iters = 200, topk = 10, IDS = 16;
   unsigned seed = 1;
   double tol = 1e-4, share = 0.0;
