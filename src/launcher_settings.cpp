@@ -50,6 +50,7 @@
 #include "engine_net.h"
 #include "service_conf.h"
 #include "launcher_capacity.h"
+#include "qwen4_runtime_paths.h"
 #include "api_key.h"
 #include "version.h"
 #include "launcher_static_gen.inc"  // 生成物：build 脚本由 src/launcher_static/ 生成
@@ -1554,6 +1555,8 @@ void handle_config_get(const http::Request& q, http::Response* r, http::Stream*)
                          {"pool", p.pool}, {"required_pool", p.required},
                          {"automatic", p.automatic}, {"error", p.error}};
         j["memory"] = memory_for(g_conf,config_wv);
+        if (j["memory"].value("backend", std::string()) == qwen4_35b::backend)
+            j["capacity"]["backend"] = qwen4_35b::backend;
     }
     // 端口与编译产物预检
     json ports;
@@ -1565,10 +1568,12 @@ void handle_config_get(const http::Request& q, http::Response* r, http::Stream*)
     j["ports"] = std::move(ports);
     json bins;
 #ifdef _WIN32
-    bins["api"] = file_exists("build\\qwenox-win.exe");
-    bins["engine"] = file_exists("build\\qwenox-engine-win.exe");
-    bins["kernel_db"] = dir_exists("build\\rocblas\\library") &&
-                        dir_exists("build\\hipblaslt\\library");
+    const bool q4 = j["memory"].value("backend", std::string()) == qwen4_35b::backend;
+    const std::string runtime = q4 ? qwen4_35b::directory : "build";
+    bins["api"] = file_exists(runtime + "/" + (q4 ? qwen4_35b::api : "qwenox-win.exe"));
+    bins["engine"] = file_exists(runtime + "/" + (q4 ? qwen4_35b::engine : "qwenox-engine-win.exe"));
+    bins["kernel_db"] = dir_exists(runtime + "/rocblas/library") &&
+                        dir_exists(runtime + "/hipblaslt/library");
 #else
     bins["api"] = file_exists("build/qwenox-api");
     bins["engine"] = file_exists("build/qwenox-engine");

@@ -5,6 +5,7 @@
 #include "launcher_flash_memory.h"
 #include "hgn.h"
 #include "gguf_map.h"
+#include "qwen4_35b.h"
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -76,7 +77,7 @@ inline Metadata metadata(const svcconf::Conf& c,bool gguf,bool q27,const Env& en
   std::lock_guard<std::mutex> lock(mutex);
   auto path=[&](const char* k){return svcconf::cfg_optional(c,k,"");};
   std::string identity=(gguf?"gguf:":q27?"q27:":"hgn:");
-  for(const char* k:{"MODEL_FILE","NGRAM_FILE","OVERLAY_FILE","MTP_FILE","GGUF_FILE","GGUF_MTP_FILE"})identity+=file_id(path(k))+";";
+  for(const char* k:{"MODEL_FILE","NGRAM_FILE","OVERLAY_FILE","MTP_FILE","GGUF_FILE","GGUF_MTP_FILE","GGUF_VISION_FILE"})identity+=file_id(path(k))+";";
   // Include every shard; changing a non-first shard invalidates the cache.
   if(gguf){std::string first=path("GGUF_FILE");auto pos=first.rfind("-of-");if(pos!=std::string::npos&&pos>=5){int n=atoi(first.substr(pos+4,5).c_str());if(n<1||n>1024)throw std::runtime_error("Invalid GGUF shard count");for(int i=1;i<=n;++i){char suffix[40];snprintf(suffix,sizeof suffix,"%05d-of-%05d.gguf",i,n);identity+=file_id(first.substr(0,pos-5)+suffix);}}}
   for(const auto& item:env)identity+=item.first+"="+item.second+";";
@@ -92,6 +93,16 @@ inline Metadata metadata(const svcconf::Conf& c,bool gguf,bool q27,const Env& en
     if(env.count("GDEC_GGUF_DENSE_FILTER"))throw std::runtime_error("Memory estimation does not support filtered GGUF tensors");
     base=std::make_unique<gguf::File>();base->open(path("GGUF_FILE"));
     auto sidecar=path("GGUF_MTP_FILE");if(!sidecar.empty()){draft=std::make_unique<gguf::File>();draft->open(sidecar);}
+    if(qwen4_35b::matches(*base)){
+#ifdef _WIN32
+      m.backend=qwen4_35b::backend;m.mtp=bool(draft);
+      m.weights=qwen4_35b::weights(*base,draft.get(),path("GGUF_VISION_FILE"));
+      if(cache.size()>=12)cache.clear();
+      cache[identity]=m;return m;
+#else
+      throw std::runtime_error("This launcher requires the Windows Qwen4-35B companion runtime");
+#endif
+    }
     ck=std::make_unique<hgn::Checkpoint>();gguf_map::g_metadata_only=true;gguf_map::g_native_dense=value("GDEC_GGUF_NATIVE","1")!="0";
     gguf_map::build(*ck,*base,draft.get());
     gguf_map::add_ple_table(*ck,*base);
@@ -147,9 +158,18 @@ inline Plan evaluate(const svcconf::Conf& c,const std::string& wv,Device hardwar
     if(!std::isfinite(cap)||cap<1||cap>4096||!std::isfinite(slack)||slack<0||slack>64)throw std::runtime_error("Invalid device memory budget");
     out.budget=uint64_t(cap*GiB);
     if(hardware.dedicated)out.budget=std::min(out.budget,hardware.dedicated);
-    const auto model=metadata(c,gguf,policy.dense27,env);out.weights=model.weights;
+    const auto model=metadata(c,gguf,policy.dense27,env);out.weights=model.weights;out.backend=model.backend;
     const uint64_t rows=policy.paged?((policy.pool+255)/256+1)*256:policy.context;
-    if(policy.dense27){
+    if(model.backend==qwen4_35b::backend){
+      if(policy.context>qwen4_35b::native_context)throw std::runtime_error("Qwen4-35B context exceeds its native 1M limit");
+      const auto work=qwen4_35b::working_memory(int(policy.context),int(policy.parallel),policy.paged,int(policy.pool),
+          integer("GDEC_PREFILL_CHUNK",0),integer("GDEC_CONC_PREFILL_CHUNK",0),model.mtp,
+          !svcconf::cfg_optional(c,"GGUF_VISION_FILE","").empty());
+      out.kv_precision="BF16 + BTV";out.kv=work.kv;out.workspace=work.workspace;
+      const uint64_t total=model.weights+work.kv+work.workspace;
+      out.reserve=std::min<uint64_t>(uint64_t(slack*GiB),total<out.budget?out.budget-total:0);
+      out.required=total+out.reserve;
+    }else if(policy.dense27){
       const bool df=integer("GDEC_QWEN27_DFLASH",0)==1,mtp=!df&&integer("GDEC_QWEN27_MTP",0)==1;
       const uint64_t planes=16+(df?5:mtp?1:0),padded=policy.paged?((policy.pool+255)/256+policy.parallel)*256:policy.context;
       out.kv_precision="FP32";out.kv=planes*padded*1024*4*2;

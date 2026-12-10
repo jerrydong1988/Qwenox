@@ -3,6 +3,7 @@
 #
 # 用法:
 #   bash build_win.sh            # 全部产物：引擎、benchmark、API、启动器
+#   bash build_win.sh qwen4-api  # 35B GGUF API and model-provided chat template
 #   bash build_win.sh bench      # 性能测试工具 → build/qwenox-bench.exe
 #   bash build_win.sh api        # OpenAI HTTP 前端 → build/qwenox-win.exe
 #   bash build_win.sh launcher   # 免脚本启动器 → ./start_win.exe（双击即用，托盘程序）
@@ -44,12 +45,12 @@ export HIP_PATH="$TR_WIN"
 unset ROCM_PATH HIP_PATH_64 HIP_PATH_71 HIP_PATH_72
 GPU_ARCH="${GPU_ARCH:-gfx1151}"
 TARGET="${1:-all}"
-[[ "$TARGET" == all || "$TARGET" == engine || "$TARGET" == bench || "$TARGET" == api || "$TARGET" == launcher || "$TARGET" == web-launcher || "$TARGET" == eng-cli || "$TARGET" == test || "$TARGET" == v2-test || "$TARGET" == v006-test || "$TARGET" == webp-test || "$TARGET" == qwen27-test || "$TARGET" == snap-cuts-test || "$TARGET" == literal-test ]] || { sed -n '2,12p' "$0" >&2; exit 2; }
+[[ "$TARGET" == all || "$TARGET" == engine || "$TARGET" == bench || "$TARGET" == api || "$TARGET" == qwen4-api || "$TARGET" == launcher || "$TARGET" == web-launcher || "$TARGET" == eng-cli || "$TARGET" == test || "$TARGET" == v2-test || "$TARGET" == v006-test || "$TARGET" == webp-test || "$TARGET" == qwen27-test || "$TARGET" == snap-cuts-test || "$TARGET" == literal-test ]] || { sed -n '2,12p' "$0" >&2; exit 2; }
 
 # Host-only targets still use TheRock clang, but need neither HIP nor GPU
 # runtime/database staging. Preserve the existing GPU toolchain for other targets.
 NEED_HIP=1
-[[ "$TARGET" == api || "$TARGET" == launcher || "$TARGET" == web-launcher || "$TARGET" == eng-cli || "$TARGET" == webp-test || "$TARGET" == qwen27-test || "$TARGET" == snap-cuts-test || "$TARGET" == literal-test ]] && NEED_HIP=0
+[[ "$TARGET" == api || "$TARGET" == qwen4-api || "$TARGET" == launcher || "$TARGET" == web-launcher || "$TARGET" == eng-cli || "$TARGET" == webp-test || "$TARGET" == qwen27-test || "$TARGET" == snap-cuts-test || "$TARGET" == literal-test ]] && NEED_HIP=0
 [[ "$NEED_HIP" == 0 || -x "$HIPCC" ]] || { echo "找不到 TheRock hipcc: $HIPCC（设 THEROCK=...）" >&2; exit 1; }
 mkdir -p build
 for d in msvcp140.dll vcruntime140.dll vcruntime140_1.dll; do
@@ -117,13 +118,20 @@ build_bench() {
 
 build_api() {
     local out="${QWENOX_API_OUT:-${GDEC_API_OUT:-build/qwenox-win.exe}}"
+    local extra=()
+    if [[ "${1:-}" == qwen4 ]]; then
+        out="${QWENOX_QWEN4_API_OUT:-build/qwenox-api-35b-win.exe}"
+        mkdir -p "$(dirname "$out")"
+        extra=(-DQWENOX_QWEN4_API -Ithird_party/llama/common src/api/jinja_template.cpp
+               third_party/llama/common/unicode.cpp third_party/llama/common/jinja/{lexer,parser,runtime,string,value}.cpp)
+    fi
     # OpenAI HTTP 前端：纯主机 C++，用 TheRock 自带 clang++（不拖 HIP 依赖）。
     # PNG/JPEG 使用 stb_image，WebP 使用固定版本静态解码库；均无新增 DLL。
     CXX="$TR/lib/llvm/bin/clang++.exe"
     [[ -x "$CXX" ]] || { echo "找不到 TheRock clang++: $CXX" >&2; exit 1; }
     build_webp
     echo "[编译] $out"
-    "$CXX" -O2 -std=c++17 -D_CRT_SECURE_NO_WARNINGS -Isrc/api -Ithird_party -I"$TR/include" "${WEBP_FLAGS[@]}" \
+    "$CXX" -O2 -std=c++17 -D_CRT_SECURE_NO_WARNINGS -Isrc/api -Ithird_party -I"$TR/include" "${WEBP_FLAGS[@]}" "${extra[@]}" \
       src/api/http.cpp src/api/engine_client.cpp src/api/tokenizer.cpp \
       src/api/chat_template.cpp src/api/json_py.cpp src/api/toolparse.cpp \
       src/api/vision.cpp src/api/reqstat.cpp src/api/reqstat_read.cpp \
@@ -280,6 +288,7 @@ case "$TARGET" in
   engine) build_engine ;;
   bench) build_bench ;;
   api) build_api ;;
+  qwen4-api) build_api qwen4 ;;
   launcher) build_launcher ;;
   web-launcher) build_web_launcher ;;
   eng-cli) build_eng_cli ;;

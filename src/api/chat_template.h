@@ -71,6 +71,14 @@ struct Options {
     const json* enable_thinking = nullptr;
     const json* preserve_thinking = nullptr;
     const json* add_vision_id = nullptr;
+#ifdef QWENOX_QWEN4_API
+    const std::string* jinja_source = nullptr;
+    const json* preserve_reasoning = nullptr;
+    const json* auto_disable_thinking_with_tools = nullptr;
+    const json* tool_call_format = nullptr;
+    const json* max_tool_arg_chars = nullptr;
+    const json* max_tool_response_chars = nullptr;
+#endif
 };
 
 struct RenderResult {

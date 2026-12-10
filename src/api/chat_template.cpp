@@ -1,5 +1,8 @@
 // chat_template.cpp — see chat_template.h for the semantics notes.
 #include "chat_template.h"
+#ifdef QWENOX_QWEN4_API
+#include "jinja_template.h"
+#endif
 
 #include <algorithm>
 #include <cstdint>
@@ -571,6 +574,9 @@ class Renderer {
 }  // namespace
 
 RenderResult render_chat_template(const json* messages, const Options& opts) {
+#ifdef QWENOX_QWEN4_API
+    if (opts.jinja_source) return render_jinja_chat_template(*opts.jinja_source, messages, opts);
+#endif
     RenderResult result;
     try {
         Renderer renderer(opts);

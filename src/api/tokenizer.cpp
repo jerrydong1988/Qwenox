@@ -469,6 +469,11 @@ bool Tokenizer::load_gguf(const std::string& path, std::string* err) {
     }
     j["model"]["vocab"] = std::move(vocab);
     j["added_tokens"] = std::move(added);
+#ifdef QWENOX_QWEN4_API
+    const auto tpl = kv.find("tokenizer.chat_template");
+    if (tpl != kv.end() && !tpl->second.is_array && tpl->second.type == 8)
+        gguf_template_ = tpl->second.s;
+#endif
     return from_json_text(j.dump(), path + " (GGUF metadata)", err);
 }
 

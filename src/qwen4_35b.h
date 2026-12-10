@@ -1,0 +1,83 @@
+// Windows companion runtime for the official Qwen4-35B-A3B GGUF geometry.
+// The memory terms follow the BF16 layout of Qwenox v0.1.8's launcher.
+#pragma once
+
+#include "gguf.h"
+#include "qwen4_runtime_paths.h"
+#include <algorithm>
+#include <cstdint>
+#include <filesystem>
+#include <stdexcept>
+#include <string>
+
+namespace qwen4_35b {
+inline constexpr int native_context = 1048576;
+inline constexpr uint64_t MiB = 1024 * 1024;
+
+inline bool matches(const gguf::File& f) {
+    return f.arch() == "qwen4exp" && f.kv_i("qwen4exp.embedding_length", 0) == 2048 &&
+           f.kv_i("qwen4exp.expert_count", 0) == 256 && f.kv_i("qwen4exp.expert_used_count", 0) == 8 &&
+           f.kv_i("qwen4exp.expert_feed_forward_length", 0) == 512;
+}
+
+inline uint64_t resident(const gguf::File& f) {
+    uint64_t total = 0;
+    for (const auto& entry : f.tensors()) {
+        // The PLE table is accessed through the mapped file, including on split weights.
+        if (entry.first != "per_layer_token_embd.weight")
+            total += (entry.second.nbytes + 255) & ~uint64_t(255);
+    }
+    return total;
+}
+
+inline uint64_t weights(const gguf::File& base, const gguf::File* draft, const std::string& vision) {
+    const auto layers = base.kv_i("qwen4exp.block_count", 0);
+    const auto& embedding = base.at("token_embd.weight");
+    if ((layers != 40 && layers != 41) || embedding.ne[0] != 2048 || embedding.ne[1] != 248320 ||
+        base.at("per_layer_token_embd.weight").ne[0] != 128)
+        throw std::runtime_error("Unsupported Qwen4-35B trunk or PLE geometry");
+    const auto& gate = base.at("blk.39.ffn_gate_exps.weight");
+    if (gate.ne[0] != 2048 || gate.ne[1] != 512 || gate.ne[2] != 256)
+        throw std::runtime_error("Unsupported Qwen4-35B routed expert geometry");
+    uint64_t size = resident(base) + 205 * MiB;
+    if (draft) {
+        if (!matches(*draft) || draft->at("blk.40.nextn.eh_proj.weight").ne[0] != 4096 ||
+            draft->at("blk.40.ffn_gate_exps.weight").ne[2] != 256)
+            throw std::runtime_error("Incompatible Qwen4-35B MTP sidecar");
+        size += resident(*draft) + 300 * MiB;
+    }
+    if (!vision.empty()) {
+        gguf::File tower(vision);
+        if (tower.arch() != "clip" || tower.kv_i("clip.vision.projection_dim", 0) != 2048)
+            throw std::runtime_error("Qwen4-35B requires a 2048-dimensional vision projector");
+        size += resident(tower);
+    }
+    return size;
+}
+
+struct WorkingMemory { uint64_t kv, workspace; };
+
+inline WorkingMemory working_memory(int context, int slots, bool paged, int pool,
+                                    int chunk, int concurrent_chunk, bool mtp, bool vision) {
+    const uint64_t pages = (uint64_t(pool) + 255) / 256;
+    const uint64_t rows = paged ? (pages + 1) * 256 : uint64_t(context);
+    const uint64_t blocks = (uint64_t(context) + 3) / 4;
+    const uint64_t index_rows = paged ? (pages + 1) * 64 : blocks;
+    // 10 QSA layers, K/V plus transposed V, and separate MTP K/V. BF16, width 512.
+    uint64_t kv = 10 * rows * 3 * 512 * 2 + (mtp ? rows * 2 * 512 * 2 : 0);
+    kv += (10 + unsigned(mtp)) * index_rows * 132;
+    int batch = std::min(context, chunk > 0 ? chunk : 8192);
+    if (slots > 1 && concurrent_chunk > 0) batch = std::min(batch, concurrent_chunk);
+    const uint64_t bp = uint64_t(batch);
+    uint64_t work = uint64_t(std::min(context, 256)) * 4 * blocks * 4 + bp * 512 * 4;
+    work += (bp / 4 + 1) * 2052 * 6;
+    // FP32/BF16 prefill activations, router and top-8 MoE tiles, and MTP taps.
+    work += bp * (10*8192*4 + 6*2048*4 + 256*4 + 2*4096*4 + 2*32*4 +
+                  8192*4 + 2*4096*4 + 3*512*4 + 532 + 8*2048*2 + 8*512*4 +
+                  (8192 + 2*4096 + 8192)*2 + 8*28 + (mtp ? 3*8192*4 : 0));
+    work += uint64_t(2)*30*32*128*128*4*slots + uint64_t(248320)*4*65;
+    work += (8+192+520+800)*MiB;
+    if (vision) work += 1536*MiB;
+    return {kv,work};
+}
+}  // namespace qwen4_35b

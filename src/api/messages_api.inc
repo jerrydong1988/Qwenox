@@ -330,6 +330,7 @@ void prepare_messages_request(const http::Request& q, http::Response* r, Message
     if (p->tool_setup.choice.forced() && !p->prefill.empty())
         http::fail(400, "an assistant prefill cannot be combined with a forced tool_choice");
     chat_template::Options& opts = p->opts;
+    opts = model_chat_options(body);
     if (p->tool_setup.enabled()) opts.tools = &p->tool_setup.tools;
     static const json kTrue = true;
     opts.add_generation_prompt = &kTrue;

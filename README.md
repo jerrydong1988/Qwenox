@@ -4,6 +4,8 @@
 
 *English: [README_EN.md](README_EN.md)*
 
+Windows 启动器还可运行 Qwen4-35B-A3B GGUF。四种已验证量化、配套运行库和构建方式见 [35B 使用说明](docs/QWEN4_35B_WINDOWS.md)。
+
 这是 [Qwenox 上游实验项目](https://github.com/IIIIIllllIIIIIlllll/Qwenox)
 的研究 Fork，历史开发分支为 `codex/qwen38-27b`；当前实用主线为
 `codex/hybrid-mainline`。面向 **Windows 11 /

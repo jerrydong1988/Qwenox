@@ -1,0 +1,156 @@
+{
+  "date": "2026-12-10",
+  "platform": "Windows / Radeon 8060S gfx1151",
+  "flash_source": "67b5c8045f1e59b84f108d43a8b4426e9e25d26b",
+  "flash_engine": {
+    "rebuilt_sha256": "d15c9628e90e3c1bc3af760b4223133b00e6c06571a29109c722beebc649bc48",
+    "qualification_sha256": "20c3508b21d6020275c076efc154263b628dcf8eea81ddb0a0c47266380a8a0b",
+    "staged_sha256": "d15c9628e90e3c1bc3af760b4223133b00e6c06571a29109c722beebc649bc48",
+    "exact_qualified_bytes": false,
+    "new_pe_timestamp": 1796898299,
+    "matching_timestamp": null
+  },
+  "qwen4_upstream": {
+    "release": "v0.1.8",
+    "upstream_commit": "1b08e02ebe85a217599e4405bf3a7afca2e8884b",
+    "archive_sha256": "4b90b4e546c25d40a2dccd3ba9c14296bcfefdd5aae38936272967c3e6c33ee0",
+    "engine_sha256": "b0f8169a11741dcb735b6f3bf7074ce03f18bccb5c3d37936b1275a25fe2909f",
+    "api_sha256": "74a32b148d9da48208c3c92796bf1d28d86f7e13479d172ff5c94f1a3cb9b5cb"
+  },
+  "profile_count": 8,
+  "selected_model": "qwen3.8-flash-next-uncensored-q4_k_m",
+  "requests": [
+    {
+      "profile": "Flash HGN · 384K",
+      "model": "qwen3.8-flash-next",
+      "context": 393216,
+      "slots": 2,
+      "kv_pool": 786432,
+      "http_mode": "JSON",
+      "http_status": 200,
+      "answer": "42",
+      "finish_reason": "stop",
+      "prompt_tokens": 28,
+      "completion_tokens": 2,
+      "auth_required": true
+    },
+    {
+      "profile": "Flash-Next-Uncensored Q4_K_M",
+      "model": "qwen3.8-flash-next-uncensored-q4_k_m",
+      "context": 393216,
+      "slots": 2,
+      "kv_pool": 393216,
+      "http_mode": "SSE",
+      "http_status": 200,
+      "answer": "42",
+      "finish_reason": "stop",
+      "prompt_tokens": 28,
+      "completion_tokens": 2,
+      "auth_required": true
+    },
+    {
+      "profile": "Qwen4-35B-A3B · UD-Q4_K_XL",
+      "model": "qwen4-35b-a3b-ud-q4_k_xl",
+      "context": 262144,
+      "slots": 1,
+      "kv_pool": 262144,
+      "http_mode": "JSON",
+      "http_status": 200,
+      "answer": "42",
+      "finish_reason": "stop",
+      "prompt_tokens": 39,
+      "completion_tokens": 2,
+      "auth_required": true,
+      "shards": [
+        "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+        "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+      ],
+      "mtp": "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+      "vision": "mmproj-BF16.gguf",
+      "template_sha256": "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78",
+      "estimated_gib": 43.02,
+      "vision_projection_dim": 2048,
+      "mtp_head_loaded": true
+    },
+    {
+      "profile": "Qwen4-35B-A3B · UD-Q8_K_XL",
+      "model": "qwen4-35b-a3b-ud-q8_k_xl",
+      "context": 262144,
+      "slots": 1,
+      "kv_pool": 262144,
+      "http_mode": "JSON",
+      "http_status": 200,
+      "answer": "42",
+      "finish_reason": "stop",
+      "prompt_tokens": 39,
+      "completion_tokens": 2,
+      "auth_required": true,
+      "shards": [
+        "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf",
+        "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf"
+      ],
+      "mtp": "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+      "vision": "mmproj-BF16.gguf",
+      "template_sha256": "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78",
+      "estimated_gib": 57.74,
+      "vision_projection_dim": 2048,
+      "mtp_head_loaded": true
+    },
+    {
+      "profile": "Qwen4-35B-A3B Uncensored · Q4_K_M",
+      "model": "qwen4-35b-a3b-uncensored-q4_k_m",
+      "context": 262144,
+      "slots": 1,
+      "kv_pool": 262144,
+      "http_mode": "JSON",
+      "http_status": 200,
+      "answer": "42",
+      "finish_reason": "stop",
+      "prompt_tokens": 39,
+      "completion_tokens": 2,
+      "auth_required": true,
+      "shards": [
+        "Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf"
+      ],
+      "mtp": "mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf",
+      "vision": "mmproj-Qwen4-35B-A3B-Uncensored-BF16.gguf",
+      "template_sha256": "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f",
+      "estimated_gib": 39.75,
+      "vision_projection_dim": 2048,
+      "mtp_head_loaded": true
+    },
+    {
+      "profile": "Qwen4-35B-A3B Uncensored · Q8_0",
+      "model": "qwen4-35b-a3b-uncensored-q8_0",
+      "context": 262144,
+      "slots": 1,
+      "kv_pool": 262144,
+      "http_mode": "JSON",
+      "http_status": 200,
+      "answer": "42",
+      "finish_reason": "stop",
+      "prompt_tokens": 39,
+      "completion_tokens": 2,
+      "auth_required": true,
+      "shards": [
+        "Qwen4-35B-A3B-Uncensored-Q8_0.gguf"
+      ],
+      "mtp": "mtp-Qwen4-35B-A3B-Uncensored-Q8_0.gguf",
+      "vision": "mmproj-Qwen4-35B-A3B-Uncensored-BF16.gguf",
+      "template_sha256": "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f",
+      "estimated_gib": 55.07,
+      "vision_projection_dim": 2048,
+      "mtp_head_loaded": true
+    }
+  ],
+  "jinja_byte_comparisons": 108,
+  "jinja_differences": 0,
+  "offline_api_checks": [
+    "unauthenticated models and chat rejected",
+    "authorized model listing",
+    "CORS preflight",
+    "public health",
+    "Messages template token counting"
+  ],
+  "validation_scope": "One short text generation per installed model profile. Template parity used reference Jinja2 on the four Qwen4 GGUFs."
+}

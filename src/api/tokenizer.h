@@ -138,6 +138,9 @@ class Tokenizer {
     // so the text after one encodes independently of the text before it.
     bool is_added_token(int id) const { return added_special_.count(id) != 0; }
     int vocab_size() const { return static_cast<int>(id_to_token_.size()); }
+#ifdef QWENOX_QWEN4_API
+    const std::string& gguf_template() const { return gguf_template_; }
+#endif
     int eos_token_id() const { return eos_id_; }   // <|im_end|>
     int pad_token_id() const { return pad_id_; }   // <|endoftext|>
 
@@ -153,6 +156,9 @@ class Tokenizer {
                         std::string* err);
 
     std::unordered_map<std::string, int> vocab_;      // token str -> id
+#ifdef QWENOX_QWEN4_API
+    std::string gguf_template_;
+#endif
     std::vector<std::string> id_to_token_;            // id -> token str
     // Merge table: (left_id, right_id) -> (rank << 32) | merged_id.
     std::unordered_map<uint64_t, uint64_t> merges_;

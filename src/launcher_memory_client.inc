@@ -9,14 +9,14 @@ json memory_for(const svcconf::Conf& conf,const std::string& wv) {
     json values=json::object();
     for(const auto& kv:conf){const auto& k=kv.first;
         if(k.find("KEY")!=std::string::npos||k.rfind("GDEC_API_",0)==0)continue;
-        if(k=="MODEL_FILE"||k=="NGRAM_FILE"||k=="OVERLAY_FILE"||k=="MTP_FILE"||k=="GGUF_FILE"||k=="GGUF_MTP_FILE"||k=="MAX_CONTEXT"||k=="PARALLEL"||k=="KV_PAGED"||k=="KV_POOL_MODE"||k=="KV_POOL_TOKENS"||k=="PREFILL_CHUNK"||k.rfind("GDEC_",0)==0||k.rfind("SPEC_",0)==0||k.rfind("V2_",0)==0)values[k]=kv.second;
+        if(k=="MODEL_FILE"||k=="NGRAM_FILE"||k=="OVERLAY_FILE"||k=="MTP_FILE"||k=="GGUF_FILE"||k=="GGUF_MTP_FILE"||k=="GGUF_VISION_FILE"||k=="MAX_CONTEXT"||k=="PARALLEL"||k=="KV_PAGED"||k=="KV_POOL_MODE"||k=="KV_POOL_TOKENS"||k=="PREFILL_CHUNK"||k=="CONC_PREFILL_CHUNK"||k.rfind("GDEC_",0)==0||k.rfind("SPEC_",0)==0||k.rfind("V2_",0)==0)values[k]=kv.second;
     }
     const json request={{"weights_ver",wv},{"values",values}};std::string identity=request.dump();
     auto stamp=[&](const std::string& path){std::error_code ec;const auto p=std::filesystem::u8path(path);
         identity+=":"+path+":"+std::to_string(std::filesystem::file_size(p,ec));
         identity+=":"+std::to_string(std::filesystem::last_write_time(p,ec).time_since_epoch().count());};
     stamp(executable);
-    for(const char* k:{"MODEL_FILE","NGRAM_FILE","OVERLAY_FILE","MTP_FILE","GGUF_FILE","GGUF_MTP_FILE"}){
+    for(const char* k:{"MODEL_FILE","NGRAM_FILE","OVERLAY_FILE","MTP_FILE","GGUF_FILE","GGUF_MTP_FILE","GGUF_VISION_FILE"}){
         const auto path=svcconf::cfg_optional(conf,k,"");if(!path.empty())stamp(path);
         if(std::string(k)=="GGUF_FILE"){
             const auto pos=path.rfind("-of-");if(pos!=std::string::npos&&pos>=5){const int n=atoi(path.substr(pos+4,5).c_str());

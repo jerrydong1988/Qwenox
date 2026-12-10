@@ -1129,9 +1129,34 @@ bool stream_wants_usage(const json& body) {
     return bool_field(body["stream_options"], "include_usage", false);
 }
 
+chat_template::Options model_chat_options(const json& body) {
+    chat_template::Options opts;
+#ifdef QWENOX_QWEN4_API
+    opts.jinja_source = &g_tok.gguf_template();
+    require_optional_boolean(body, "preserve_reasoning");
+    require_optional_boolean(body, "auto_disable_thinking_with_tools");
+    if (body.contains("preserve_reasoning")) opts.preserve_reasoning = &body["preserve_reasoning"];
+    if (body.contains("auto_disable_thinking_with_tools")) opts.auto_disable_thinking_with_tools = &body["auto_disable_thinking_with_tools"];
+    if (body.contains("tool_call_format")) opts.tool_call_format = &body["tool_call_format"];
+    for (const char* key : {"max_tool_arg_chars", "max_tool_response_chars"}) {
+        if (body.contains(key) && (!body[key].is_number_integer() || body[key] < 0))
+            http::fail(400, std::string(key) + " must be a non-negative integer");
+    }
+    if (body.contains("max_tool_arg_chars")) opts.max_tool_arg_chars = &body["max_tool_arg_chars"];
+    if (body.contains("max_tool_response_chars")) opts.max_tool_response_chars = &body["max_tool_response_chars"];
+#else
+    (void)body;
+#endif
+    return opts;
+}
+
 const json* normalize_reasoning_effort(const json* value, json* storage) {
     if (value == nullptr || value->is_null()) return nullptr;
     if (!value->is_string()) http::fail(400, "reasoning_effort must be a string");
+#ifdef QWENOX_QWEN4_API
+    // The embedded template defines the valid effort names for this model.
+    return value;
+#else
     const std::string& effort = value->get_ref<const std::string&>();
     if (effort == "high" || effort == "max" || effort == "ultra") {
         *storage = "xhigh";
@@ -1142,6 +1167,7 @@ const json* normalize_reasoning_effort(const json* value, json* storage) {
         return storage;
     }
     return value;
+#endif
 }
 
 // ------------------------------------------------------- server overrides --
@@ -2342,7 +2368,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
         http::fail(400, normalize_error);
 
     ToolSetup tool_setup = parse_tool_setup(body);
-    chat_template::Options opts;
+    chat_template::Options opts = model_chat_options(body);
     if (tool_setup.enabled()) opts.tools = &tool_setup.tools;
     static const json kTrue = true;
     opts.add_generation_prompt = &kTrue;
@@ -2547,7 +2573,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
     require_optional_boolean(body, "preserve_thinking");
 
     ToolSetup tool_setup = parse_tool_setup(body);
-    chat_template::Options opts;
+    chat_template::Options opts = model_chat_options(body);
     static const json kTrue = true;
     opts.add_generation_prompt = &kTrue;
     if (tool_setup.enabled()) opts.tools = &tool_setup.tools;
@@ -3161,6 +3187,12 @@ int main(int argc, char** argv) {
         fprintf(stderr, "qwenox: tokenizer: %s\n", err.c_str());
         return 1;
     }
+#ifdef QWENOX_QWEN4_API
+    if (g_tok.gguf_template().empty()) {
+        fprintf(stderr, "Qwen4 API requires tokenizer.chat_template in the model GGUF\n");
+        return 1;
+    }
+#endif
     g_tcache.load_file();
     g_ckpt_ids = default_ckpt_tokens();
     g_ctl.set_timeouts(5.0, 5.0);

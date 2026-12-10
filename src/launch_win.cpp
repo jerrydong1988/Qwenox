@@ -49,6 +49,7 @@
 namespace {
 
 std::string g_root;
+bool g_qwen4_35b = false;  // Set from the selected GGUF's inspected geometry before spawning children.
 std::string g_stamp;                        // 本次启动的时间戳，日志文件名用
 HANDLE g_children[2] = {nullptr, nullptr};  // 0 = 引擎，1 = API
 HANDLE g_job = nullptr;
@@ -123,11 +124,13 @@ static bool engine_runtime_key(const std::string& name) {
 }
 
 std::string engine_executable() {
+    if (g_qwen4_35b) return std::string(qwen4_35b::directory) + "/" + qwen4_35b::engine;
     return file_exists("build\\qwenox-engine-win.exe")
         ? "build\\qwenox-engine-win.exe" : "build\\gdec-win.exe";
 }
 
 std::string api_executable() {
+    if (g_qwen4_35b) return std::string(qwen4_35b::directory) + "/" + qwen4_35b::api;
     return file_exists("build\\qwenox-win.exe")
         ? "build\\qwenox-win.exe" : "build\\gdec-api-win.exe";
 }
@@ -988,8 +991,6 @@ int main(int argc, char** argv) {
         fail("ENGINE_HOST 必须是 IPv4 地址");
     if (engine_port == api_port) fail("ENGINE_PORT 与 API_PORT 必须不同");
     if (parallel > 1 && !kv_paged) fail("PARALLEL>1 需要 KV_PAGED=1");
-    if (!file_exists(engine_executable())) fail("缺少 build\\qwenox-engine-win.exe");
-    if (!file_exists(api_executable())) fail("缺少 build\\qwenox-win.exe");
     if (!file_exists(model_file)) fail("找不到模型：" + model_file + "（修改 service.conf）");
     if (!file_exists(ngram_file))
         fail("找不到 n-gram 表：" + ngram_file + "（w4b 与 MODEL_FILE 相同，修改 service.conf）");
@@ -1005,8 +1006,6 @@ int main(int argc, char** argv) {
     }
     if (!gguf && !file_exists(tokenizer_dir + "\\tokenizer.json"))
         fail("找不到 tokenizer：" + tokenizer_dir);
-    if (!dir_exists("build\\rocblas\\library") || !dir_exists("build\\hipblaslt\\library"))
-        fail("缺少 rocBLAS/hipBLASLt kernel db（build\\*\\library）");
     if (!port_free(engine_port)) fail("端口 " + std::to_string(engine_port) + " 已被占用");
     if (!port_free(api_port)) fail("端口 " + std::to_string(api_port) + " 已被占用");
 
@@ -1139,16 +1138,51 @@ int main(int argc, char** argv) {
     svcconf::Conf memory_conf=g_conf;
     memory_conf["MODEL_FILE"]=model_file;memory_conf["NGRAM_FILE"]=ngram_file;
     memory_conf["MTP_FILE"]=mtp_file;memory_conf["OVERLAY_FILE"]=overlay_file;
-    if(gguf)memory_conf["GGUF_FILE"]=model_file;
+    if(gguf){
+        memory_conf["GGUF_FILE"]=model_file;
+        memory_conf["GGUF_MTP_FILE"]=cfg_optional("GGUF_MTP_FILE","");
+        memory_conf["GGUF_VISION_FILE"]=vision_file;
+    }
     memory_conf["MAX_CONTEXT"]=std::to_string(max_context);memory_conf["PARALLEL"]=std::to_string(parallel);
     memory_conf["KV_PAGED"]=std::to_string(kv_paged);memory_conf["KV_POOL_TOKENS"]=std::to_string(kv_pool_tokens);
     const auto memory_plan=launcher_memory::evaluate(memory_conf,gguf?"gguf":"v2");
     fflush(stdout); // fail() terminates through ExitProcess; keep --check evidence.
     if(!memory_plan.available||!memory_plan.allowed)fail(memory_plan.error);
+    g_qwen4_35b = memory_plan.backend == qwen4_35b::backend;
+    const std::string runtime = g_qwen4_35b ? qwen4_35b::directory : "build";
+    if (!file_exists(engine_executable())) fail("缺少推理引擎：" + engine_executable());
+    if (!file_exists(api_executable())) fail("缺少 API：" + api_executable());
+    if (!dir_exists(runtime + "/rocblas/library") || !dir_exists(runtime + "/hipblaslt/library"))
+        fail("缺少计算库：" + runtime);
     if(!memory_plan.within_arena_budget)fprintf(stderr,"Memory warning: %s\n",memory_plan.error.c_str());
     // Honor the physical device ceiling as well as the configured arena cap.
     const std::string admitted_cap=std::to_string(double(memory_plan.budget)/launcher_memory::GiB);
     SetEnvironmentVariableA("GDEC_ARENA_CAP_GB",admitted_cap.c_str());
+    if (g_qwen4_35b) {
+        // The versioned upstream engine uses QWENOX_*; the authenticated API
+        // and Flash engine retain the maintained GDEC_* contract.
+        for (const char* option : {"GGUF_MTP", "PREFILL_CHUNK", "CONC_PREFILL_CHUNK", "PARALLEL",
+                "KV_PAGED", "KV_POOL_TOKENS", "SPEC_GAMMA", "DRAFTER", "RCKPT_MAX", "KVSNAP",
+                "KVSNAP_MAX_GB", "ARENA_CAP_GB", "ARENA_SLACK_GB", "ROPE_FACTOR",
+                "ROPE_ORIGINAL_CTX", "ROPE_BETA_FAST", "ROPE_BETA_SLOW", "ROPE_ATTN_SCALE"}) {
+            const std::string source = std::string("GDEC_") + option;
+            const std::string target = std::string("QWENOX_") + option;
+            const DWORD count = GetEnvironmentVariableA(source.c_str(), nullptr, 0);
+            std::vector<char> value(count);
+            if (count > 1 && GetEnvironmentVariableA(source.c_str(), value.data(), count) != count - 1)
+                fail("无法读取引擎参数 " + source);
+            SetEnvironmentVariableA(target.c_str(), count > 1 ? value.data() : nullptr);
+        }
+        SetEnvironmentVariableA("QWENOX_NOSPEC", memory_conf["GGUF_MTP_FILE"].empty() ? "1" : nullptr);
+        SetEnvironmentVariableA("QWENOX_KV_TYPE", "bf16");
+        SetEnvironmentVariableA("QWENOX_MTP_KV_TYPE", "bf16");
+        std::string cache = cfg_optional("KVSNAP_DIR", "");
+        if (cache.empty()) cache = "data/kvsnap";
+        SetEnvironmentVariableA("QWENOX_KVSNAP_DIR", (cache + "/qwen4-35b-v018").c_str());
+        const std::string libs = g_root + "/" + runtime;
+        SetEnvironmentVariableA("ROCBLAS_TENSILE_LIBPATH", (libs + "/rocblas/library/gfx1151").c_str());
+        SetEnvironmentVariableA("HIPBLASLT_TENSILE_LIBPATH", (libs + "/hipblaslt/library/gfx1151").c_str());
+    }
     printf("Memory plan: %s, %s, need %s GiB / budget %s GiB (weights %s, KV %s, workspace %s, reserve %s)\n",
            memory_plan.backend.c_str(),memory_plan.kv_precision.c_str(),launcher_memory::gib(memory_plan.required).c_str(),
            launcher_memory::gib(memory_plan.budget).c_str(),launcher_memory::gib(memory_plan.weights).c_str(),
