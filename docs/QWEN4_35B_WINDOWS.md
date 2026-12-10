@@ -18,6 +18,8 @@
 
 35B API 使用自维护的鉴权、CORS、Chat Completions、Responses 和 Messages 接口，同一套 Jinja 解释器渲染两种权重的聊天模板。HGN HT4 方案将主权重、PLE 和草稿文件传给引擎，`TOKENIZER_DIR` 指向 HGN 权重旁的 `tokenizer/` 目录。API 从其中的 `tokenizer.json` 加载词表、合并规则及特殊标记，并读取同目录的 `chat_template.jinja`。GGUF 方案继续从主文件读取内嵌词表和 `tokenizer.chat_template`，已有的 HGN 方案也可显式指定兼容的 GGUF 作为分词器。外置 MTP 路径为空时关闭投机草稿。
 
+DeepSeek Harness 和 Zcode 的五个 35B 预设提供 `off`、`low`、`high`、`xhigh`，默认 `high`。DeepSeek Harness 按供应商设置默认值，35B 使用独立的 `Qwenox · Qwen4-35B` 分组（`qwenox-35b`），原 Qwenox 分组的四个旧模型沿用 `medium`。旧 35B 会话可在选择器中重选新组里的同名模型。Zcode 在原供应商内按模型保存档位。
+
 ## 构建和安装
 
 使用本分支的 Windows 构建环境编译启动器、内存探针和 35B API。然后将发布页上的 `qwenox-0.1.8-win64.zip` 交给安装工具。该工具校验完整 ZIP 的 SHA-256，并将所需程序、DLL、gfx1151 内核数据库和许可证安装到目标的 `build/qwen4-35b-v0.1.8/`。

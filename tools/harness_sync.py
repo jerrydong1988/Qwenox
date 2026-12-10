@@ -47,7 +47,12 @@ def budget(context, previous):
     if not isinstance(previous,int) or isinstance(previous,bool) or previous<=0:raise SyncError('Unknown output budget; configure the client first')
     return min(previous,max(1,context//4)) if previous>=context else previous
 def title(name,ctx):
-    return re.sub(r' · \d+[KM]$', ' · '+str(ctx//1024)+'K',name) if isinstance(name,str) else name
+    if not isinstance(name,str):return name
+    suffix=re.search(r' · (\d+)([KM])$',name)
+    if not suffix:return name
+    scale=1048576 if suffix[2]=='M' else 1024
+    if int(suffix[1])*scale==ctx:return name
+    return name[:suffix.start()]+' · '+str(ctx//1024)+'K'
 def rowchange(changes,path,before,after):
     if before!=after:changes.append({'field':path,'before':before,'after':after})
 def update(obj,key,value,changes,path=''):
@@ -63,6 +68,19 @@ def require_url(url,desired):
 def one(items):
     if len(items)!=1:raise SyncError('Model is missing or ambiguous in this client')
     return items[0]
+
+def deepseek_model(document, desired):
+    plugin=one([v for v in document if v.get('name')=='@deepseek-ai/dsh-llm-pi-ai' or v.get('id')=='llm-pi-ai'])
+    providers=plugin['config']['providers']
+    matches=[]
+    for group in ('gfx1151-engine','qwenox-35b'):
+        if group in providers:
+            provider=providers[group]
+            matches.extend((provider,m) for m in provider['models'] if m['id']==desired['model'])
+    provider,model=one(matches)
+    require_url(provider['baseURL'],desired)
+    return provider,model
+
 def check_desired(d):
     if not isinstance(d,dict) or not isinstance(d.get('model'),str) or not re.fullmatch(r'[A-Za-z0-9_.:/-]{1,128}',d['model']):raise SyncError('Invalid model ID')
     if type(d.get('context')) is not int or not 1024<=d['context']<=1048576:raise SyncError('Invalid context capacity')
@@ -78,7 +96,7 @@ def credential_value(d,key):
 def auth_targets(client,x,d):
     """Exact fields actually read by the installed clients; no broad secret search."""
     if client=='deepseek':
-        p=one([v for v in x if v.get('name')=='@deepseek-ai/dsh-llm-pi-ai' or v.get('id')=='llm-pi-ai'])['config']['providers']['gfx1151-engine'];require_url(p['baseURL'],d)
+        p,_=deepseek_model(x,d)
         headers=p.setdefault('headers',{});names=[k for k in headers if k.lower()=='authorization']
         if len(names)>1:raise SyncError('Ambiguous authorization headers')
         return [(headers,names[0] if names else 'Authorization','Bearer ','provider')]
@@ -137,9 +155,8 @@ def check_hermes_pool(home,d,provider=None):
 def edit_text(client,x,d):
     changes=[];mid=d['model'];ctx=d['context']
     if client=='deepseek':
-        entry=one([v for v in x if v.get('name')=='@deepseek-ai/dsh-llm-pi-ai' or v.get('id')=='llm-pi-ai'])
-        provider=entry['config']['providers']['gfx1151-engine'];require_url(provider['baseURL'],d)
-        model=one([m for m in provider['models'] if m['id']==mid]);model_budget(model,ctx,changes,'contextWindow','maxTokens')
+        _,model=deepseek_model(x,d)
+        model_budget(model,ctx,changes,'contextWindow','maxTokens')
         if 'name' in model:update(model,'name',title(model['name'],ctx),changes)
     elif client=='opencode':
         provider=x['providers']['gfx1151-engine'];require_url(provider['settings']['baseURL'],d);model=provider['models'][mid]
@@ -321,8 +338,8 @@ def restore(backup,client,home):
         original=parse(source);current=parse(target);mid=desired['model'];restore_auth(current,original)
         def select(document):
             if client=='deepseek':
-                p=one([v for v in document if v.get('name')=='@deepseek-ai/dsh-llm-pi-ai' or v.get('id')=='llm-pi-ai'])['config']['providers']['gfx1151-engine'];require_url(p['baseURL'],desired)
-                return [(one([m for m in p['models'] if m['id']==mid]),['contextWindow','maxTokens','name'])]
+                _,model=deepseek_model(document,desired)
+                return [(model,['contextWindow','maxTokens','name'])]
             if client=='opencode':
                 p=document['providers']['gfx1151-engine'];require_url(p['settings']['baseURL'],desired);m=p['models'][mid];return [(m['limit'],['context','output']),(m,['name'])]
             if client=='hermes':

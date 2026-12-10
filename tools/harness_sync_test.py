@@ -9,6 +9,7 @@ class SyncTests(unittest.TestCase):
     def test_one_million_token_launcher_context(self):
         params={'model': 'qwen4-35b-a3b-uncensored-hgn-ht4', 'context': 1048576, 'base_url': URL}
         h.check_desired(params)
+        self.assertEqual(h.title('Qwenox · 1M',1048576),'Qwenox · 1M')
         with self.assertRaises(h.SyncError):
             h.check_desired({**params, 'context': 1048577})
 
@@ -56,6 +57,32 @@ class SyncTests(unittest.TestCase):
             with h.database(self.home/h.FILES[key][1]) as db:self.assertEqual(db.execute('SELECT * FROM '+table).fetchall(),[(1,'preserve')])
         manifest=json.loads((Path(result['backup'])/'manifest.json').read_text());self.assertEqual(len(manifest['clients']),7)
         for c in manifest['clients']:self.assertEqual(h.digest((Path(result['backup'])/c['backup']).read_bytes()),c['sha256'])
+    def test_deepseek_dedicated_group_owns_model_and_credentials(self):
+        import io
+        from ruamel.yaml import YAML
+        yaml=YAML()
+        path=self.home/h.FILES['deepseek'][1]
+        doc=yaml.load(path.read_text(encoding='utf8'))
+        providers=doc[0]['config']['providers']
+        old=providers['gfx1151-engine']
+        mid='qwen4-35b-a3b-uncensored-hgn-ht4'
+        new=providers['qwenox-35b']=copy.deepcopy(old)
+        new['models'][0]['id']=mid
+        new['headers']['Authorization']='Bearer group-key'
+        old_copy=copy.deepcopy(old)
+        buf=io.StringIO();yaml.dump(doc,buf);path.write_text(buf.getvalue(),encoding='utf8')
+        self.desired.update(model=mid)
+        self.assertEqual(h.client_connections('deepseek',self.desired,self.home)[0][1]['Authorization'],'Bearer group-key')
+        result=h.apply(self.request(['deepseek']),self.home,self.root)
+        self.assertTrue(result['ok'])
+        saved=yaml.load(path.read_text(encoding='utf8'))[0]['config']['providers']
+        self.assertEqual(saved['qwenox-35b']['models'][0]['contextWindow'],self.desired['context'])
+        self.assertEqual(saved['gfx1151-engine'],old_copy)
+        h.restore(Path(result['backup']),'deepseek',self.home)
+        self.assertEqual(yaml.load(path.read_text(encoding='utf8')),doc)
+        old['models'].append(copy.deepcopy(new['models'][0]))
+        with self.assertRaises(h.SyncError):h.deepseek_model(doc,self.desired)
+
     def test_stale_preview_never_writes(self):
         request=self.request();p=self.home/h.FILES['opencode'][1];p.write_text(p.read_text()+'\n')
         before={k:(self.home/h.FILES[k][1]).read_bytes() for k in h.FILES}
