@@ -4,20 +4,26 @@
 #include <iostream>
 #include <fstream>
 int main(int argc,char** argv){
-  assert(argc==4);
+  if(argc!=3 && argc!=4) {
+    std::cerr<<"Usage: launcher_memory_test flash-hgn.conf flash-gguf.conf [27b-hgn.conf]\n";
+    return 2;
+  }
   using namespace launcher_memory;
-  for(int i=1;i<=3;++i){
+  for(int i=1;i<argc;++i){
     svcconf::Conf c;svcconf::load_conf(argv[i],&c);
     const auto wv=svcconf::conf_marker(argv[i],"# start_win: weights=");
     auto p=evaluate(c,wv);assert(p.available&&p.allowed&&p.weights>GiB);
     const auto original=p;
-    if(i<3){
+    if(p.backend!="qwen27"){
       c["MAX_CONTEXT"]="524288";c["PARALLEL"]="2";c["KV_POOL_MODE"]="auto";
       p=evaluate(c,wv);assert(p.available&&p.allowed&&!p.within_arena_budget&&p.kv>original.kv);
       c["GDEC_ARENA_CAP_GB"]="256";
       p=evaluate(c,wv,Device{256*GiB,256*GiB,256*GiB,"test device"});
       assert(p.available&&p.allowed&&p.within_arena_budget);
-      c["GDEC_QSA_UNION"]="1";p=evaluate(c,wv);assert(!p.available);
+      c["GDEC_QSA_UNION"]="1";
+      auto with_union=evaluate(c,wv,Device{256*GiB,256*GiB,256*GiB,"test device"});
+      assert(with_union.available && with_union.kv==p.kv && with_union.workspace>p.workspace);
+      c["GDEC_QSA_WMMA6"]="1";p=evaluate(c,wv);assert(!p.available);
     }else{
       assert(p.kv_precision=="FP32");
       c["GDEC_QWEN27_MTP"]="0";c["GDEC_QWEN27_DFLASH"]="0";
@@ -53,5 +59,5 @@ int main(int argc,char** argv){
   GetProcessHandleCount(GetCurrentProcess(),&after);
   std::filesystem::remove(invalid);assert(after<=before+1);
 #endif
-  std::cout<<"PASS real checkpoint admission, 1M budget, precision and separate 27B policy\n";
+  std::cout<<"PASS real checkpoint admission and memory budgets for "<<(argc-1)<<" configurations\n";
 }

@@ -167,6 +167,29 @@ bool decode_webp(const std::vector<uint8_t>& bytes, Image* out, std::string* err
     return true;
 }
 
+#ifdef _WIN32
+// stb_image formats an unknown PNG chunk type as raw bytes read from the file
+// ("XXXX PNG chunk not known"), which need not be valid UTF-8. Error strings
+// are serialized into JSON responses, so escape anything outside printable
+// ASCII instead of passing decoder bytes through.
+std::string sanitize_failure_reason(const char* reason) {
+    if (reason == nullptr) return "unknown error";
+    static const char* kHex = "0123456789abcdef";
+    std::string out;
+    for (const char* p = reason; *p != '\0'; ++p) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if (c >= 0x20 && c <= 0x7e) {
+            out += static_cast<char>(c);
+        } else {
+            out += "\\x";
+            out += kHex[c >> 4];
+            out += kHex[c & 0xf];
+        }
+    }
+    return out;
+}
+#endif
+
 bool decode_image(const std::vector<uint8_t>& bytes, Image* out, std::string* error) {
     if (bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0 &&
         std::memcmp(bytes.data() + 8, "WEBP", 4) == 0)
@@ -193,7 +216,7 @@ bool decode_image(const std::vector<uint8_t>& bytes, Image* out, std::string* er
     if (pixels == nullptr) {
         const char* reason = stbi_failure_reason();
         *error = std::string("failed to decode image (PNG/JPEG): ") +
-                 (reason ? reason : "unknown error");
+                 sanitize_failure_reason(reason);
         return false;
     }
     out->width = width;

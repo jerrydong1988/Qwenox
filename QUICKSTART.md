@@ -22,12 +22,12 @@ bash start_gguf.sh   # 或 GGUF 权重(Unsloth UD-Q4_K_XL,与 llama.cpp 同一�
 ## 模型文件
 
 两个启动器都从项目根目录的 `models/` 读取权重(`service.conf` 的
-`MODEL_DIR`,默认 `./models`),`tokenizer/` 两种格式共用(只需
-`tokenizer.json`,取自原模型 HF 仓库)。只需放自己要用的那一种:
+`MODEL_DIR`，默认 `./models`)。HGN 需要原模型 HF 仓库中的 `tokenizer.json`。
+GGUF 优先读取首个分片内嵌的词表。按要使用的权重格式准备文件。
 
 ```text
 models/
-  tokenizer/tokenizer.json                              # 两种都要
+  tokenizer/tokenizer.json                              # HGN 词表，GGUF 可用作回退
   # --- bash start_hgn.sh ---
   qwen38-flash-next-w4b.hgn                             # 主模型
   qwen38-flash-next-w4b.overlay.hgn                     # overlay
@@ -61,7 +61,7 @@ models/
   (仍有 ngram 草稿)。精度与性能对比见 GGUF.md。
 
 两者纯文本服务都可以把视觉塔设为空(`VISION_FILE=""` / `GGUF_VISION_FILE=""`)。
-`TOKENIZER_DIR` 两者共用。
+GGUF 内嵌词表加载失败时，启动器依次尝试 `TOKENIZER_DIR` 和 `data/tokenizer`。
 
 所有相对路径都以脚本所在项目目录为基准,不受打开终端的位置影响。
 也可临时指定配置,无需修改文件(同名环境变量优先):

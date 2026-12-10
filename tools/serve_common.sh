@@ -99,7 +99,12 @@ serve_init() {
 }
 
 serve_run() {
-  need tokenizer "$TOKENIZER_DIR/tokenizer.json" '两种权重共用，取自原模型 HF 仓库'
+  local api_tokenizer="$TOKENIZER_DIR"
+  if [[ "$FORMAT" == GGUF ]]; then
+    api_tokenizer="$MAIN_MODEL"
+  else
+    need tokenizer "$TOKENIZER_DIR/tokenizer.json" '取自原模型 HF 仓库'
+  fi
   if (( ${#MISSING[@]} )); then
     {
       echo "错误：$LAUNCHER（$FORMAT 权重）缺少以下文件："
@@ -231,7 +236,7 @@ serve_run() {
   done
   kill -0 "$engine_pid" 2>/dev/null || fail '引擎已退出'
   export GDEC_API_KEY="${API_KEY-}"
-  "$API_EXE" --tokenizer "$TOKENIZER_DIR" \
+  TOKENIZER_DIR="$TOKENIZER_DIR" "$API_EXE" --tokenizer "$api_tokenizer" \
     --engine "$engine_connect_host:$ENGINE_PORT" --host "$API_HOST" \
     --port "$API_PORT" --context "$MAX_CONTEXT" >"$API_LOG" 2>&1 9>&- 8>&- &
   api_pid=$!

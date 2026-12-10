@@ -3155,10 +3155,9 @@ int main(int argc, char** argv) {
     load_overrides();
 
     std::string err;
-    if (!(g_cfg.tokenizer_dir.size() > 5 &&
-          g_cfg.tokenizer_dir.substr(g_cfg.tokenizer_dir.size()-5) == ".gguf"
-              ? g_tok.load_gguf(g_cfg.tokenizer_dir, &err)
-              : g_tok.load(g_cfg.tokenizer_dir, &err))) {
+    const char* tokenizer_fallback = std::getenv("TOKENIZER_DIR");
+    if (!g_tok.load_preferred(g_cfg.tokenizer_dir, tokenizer_fallback ? tokenizer_fallback : "",
+                              "data/tokenizer", &err)) {
         fprintf(stderr, "qwenox: tokenizer: %s\n", err.c_str());
         return 1;
     }

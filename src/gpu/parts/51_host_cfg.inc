@@ -1976,10 +1976,11 @@ static int g_reserve_decode = 4096;
 
 // Idle slot for a prompt: the longest hist that is a strict prefix (live
 // continuation), else an empty slot, else the least recently used one whose
-// connection is gone (owner 0), else the least recently used one.
+// connection is gone (owner 0). If a client rewrote the tail of its history,
+// prefer that conversation's stale slot before falling back to ordinary LRU.
 static int pick_slot(const std::vector<int>& ids) {
-  int best = -1, empty = -1, lru = -1, orphan = -1;
-  size_t bestn = 0;
+  int best = -1, empty = -1, lru = -1, orphan = -1, same = -1;
+  size_t bestn = 0, same_prefix = 0;
   for (int i = 0; i < (int)g_slots.size(); i++) {
     const Slot& s = g_slots[(size_t)i];
     if (s.busy) continue;
@@ -1988,16 +1989,26 @@ static int pick_slot(const std::vector<int>& ids) {
       if (empty < 0) empty = i;
       continue;
     }
-    if (n < ids.size() && n > bestn &&
-        std::equal(s.hist.begin(), s.hist.end(), ids.begin())) {
+    const size_t prefix = std::mismatch(s.hist.begin(), s.hist.end(), ids.begin(), ids.end()).first
+                          - s.hist.begin();
+    if (prefix == n && n < ids.size() && n > bestn) {
       best = i;
       bestn = n;
+    }
+    if (prefix >= 256 && prefix * 4 >= n * 3 &&
+        (same < 0 || prefix > same_prefix ||
+         (prefix == same_prefix && s.last_use < g_slots[(size_t)same].last_use))) {
+      same = i;
+      same_prefix = prefix;
     }
     if (lru < 0 || s.last_use < g_slots[(size_t)lru].last_use) lru = i;
     if (s.owner == 0 && (orphan < 0 || s.last_use < g_slots[(size_t)orphan].last_use))
       orphan = i;
   }
-  return best >= 0 ? best : empty >= 0 ? empty : orphan >= 0 ? orphan : lru;
+  if (best >= 0) return best;
+  if (empty >= 0) return empty;
+  if (orphan >= 0) return orphan;
+  return same >= 0 ? same : lru;
 }
 
 // Admission miss diagnostic (under g_sm, before claiming `chosen`): when no
@@ -2681,12 +2692,18 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
       if (cut > prefill_base && cut >= 4096) cuts.push_back(cut);
     }
     if (!kvs.dir.empty() || rckpt::enabled()) {
+      const size_t first_boundary = cuts.size();  // keep any chunk-aligned retry checkpoint
       for (size_t cc : g.snaps)
         if (cc > prefill_base && cc < g.ids.size() && cc >= kvs.min_tokens)
           cuts.push_back(cc);
       for (size_t cc : {g.snap2, g.snap})
         if (cc > prefill_base && cc < g.ids.size() && cc >= kvs.min_tokens)
           cuts.push_back(cc);
+      if (kvs.dir.empty() && m.nslots > 1 && cuts.size() > first_boundary + 1) {
+        // The RAM cache is shared: keep the latest message boundary for this turn.
+        cuts[first_boundary] = *std::max_element(cuts.begin() + first_boundary, cuts.end());
+        cuts.resize(first_boundary + 1);
+      }
     }
     std::sort(cuts.begin(), cuts.end());
     cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
@@ -3046,17 +3063,17 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
                 log_ts(), (long long)g.req,
                 cancel ? "cancel" : reason.c_str());
       if ((use_spec || use_ngram || use_chain) && m.last_spec_rounds > 0) {
-        int acc_n = std::max(0, m.live_spec_commits - m.live_spec_rounds);
+        int acc_n = std::max(0, m.last_spec_commit - m.last_spec_rounds);
         fprintf(stderr,
                 "%s req %lld | draft acceptance = %.3f (%d accepted / %d "
                 "proposed), mean len = %.2f, drafter %s\n",
                 log_ts(), (long long)g.req,
-                m.live_spec_proposed
-                    ? (double)acc_n / m.live_spec_proposed
+                m.last_spec_proposed
+                    ? (double)acc_n / m.last_spec_proposed
                     : 0.0,
-                acc_n, m.live_spec_proposed,
+                acc_n, m.last_spec_proposed,
                 m.last_spec_rounds
-                    ? (double)m.live_spec_commits / m.last_spec_rounds
+                    ? (double)m.last_spec_commit / m.last_spec_rounds
                     : 0.0,
                 use_chain ? (chain_mtp ? "chain" : "ngram")
                           : (use_ngram ? "ngram" : "mtp"));
@@ -3066,6 +3083,8 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     // the cut captures (new pages + MTP sections + checkpoints go to the
     // background writer). Cancelled turns are valid too -- hist tracks
     // exactly the ingested tokens. The MTP layer is saved only when live.
+    if (kvs.dir.empty() && m.nslots > 1 && m.kv_paged && rckpt::enabled())
+      rckpt::save(m, hist, mtp_live);
     if (!kvs.dir.empty()) {
       if (hist.size() >= kvs.min_tokens) kvsnap::capture(m, hist, mtp_live, pend);
       kvsnap::commit(m, hist, pend);

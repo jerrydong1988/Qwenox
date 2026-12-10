@@ -13,14 +13,14 @@ bash start_gguf.sh   # GGUF 权重（本文）
 ```
 
 把 Unsloth 的 Qwen3.8-Flash-Next UD-Q4_K_XL 全部文件放进 `models/`（与 llama.cpp 用的是同一份文件，
-可以直接软链过去），另需 `models/tokenizer/tokenizer.json`（与 hgn 共用）：
+可以直接软链过去）。启动器和 benchmark 默认读取首个分片的内嵌词表。
 
 ```text
 models/
   Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf  … 00004-of-00004.gguf   # 4 个分片都要
   mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf                                     # MTP sidecar
   mmproj-BF16.gguf                                                            # 视觉塔
-  tokenizer/tokenizer.json
+  tokenizer/tokenizer.json                                                    # 可选，内嵌词表缺失时使用
 ```
 
 对应 service.conf 的"GGUF 权重"一段（同名环境变量优先）：

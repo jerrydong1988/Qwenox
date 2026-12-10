@@ -202,8 +202,7 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
   // ik gather 缓冲。BF16 KV 的可分页条件与构造函数一致（A1c）
   const char* kvpe = getenv("GDEC_KV_PAGED");
   const bool kv_bf16_pg_ok =
-      qsa_dense || (getenv("GDEC_QSA_WMMA") && !(btv && getenv("GDEC_QSA_WMMA6")) &&
-                    !(btv && getenv("GDEC_QSA_UNION")));
+      qsa_dense || (getenv("GDEC_QSA_WMMA") && !(btv && getenv("GDEC_QSA_WMMA6")));
   const bool kv_paged = (kv_fp32 || kv_bf16_pg_ok) && kvpe && atoi(kvpe) != 0;
   const size_t kvpg = (mc + KV_PAGE - 1) / KV_PAGE;
   // A2/A3：物理页池 = kv_pool_pages_for(mc) 页（默认 kvpg，GDEC_KV_POOL_TOKENS 可加大）
@@ -275,9 +274,10 @@ static size_t devarena_estimate(const Checkpoint& ck, int maxctx) {
     add(2 * nkv * kv_rows * 512 * 2);       // d_kcb + d_vcb（含 MTP 层）
     if (btv) add(nqsa * ((kv_rows + 3) / 4) * 2 * 256 * 4 * 2);  // d_vcbt
     // GDEC_QSA_UNION: d_ublk + d_umask + d_ucount（按单 chunk 组数）
-    if (btv && getenv("GDEC_QSA_UNION")) {
+    const char* union_flag = getenv("GDEC_QSA_UNION");
+    if (btv && union_flag && strcmp(union_flag, "0") != 0) {
       const size_t ng = (size_t)BP / 4 + 1;
-      add(ng * QSA_UCAP * 4 + ng * 4);
+      add(ng * QSA_UCAP * (sizeof(uint32_t) + sizeof(uint16_t)) + ng * sizeof(int));
     }
   }
   add(2 * mc * 4);                          // d_posarr + d_ringarr

@@ -2297,9 +2297,10 @@ int main() {
     int* dsel = dup(sel);
     float* dout5 = dalloc((size_t)P * HQ * DH);
     float* doutu = dalloc((size_t)P * HQ * DH);
-    uint16_t *dublk, *dumask;
+    uint32_t* dublk;
+    uint16_t* dumask;
     int* ducount;
-    TCK(hipMalloc(&dublk, (size_t)NG * QSA_UCAP * 2));
+    TCK(hipMalloc(&dublk, (size_t)NG * QSA_UCAP * sizeof(*dublk)));
     TCK(hipMalloc(&dumask, (size_t)NG * QSA_UCAP * 2));
     TCK(hipMalloc(&ducount, NG * 4));
     const int* sel0 = dsel + (size_t)FIRST * 512;
@@ -2313,10 +2314,10 @@ int main() {
     TCK(hipGetLastError());
     // host 侧精确校验 merge 输出（升序并集 + 掩码 + 自身块补登 + pad）
     {
-      std::vector<uint16_t> hblk((size_t)NG * QSA_UCAP),
-          hmsk((size_t)NG * QSA_UCAP);
+      std::vector<uint32_t> hblk((size_t)NG * QSA_UCAP);
+      std::vector<uint16_t> hmsk((size_t)NG * QSA_UCAP);
       std::vector<int> hcnt(NG);
-      TCK(hipMemcpy(hblk.data(), dublk, hblk.size() * 2, hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(hblk.data(), dublk, hblk.size() * sizeof(*dublk), hipMemcpyDeviceToHost));
       TCK(hipMemcpy(hmsk.data(), dumask, hmsk.size() * 2, hipMemcpyDeviceToHost));
       TCK(hipMemcpy(hcnt.data(), ducount, NG * 4, hipMemcpyDeviceToHost));
       int merge_bad = 0;
@@ -2331,13 +2332,13 @@ int main() {
         std::vector<std::pair<int, uint32_t>> exp(u.begin(), u.end());
         if (u.find(own) == u.end() || !(u[own] & (0xFu << 12)))
           exp.push_back({own, 0});  // 补登（mask=0）
-        while (exp.size() & 3) exp.push_back({0xFFFF, 0});
+        while (exp.size() & 3) exp.push_back({own - 1, 0});
         if ((int)exp.size() > QSA_UCAP || hcnt[g] != (int)exp.size()) {
           merge_bad++;
           continue;
         }
         for (size_t i = 0; i < exp.size(); i++)
-          if (hblk[(size_t)g * QSA_UCAP + i] != (uint16_t)exp[i].first ||
+          if (hblk[(size_t)g * QSA_UCAP + i] != (uint32_t)exp[i].first ||
               hmsk[(size_t)g * QSA_UCAP + i] != (uint16_t)exp[i].second)
             merge_bad++;
       }
@@ -2396,6 +2397,57 @@ int main() {
            "qsa_wmma_u", mabsu, mrelu, mabsuv, tola, tolr,
            (mabsu <= tola && mrelu <= tolr) ? "PASS" : "FAIL");
     if (mabsu > tola || mrelu > tolr) fails++;
+    // Move the same short sequences so blocks 65535 and 65536 are real keys.
+    // Only absolute addresses change, so the output must be bit-identical.
+    constexpr int block_shift = 65535, token_shift = 4 * block_shift;
+    const size_t shift_values = (size_t)token_shift * HKV * DH;
+    uint16_t *high_k, *high_v;
+    TCK(hipMalloc(&high_k, (shift_values + kb.size()) * sizeof(*high_k)));
+    TCK(hipMalloc(&high_v, (shift_values + vct.size()) * sizeof(*high_v)));
+    TCK(hipMemset(high_k, 0, kb.size() * sizeof(*high_k)));
+    TCK(hipMemset(high_v, 0, vct.size() * sizeof(*high_v)));
+    TCK(hipMemcpy(high_k + shift_values, dkc, kb.size() * sizeof(*high_k), hipMemcpyDeviceToDevice));
+    TCK(hipMemcpy(high_v + shift_values, dvct, vct.size() * sizeof(*high_v), hipMemcpyDeviceToDevice));
+    const size_t first = (size_t)G0 * HQ * DH;
+    const size_t result_bytes = (ou.size() - first) * sizeof(float);
+    for (int& block : sel) if (block >= 0) block += block_shift;
+    TCK(hipMemcpy(dsel, sel.data(), sel.size() * sizeof(int), hipMemcpyHostToDevice));
+    k_qsa_union_merge<<<NG, 128>>>(dsel, G0 + token_shift, dublk, dumask, ducount, QSA_UCAP, token_shift);
+    TCK(hipMemset(doutu + first, 0xff, result_bytes));
+    k_qsa_wmma_u<<<dim3(NG, HKV), 256>>>(dq, high_k, high_v, doutu, DH, HKV, HQ,
+                                         dublk, dumask, ducount, QSA_UCAP, G0 + token_shift, token_shift);
+    TCK(hipGetLastError());
+    auto shifted = dget(doutu + first, ou.size() - first);
+    const bool shift_ok = !memcmp(shifted.data(), ou.data() + first, shifted.size() * sizeof(float));
+    printf("%-28s %s\n", "qsa_union_block_65535_65536", shift_ok ? "PASS" : "FAIL");
+    if (!shift_ok) fails++;
+    // Map the same logical rows into low physical pages in reverse order.
+    const int last_page = (token_shift + P - 1) / KV_PAGE;
+    std::vector<int> pages(last_page + 1, 0);
+    for (int local = 0; local < P;) {
+      const int abs = token_shift + local;
+      const int page = abs / KV_PAGE, in_page = abs % KV_PAGE;
+      pages[page] = last_page - page;
+      const int count = std::min(P - local, KV_PAGE - in_page);
+      const size_t dst = (size_t)(pages[page] * KV_PAGE + in_page) * HKV * DH;
+      const size_t src = (size_t)local * HKV * DH;
+      const size_t bytes = (size_t)count * HKV * DH * sizeof(*dkc);
+      TCK(hipMemcpy(high_k + dst, dkc + src, bytes, hipMemcpyDeviceToDevice));
+      TCK(hipMemcpy(high_v + dst, dvct + src, bytes, hipMemcpyDeviceToDevice));
+      local += count;
+    }
+    int* dpages = dup(pages);
+    TCK(hipMemset(doutu + first, 0xff, result_bytes));
+    k_qsa_wmma_u<true><<<dim3(NG, HKV), 256>>>(dq, high_k, high_v, doutu, DH, HKV, HQ,
+        dublk, dumask, ducount, QSA_UCAP, G0 + token_shift, token_shift, dpages);
+    TCK(hipGetLastError());
+    auto paged = dget(doutu + first, ou.size() - first);
+    const bool page_ok = !memcmp(paged.data(), ou.data() + first, paged.size() * sizeof(float));
+    printf("%-28s %s\n", "qsa_union_high_paged", page_ok ? "PASS" : "FAIL");
+    if (!page_ok) fails++;
+    TCK(hipFree(dpages));
+    TCK(hipFree(high_k));
+    TCK(hipFree(high_v));
     TCK(hipFree(dq));
     TCK(hipFree(dkc));
     TCK(hipFree(dvc));

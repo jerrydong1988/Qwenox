@@ -165,7 +165,7 @@ inline Plan evaluate(const svcconf::Conf& c,const std::string& wv,Device hardwar
     }else{
       const bool fp32=!env.count("GDEC_QSA_KV_BF16"),btv=!fp32&&env.count("GDEC_QSA_WMMA")&&env.count("GDEC_QSA_WMMA_BTV");
       if(policy.paged&&!fp32&&!env.count("GDEC_QSA_DENSE")&&
-         (!env.count("GDEC_QSA_WMMA")||(btv&&(env.count("GDEC_QSA_WMMA6")||env.count("GDEC_QSA_UNION")))))
+         (!env.count("GDEC_QSA_WMMA")||(btv&&env.count("GDEC_QSA_WMMA6"))))
         throw std::runtime_error("Selected KV layout does not support paging; disable the conflicting attention option");
       const bool mtp=model.mtp&&!env.count("GDEC_MOE_ATOMIC")&&!env.count("GDEC_MOE_ORDERED")&&!env.count("GDEC_MOE_HOST_ROUTE")&&!env.count("GDEC_MOE_UNTILED")&&!env.count("GDEC_MOE_FP32_IO");
       out.kv_precision=fp32?"FP32":btv?"BF16 + BTV":"BF16";

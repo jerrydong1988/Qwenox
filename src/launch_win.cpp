@@ -949,8 +949,7 @@ int main(int argc, char** argv) {
         gguf ? cfg_optional("GGUF_VISION_FILE", "") : cfg_optional("VISION_FILE", model_dir + "\\heretic-vision.hgn");
     // 覆盖层（可选的高精度替换张量，叠加在主权重之上、MTP 之前）：默认空。
     std::string overlay_file = gguf ? "" : cfg_optional("OVERLAY_FILE", "");
-    std::string tokenizer_dir = cfg("TOKENIZER_DIR", model_dir + "\\tokenizer");
-    if (gguf && !file_exists(tokenizer_dir + "\\tokenizer.json")) tokenizer_dir = model_file;
+    const std::string tokenizer_dir = cfg("TOKENIZER_DIR", model_dir + "\\tokenizer");
     const std::string api_model = cfg("API_MODEL", "qwen3.8-flash-next");
     printf("API_MODEL=%s\n", api_model.c_str());
     const std::string engine_host = cfg("ENGINE_HOST", engine_net::kDefaultHost);
@@ -1004,7 +1003,7 @@ int main(int argc, char** argv) {
                 overlay_file.c_str());
         overlay_file.clear();
     }
-    if (!(gguf && file_exists(tokenizer_dir)) && !file_exists(tokenizer_dir + "\\tokenizer.json"))
+    if (!gguf && !file_exists(tokenizer_dir + "\\tokenizer.json"))
         fail("找不到 tokenizer：" + tokenizer_dir);
     if (!dir_exists("build\\rocblas\\library") || !dir_exists("build\\hipblaslt\\library"))
         fail("缺少 rocBLAS/hipBLASLt kernel db（build\\*\\library）");
@@ -1182,7 +1181,8 @@ int main(int argc, char** argv) {
                         "--maxctx", std::to_string(max_context)});
     if (!vision_file.empty()) engine_args.insert(engine_args.end(),
                                                  {"--vision-tower", vision_file});
-    g_plan.api_args = {"--tokenizer", tokenizer_dir, "--engine",
+    if (gguf) SetEnvironmentVariableA("TOKENIZER_DIR", tokenizer_dir.c_str());
+    g_plan.api_args = {"--tokenizer", gguf ? model_file : tokenizer_dir, "--engine",
                        engine_net::connect_host(engine_host) + ":" + std::to_string(engine_port), "--host", api_host,
                        "--port", std::to_string(api_port), "--context",
                        std::to_string(max_context), "--model", api_model};

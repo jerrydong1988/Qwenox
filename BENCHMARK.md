@@ -48,17 +48,19 @@ build/gdec-bench.exe run
 
 测试按以下顺序执行，前一步失败时不会继续：
 
-1. **加载模型权重**：只加载 `service.conf` 中当前选定的 HGN 或 GGUF
-   配置，包括 overlay 和 MTP 权重。文件不存在、映射失败、HIP 初始化、
+1. **加载模型权重**。默认采用启动器写在 `service.conf` 中的权重格式标记。
+   `GDEC_BENCH_FORMAT` 可显式覆盖它。没有标记时先检查 HGN，再检查 GGUF。
+   随模型加载已配置的 overlay 和 MTP 权重。文件不存在、映射失败、HIP 初始化、
    arena、graph 或内存分配等任意异常都会终止测试。
 2. **Prefill 性能**：读取 `data/qsa-oracle/*.tokens` 中的 token 文件，
    每个文件单独测量，最后输出每个 prompt 和整体加权平均值。
 3. **TG / MTP 解码性能**：使用三类固定的英语测试场景：Python 代码生成、
-   创意写作、常识问答。每个场景输出 TG 速度和 MTP 草稿 token 接受率。
+   创意写作、常识问答。GGUF 优先使用首分片内嵌词表，加载失败时依次尝试
+   `TOKENIZER_DIR` 和 `data/tokenizer`。每个场景输出 TG 速度和 MTP 草稿 token 接受率。
 
 ## 配置覆盖
 
-这些环境变量只调整测试行为，不改变模型文件的选择：
+可以用环境变量覆盖权重格式和测试参数。
 
 | 变量 | 默认值 | 说明 |
 |---|---:|---|

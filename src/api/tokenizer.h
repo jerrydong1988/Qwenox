@@ -88,6 +88,11 @@ class Tokenizer {
     // identical for the same model. Only the first shard is read.
     bool load_gguf(const std::string& path, std::string* err = nullptr);
 
+    // A GGUF supplies its own vocabulary. Older GGUFs may need the configured
+    // HF directory or the bundled one. A directory source is itself authoritative.
+    bool load_preferred(const std::string& source, const std::string& fallback_dir,
+                        const std::string& bundled_dir, std::string* err = nullptr);
+
     // Encode text to token ids. `add_special_tokens` is accepted for API
     // parity with HF; this model's post-processor never adds tokens, and
     // added tokens appearing literally in the text are always recognized

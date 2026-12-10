@@ -22,12 +22,12 @@ Logs for each launch are saved under `logs/datetime-PID/engine.log` and `api.log
 ## Model Files
 
 Both launchers read weights from `models/` in the project root (`MODEL_DIR` in `service.conf`, default
-`./models`). `tokenizer/` is shared by both formats (only `tokenizer.json` is needed, taken from the original
-model's HF repo). Only the format you use needs to be present:
+`./models`). HGN needs `tokenizer.json` from the original model's HF repository.
+GGUF reads the vocabulary embedded in the first shard. Prepare the files for the format you use.
 
 ```text
 models/
-  tokenizer/tokenizer.json                              # needed by both
+  tokenizer/tokenizer.json                              # HGN vocabulary, optional GGUF fallback
   # --- bash start_hgn.sh ---
   qwen38-flash-next-w4b.hgn                             # main model
   qwen38-flash-next-w4b.overlay.hgn                     # overlay
@@ -62,7 +62,7 @@ you to the other launcher. If your filenames differ, edit the matching section o
   for accuracy and performance.
 
 For text-only serving either format can drop the vision tower (`VISION_FILE=""` / `GGUF_VISION_FILE=""`).
-`TOKENIZER_DIR` is shared.
+If the GGUF vocabulary cannot be loaded, the launcher tries `TOKENIZER_DIR` and then `data/tokenizer`.
 
 All relative paths are based on the project directory containing the scripts, regardless of where the terminal
 was opened. You can also override the configuration temporarily without editing the file (environment variables

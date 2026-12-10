@@ -4,10 +4,12 @@
 #include "unicode_tables.inc"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <utility>
 
 #include <nlohmann/json.hpp>
 
@@ -381,6 +383,36 @@ size_t match_pretoken(const std::vector<CP>& s, size_t i) {
 }  // namespace
 
 namespace gdec {
+
+bool Tokenizer::load_preferred(const std::string& source, const std::string& fallback_dir,
+                               const std::string& bundled_dir, std::string* err) {
+    std::string ext = source.size() < 5 ? "" : source.substr(source.size() - 5);
+    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (ext != ".gguf") return load(source, err);
+
+    std::string errors;
+    Tokenizer embedded;
+    if (embedded.load_gguf(source, &errors)) {
+        *this = std::move(embedded);
+        return true;
+    }
+    std::string last_dir;
+    for (const auto& dir : {fallback_dir, bundled_dir}) {
+        if (dir.empty() || dir == source || dir == last_dir) continue;
+        last_dir = dir;
+        std::string why;
+        Tokenizer candidate;
+        if (candidate.load(dir, &why)) {
+            fprintf(stderr, "GGUF tokenizer %s unavailable; using %s/tokenizer.json\n",
+                    source.c_str(), dir.c_str());
+            *this = std::move(candidate);
+            return true;
+        }
+        errors += "; " + why;
+    }
+    if (err) *err = errors;
+    return false;
+}
 
 bool Tokenizer::load(const std::string& dir, std::string* err) {
     init_alphabet();

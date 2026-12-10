@@ -238,7 +238,7 @@ std::string error_json(const std::string& message, const std::string& type,
                   {"code", code == "null" ? nlohmann::ordered_json(nullptr)
                                           : nlohmann::ordered_json(code)}};
     if (!details.is_null()) e["error"]["details"] = details;
-    return e.dump();
+    return e.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
 }
 
 Server::~Server() {
@@ -322,7 +322,12 @@ void Server::run() {
         }
         try {
             std::thread([this, fd, remote] {
-                serve_connection(fd, remote);
+                try {
+                    serve_connection(fd, remote);
+                } catch (...) {
+                    // A failed handler or response encoder ends only this connection.
+                }
+                sock_close_fd(fd);
                 active_connections_.fetch_sub(1, std::memory_order_acq_rel);
             }).detach();
         } catch (const std::exception&) {
@@ -589,7 +594,6 @@ void Server::serve_connection(sock_t fd, const std::string& remote) {
         }
         if (!ok || !req.keep_alive()) break;
     }
-    sock_close_fd(fd);
 }
 
 }  // namespace http

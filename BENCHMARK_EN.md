@@ -39,17 +39,18 @@ environment overrides instead.
 
 ## What it measures
 
-1. **Model loading** — selects one format only. By default it uses the
-   configured HGN model when `MODEL_FILE` exists, otherwise the configured
-   GGUF shard. Set `GDEC_BENCH_FORMAT=hgn` or `GDEC_BENCH_FORMAT=gguf` to make
-   the choice explicit. HGN overlays and MTP weights, or the GGUF MTP sidecar,
+1. **Model loading** follows the launcher's weight-format marker in `service.conf`.
+   Set `GDEC_BENCH_FORMAT=hgn` or `GDEC_BENCH_FORMAT=gguf` to override it.
+   Without a marker, the benchmark checks for the HGN file first, then the GGUF shard.
+   HGN overlays and MTP weights, or the GGUF MTP sidecar,
    are loaded exactly from `service.conf`. The test stops on file, mapping,
    HIP, arena, graph, or allocation failures.
 2. **Prefill** — benchmarks every `data/qsa-oracle/*.tokens` file. Each file
    is measured from a reset state after a non-measured engine warm-up. The
    report includes one row per prompt and a weighted average over all prompts.
-3. **TG / MTP decode** — loads the tokenizer configured by `TOKENIZER_DIR` and
-   runs three fixed English workloads: Python code generation, creative
+3. **TG / MTP decode** uses the first GGUF shard's vocabulary when available.
+   GGUF falls back to `TOKENIZER_DIR`, then `data/tokenizer`. HGN reads `TOKENIZER_DIR`.
+   The three fixed English workloads cover Python code generation, creative
    writing, and common-sense question answering. Each row reports decode
    tokens/second and the weighted MTP draft acceptance rate. The benchmark
    uses greedy MTP with the configured `MTP_GAMMA`; `MTP_GAMMA=0` uses the
@@ -60,7 +61,7 @@ still print its own diagnostic lines while kernels are being initialized.
 
 ## Optional environment overrides
 
-These do not change which model files are selected:
+Use these variables to override the weight format and benchmark settings.
 
 | Variable | Default | Meaning |
 | --- | ---: | --- |
