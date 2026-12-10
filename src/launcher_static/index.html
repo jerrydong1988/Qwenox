@@ -112,7 +112,7 @@ zh:{
   v_par:"并发大于 1 需要开启分页 KV", v_pool:"有效 KV 池不能超过 512K（524288）",
   v_ip:"需要 IPv4 地址", v_aff:"需要非零整数掩码（如 0xFFFF）",
   // 字段补充
-  yarn:"超过 256K，自动开启 YaRN", pool_auto:"0 = 一条最大上下文",
+  yarn:"超过模型原生上下文，自动开启 YaRN", pool_auto:"0 = 一条最大上下文",
   aff_unset:"不设置（默认）", aff_custom:"自定义掩码…", aff_ph:"掩码，如 0xFFFF",
   sum_par:"并发 {n}",
 },
@@ -179,7 +179,7 @@ en:{
   v_int:"Integer required", v_range:"Range {a}–{b}", v_req:"Required", v_port:"Must differ from engine port",
   v_par:"Concurrency > 1 needs paged KV", v_pool:"Effective KV pool must be ≤ 512K (524288)",
   v_ip:"IPv4 address required", v_aff:"Non-zero integer mask required (e.g. 0xFFFF)",
-  yarn:"Above 256K — YaRN turns on automatically", pool_auto:"0 = one max context",
+  yarn:"YaRN turns on above the model’s native context", pool_auto:"0 = one max context",
   aff_unset:"(unset)", aff_custom:"Custom mask…", aff_ph:"mask, e.g. 0xFFFF",
   sum_par:"×{n}",
 }};
@@ -223,8 +223,8 @@ const FIELDS = [
    helpZh:"推测解码草稿头；关闭后不做 MTP", helpEn:"Speculative-decoding draft head; off = no MTP"},
   {k:"GGUF_VISION_FILE", tab:"w", wv:["gguf"], type:"file", opt:1, ext:[".gguf"], nameZh:"视觉塔（mmproj）", nameEn:"Vision (mmproj)",
    helpZh:"关闭后不支持图片输入", helpEn:"Off = no image input"},
-  {k:"TOKENIZER_DIR", tab:"w", wv:["v1","v2"], type:"dir", req:1, tok:1, nameZh:"词表目录", nameEn:"Tokenizer dir",
-   helpZh:"目录内需包含 tokenizer.json", helpEn:"Must contain tokenizer.json"},
+  {k:"TOKENIZER_DIR", tab:"w", wv:["v1","v2"], type:"dir", req:1, tok:1, nameZh:"分词器", nameEn:"Tokenizer",
+   helpZh:"选择含 tokenizer.json 的目录。Windows 上的 Qwen4-35B HGN 请选择含同模型词表和聊天模板的 GGUF 文件。", helpEn:"Select a directory containing tokenizer.json. For Qwen4-35B HGN on Windows, select a GGUF with the matching vocabulary and chat template."},
   // ---- 推理：上下文与并发 ----
   {k:"MAX_CONTEXT", tab:"i", grp:"ctx", type:"ctx", nameZh:"单请求上下文", nameEn:"Context per request",
    helpZh:"单条请求输入+输出上限，也是 KV 池默认大小", helpEn:"Per-request input+output cap; also the default KV pool size"},
@@ -704,7 +704,7 @@ function mkRow(f){
       human.textContent = Number.isNaN(n) ? "tokens" : "tokens = " + fmtK(n);
       chips.querySelectorAll(".chip").forEach(c => c.classList.toggle("on", c.dataset.v === String(n)));
     };
-    for (const [lab, v] of [["32K",32768],["64K",65536],["128K",131072],["256K",262144],["384K",393216],["512K",524288]])
+    for (const [lab, v] of [["32K",32768],["64K",65536],["128K",131072],["256K",262144],["384K",393216],["512K",524288],["1M",1048576]])
       chips.append(el("button", {type:"button", class:"chip", "data-v":String(v), text:lab, disabled:env || (capacity.dense27 && v>262144), onclick:() => {
         if (env) return; inp.value = String(v); setVal(k, String(v)); sync(); }}));
     inp.addEventListener("input", sync);
@@ -727,7 +727,7 @@ function mkRow(f){
   } else if (f.type === "file" || f.type === "dir"){
     const inp = textInput();
     const br = el("button", {class:"btn ghost mini", text:t("browse"), disabled:env,
-      onclick:() => openBrowser(k, f.type)});
+      onclick:() => openBrowser(k, f.tok && S.plat === "windows" ? "tokenizer" : f.type)});
     if (f.opt){
       const enable = on => { d.on[k] = on; inp.disabled = env || !on; br.disabled = env || !on; changed(); };
       line.append(mkSwitch(!!d.on[k], env, enable, t("enable")));
@@ -814,7 +814,7 @@ function refreshMarks(){
     const msg = row.querySelector(".fmsg");
     msg.className = "fmsg"; msg.textContent = "";
     if (errs[k]){ msg.className = "fmsg err"; msg.textContent = errs[k]; }
-    else if (k === "MAX_CONTEXT" && parseIntStrict(eff(S.draft, k)) > 262144){
+    else if (k === "MAX_CONTEXT" && parseIntStrict(eff(S.draft, k)) > (Number(S.cfg?.values?.ROPE_ORIGINAL_CTX) || 262144)){
       msg.className = "fmsg info"; msg.textContent = t("yarn");
     }
     const ex = row.querySelector(".ex");
@@ -822,12 +822,12 @@ function refreshMarks(){
       ex.className = "ex"; ex.textContent = "";
       if(QwenoxModelSupport.unsupported(capacityOf(S.draft).dense27,k))return;
       const p = eff(S.draft, k);
-      const q = f.tok ? p.replace(/[\\/]+$/, "") + "/tokenizer.json" : p;
+      const q = f.tok ? tokenizerAsset(p) : p;
       const r = p ? S.ex[q] : null;
       if (r && !errs[k]){
         const good = f.type === "dir" && !f.tok ? r.is_dir : (r.exists && !r.is_dir);
         ex.className = "ex " + (good ? "ok" : "no");
-        ex.textContent = good ? t("ex_ok") : (f.tok ? t("ex_notok") : f.type === "dir" ? t("ex_nodir") : t("ex_no"));
+        ex.textContent = good ? t("ex_ok") : (f.tok ? t(q === p ? "ex_no" : "ex_notok") : f.type === "dir" ? t("ex_nodir") : t("ex_no"));
       }
     }
   });
@@ -881,6 +881,9 @@ async function ensureMemoryPlan(){
   }finally{memoryPlanState.pending=false;}
 }
 let checkTimer = null;
+function tokenizerAsset(path){
+  return S.plat === "windows" && /\.gguf$/i.test(path) ? path : path.replace(/[\\/]+$/, "") + "/tokenizer.json";
+}
 function scheduleCheck(){
   clearTimeout(checkTimer);
   checkTimer = setTimeout(async () => {
@@ -889,7 +892,7 @@ function scheduleCheck(){
       if ((f.type !== "file" && f.type !== "dir") || !fieldVisible(f, S.draft.wv)) continue;
       const p = eff(S.draft, f.k);
       if (!p) continue;
-      paths.add(f.tok ? p.replace(/[\\/]+$/, "") + "/tokenizer.json" : p);
+      paths.add(f.tok ? tokenizerAsset(p) : p);
     }
     const list = [...paths].filter(p => !(p in S.ex));
     try{
@@ -1528,11 +1531,12 @@ function fbDisplayPath(abs){
 }
 function openBrowser(key, mode){
   FB.previousFocus=document.activeElement;
-  FB.key = key; FB.mode = mode; FB.exts = FMAP[key].ext || [];
+  FB.key = key; FB.mode = mode; FB.exts = mode === "tokenizer" ? [".gguf"] : FMAP[key].ext || [];
   const cur = String(S.draft.v[key] || "").trim().replace(/\\/g, "/");
   FB.cur = baseName(cur);
   let dir = cur;
-  if (mode !== "dir") dir = cur.includes("/") ? cur.slice(0, cur.lastIndexOf("/")) : "";
+  if (mode === "file" || (mode === "tokenizer" && /\.gguf$/i.test(cur)))
+    dir = cur.includes("/") ? cur.slice(0, cur.lastIndexOf("/")) : "";
   const host = $("#modalHost");
   const filt = el("select", {style: FB.exts.length ? "min-width:0" : "display:none",
     onchange:() => fbLoad(FB.path).catch(fbErr)},
@@ -1551,7 +1555,7 @@ function openBrowser(key, mode){
     el("div", {class:"fb-foot"}, [
       el("span", {class:"small", text: mode === "dir" ? t("fb_hint_dir") : t("fb_hint_file")}),
       el("span", {class:"spacer"}),
-      mode === "dir" ? el("button", {class:"btn", text:t("fb_pick"), onclick:() => fbPick(FB.path)}) : null,
+      mode !== "file" ? el("button", {class:"btn", text:t("fb_pick"), onclick:() => fbPick(FB.path)}) : null,
       el("button", {class:"btn ghost", text:t("b_cancel"), onclick:fbClose}),
     ]),
   ]);

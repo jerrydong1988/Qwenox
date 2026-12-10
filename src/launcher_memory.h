@@ -77,7 +77,7 @@ inline Metadata metadata(const svcconf::Conf& c,bool gguf,bool q27,const Env& en
   std::lock_guard<std::mutex> lock(mutex);
   auto path=[&](const char* k){return svcconf::cfg_optional(c,k,"");};
   std::string identity=(gguf?"gguf:":q27?"q27:":"hgn:");
-  for(const char* k:{"MODEL_FILE","NGRAM_FILE","OVERLAY_FILE","MTP_FILE","GGUF_FILE","GGUF_MTP_FILE","GGUF_VISION_FILE"})identity+=file_id(path(k))+";";
+  for(const char* k:{"MODEL_FILE","NGRAM_FILE","OVERLAY_FILE","MTP_FILE","VISION_FILE","GGUF_FILE","GGUF_MTP_FILE","GGUF_VISION_FILE"})identity+=file_id(path(k))+";";
   // Include every shard; changing a non-first shard invalidates the cache.
   if(gguf){std::string first=path("GGUF_FILE");auto pos=first.rfind("-of-");if(pos!=std::string::npos&&pos>=5){int n=atoi(first.substr(pos+4,5).c_str());if(n<1||n>1024)throw std::runtime_error("Invalid GGUF shard count");for(int i=1;i<=n;++i){char suffix[40];snprintf(suffix,sizeof suffix,"%05d-of-%05d.gguf",i,n);identity+=file_id(first.substr(0,pos-5)+suffix);}}}
   for(const auto& item:env)identity+=item.first+"="+item.second+";";
@@ -111,6 +111,17 @@ inline Metadata metadata(const svcconf::Conf& c,bool gguf,bool q27,const Env& en
   }else{
     // Construct first so failed parsing still destroys mapped files.
     ck=std::make_unique<hgn::Checkpoint>();ck->add_overlay(path("MODEL_FILE").c_str());
+#ifdef _WIN32
+    if(qwen4_35b::matches(*ck)){
+      m.backend=qwen4_35b::hgn_backend;
+      m.mtp=!path("MTP_FILE").empty();
+      const auto ngram=path("NGRAM_FILE");
+      m.weights=qwen4_35b::hgn_weights(*ck,ngram==path("MODEL_FILE")?"":ngram,path("MTP_FILE"),
+                                        path("VISION_FILE"),path("OVERLAY_FILE"));
+      if(cache.size()>=12)cache.clear();
+      cache[identity]=m;return m;
+    }
+#endif
     if(!q27)for(const char* k:{"OVERLAY_FILE","NGRAM_FILE","MTP_FILE"}){auto p=path(k);if(!p.empty()&&std::filesystem::is_regular_file(std::filesystem::u8path(p)))ck->add_overlay(p.c_str());}
   }
   const auto& embedding=ck->at("embed_tokens.weight");
@@ -154,17 +165,22 @@ inline Plan evaluate(const svcconf::Conf& c,const std::string& wv,Device hardwar
     auto env=environment(c,gguf);
     auto integer=[&](const char* k,int fallback){auto it=env.find(k);return it==env.end()?fallback:atoi(it->second.c_str());};
     double cap=95,slack=4;
-    for(auto item:{std::pair<const char*,double*>{"GDEC_ARENA_CAP_GB",&cap},{"GDEC_ARENA_SLACK_GB",&slack}}){auto it=env.find(item.first);if(it!=env.end()&&!svcconf::parse_double(it->second,item.second))throw std::runtime_error("Invalid device memory budget");}
+    for(auto item:{std::pair<const char*,double*>{"GDEC_ARENA_CAP_GB",&cap},{"GDEC_ARENA_SLACK_GB",&slack}}){
+      auto it=env.find(item.first);
+      // Switching profiles clears the previous model's numeric overrides.
+      if(it!=env.end()&&!it->second.empty()&&!svcconf::parse_double(it->second,item.second))
+        throw std::runtime_error("Invalid device memory budget");
+    }
     if(!std::isfinite(cap)||cap<1||cap>4096||!std::isfinite(slack)||slack<0||slack>64)throw std::runtime_error("Invalid device memory budget");
     out.budget=uint64_t(cap*GiB);
     if(hardware.dedicated)out.budget=std::min(out.budget,hardware.dedicated);
     const auto model=metadata(c,gguf,policy.dense27,env);out.weights=model.weights;out.backend=model.backend;
     const uint64_t rows=policy.paged?((policy.pool+255)/256+1)*256:policy.context;
-    if(model.backend==qwen4_35b::backend){
+    if(qwen4_35b::uses_companion(model.backend)){
       if(policy.context>qwen4_35b::native_context)throw std::runtime_error("Qwen4-35B context exceeds its native 1M limit");
       const auto work=qwen4_35b::working_memory(int(policy.context),int(policy.parallel),policy.paged,int(policy.pool),
           integer("GDEC_PREFILL_CHUNK",0),integer("GDEC_CONC_PREFILL_CHUNK",0),model.mtp,
-          !svcconf::cfg_optional(c,"GGUF_VISION_FILE","").empty());
+          !svcconf::cfg_optional(c,gguf?"GGUF_VISION_FILE":"VISION_FILE","").empty());
       out.kv_precision="BF16 + BTV";out.kv=work.kv;out.workspace=work.workspace;
       const uint64_t total=model.weights+work.kv+work.workspace;
       out.reserve=std::min<uint64_t>(uint64_t(slack*GiB),total<out.budget?out.budget-total:0);

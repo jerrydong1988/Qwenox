@@ -49,7 +49,7 @@
 namespace {
 
 std::string g_root;
-bool g_qwen4_35b = false;  // Set from the selected GGUF's inspected geometry before spawning children.
+bool g_qwen4_35b = false;  // Set from the selected weights' geometry before spawning children.
 std::string g_stamp;                        // 本次启动的时间戳，日志文件名用
 HANDLE g_children[2] = {nullptr, nullptr};  // 0 = 引擎，1 = API
 HANDLE g_job = nullptr;
@@ -1004,7 +1004,7 @@ int main(int argc, char** argv) {
                 overlay_file.c_str());
         overlay_file.clear();
     }
-    if (!gguf && !file_exists(tokenizer_dir + "\\tokenizer.json"))
+    if (!gguf && !file_exists(qwen4_35b::is_gguf_path(tokenizer_dir) ? tokenizer_dir : tokenizer_dir + "\\tokenizer.json"))
         fail("找不到 tokenizer：" + tokenizer_dir);
     if (!port_free(engine_port)) fail("端口 " + std::to_string(engine_port) + " 已被占用");
     if (!port_free(api_port)) fail("端口 " + std::to_string(api_port) + " 已被占用");
@@ -1050,7 +1050,9 @@ int main(int argc, char** argv) {
     // switches after built-in defaults so direct native launches can reproduce
     // a tested policy without a separate PowerShell entry point.
     for (const auto& entry : g_conf) {
-        if (engine_runtime_key(entry.first))
+        if (entry.first == "GDEC_API_TOKCACHE" && entry.second.empty())
+            SetEnvironmentVariableA(entry.first.c_str(), nullptr);  // Empty profile override restores the API default.
+        else if (engine_runtime_key(entry.first))
             SetEnvironmentVariableA(entry.first.c_str(), entry.second.c_str());
     }
     if (gguf) {
@@ -1137,7 +1139,7 @@ int main(int argc, char** argv) {
     }
     svcconf::Conf memory_conf=g_conf;
     memory_conf["MODEL_FILE"]=model_file;memory_conf["NGRAM_FILE"]=ngram_file;
-    memory_conf["MTP_FILE"]=mtp_file;memory_conf["OVERLAY_FILE"]=overlay_file;
+    memory_conf["MTP_FILE"]=mtp_file;memory_conf["OVERLAY_FILE"]=overlay_file;memory_conf["VISION_FILE"]=vision_file;
     if(gguf){
         memory_conf["GGUF_FILE"]=model_file;
         memory_conf["GGUF_MTP_FILE"]=cfg_optional("GGUF_MTP_FILE","");
@@ -1148,7 +1150,9 @@ int main(int argc, char** argv) {
     const auto memory_plan=launcher_memory::evaluate(memory_conf,gguf?"gguf":"v2");
     fflush(stdout); // fail() terminates through ExitProcess; keep --check evidence.
     if(!memory_plan.available||!memory_plan.allowed)fail(memory_plan.error);
-    g_qwen4_35b = memory_plan.backend == qwen4_35b::backend;
+    g_qwen4_35b = qwen4_35b::uses_companion(memory_plan.backend);
+    if (g_qwen4_35b && !gguf && !qwen4_35b::is_gguf_path(tokenizer_dir))
+        fail("Qwen4-35B HGN 需要包含匹配词表与聊天模板的 GGUF：TOKENIZER_DIR");
     const std::string runtime = g_qwen4_35b ? qwen4_35b::directory : "build";
     if (!file_exists(engine_executable())) fail("缺少推理引擎：" + engine_executable());
     if (!file_exists(api_executable())) fail("缺少 API：" + api_executable());
@@ -1173,15 +1177,18 @@ int main(int argc, char** argv) {
                 fail("无法读取引擎参数 " + source);
             SetEnvironmentVariableA(target.c_str(), count > 1 ? value.data() : nullptr);
         }
-        SetEnvironmentVariableA("QWENOX_NOSPEC", memory_conf["GGUF_MTP_FILE"].empty() ? "1" : nullptr);
+        if (!gguf) SetEnvironmentVariableA("QWENOX_GGUF_MTP", nullptr);
+        const bool use_draft = gguf ? !memory_conf["GGUF_MTP_FILE"].empty() : !mtp_file.empty();
+        SetEnvironmentVariableA("QWENOX_NOSPEC", use_draft ? nullptr : "1");
+        if (!gguf && !rckpt_max) SetEnvironmentVariableA("QWENOX_RCKPT", "0");
         SetEnvironmentVariableA("QWENOX_KV_TYPE", "bf16");
         SetEnvironmentVariableA("QWENOX_MTP_KV_TYPE", "bf16");
         std::string cache = cfg_optional("KVSNAP_DIR", "");
         if (cache.empty()) cache = "data/kvsnap";
         SetEnvironmentVariableA("QWENOX_KVSNAP_DIR", (cache + "/qwen4-35b-v018").c_str());
-        const std::string libs = g_root + "/" + runtime;
-        SetEnvironmentVariableA("ROCBLAS_TENSILE_LIBPATH", (libs + "/rocblas/library/gfx1151").c_str());
-        SetEnvironmentVariableA("HIPBLASLT_TENSILE_LIBPATH", (libs + "/hipblaslt/library/gfx1151").c_str());
+        const auto libs = std::filesystem::u8path(g_root) / std::filesystem::u8path(runtime);
+        SetEnvironmentVariableA("ROCBLAS_TENSILE_LIBPATH", (libs/"rocblas/library/gfx1151").make_preferred().u8string().c_str());
+        SetEnvironmentVariableA("HIPBLASLT_TENSILE_LIBPATH", (libs/"hipblaslt/library/gfx1151").make_preferred().u8string().c_str());
     }
     printf("Memory plan: %s, %s, need %s GiB / budget %s GiB (weights %s, KV %s, workspace %s, reserve %s)\n",
            memory_plan.backend.c_str(),memory_plan.kv_precision.c_str(),launcher_memory::gib(memory_plan.required).c_str(),

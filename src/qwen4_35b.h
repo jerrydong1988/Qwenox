@@ -1,12 +1,14 @@
-// Windows companion runtime for the official Qwen4-35B-A3B GGUF geometry.
+// Windows companion runtime for the official Qwen4-35B-A3B geometry.
 // The memory terms follow the BF16 layout of Qwenox v0.1.8's launcher.
 #pragma once
 
 #include "gguf.h"
+#include "hgn.h"
 #include "qwen4_runtime_paths.h"
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 
@@ -18,6 +20,60 @@ inline bool matches(const gguf::File& f) {
     return f.arch() == "qwen4exp" && f.kv_i("qwen4exp.embedding_length", 0) == 2048 &&
            f.kv_i("qwen4exp.expert_count", 0) == 256 && f.kv_i("qwen4exp.expert_used_count", 0) == 8 &&
            f.kv_i("qwen4exp.expert_feed_forward_length", 0) == 512;
+}
+
+inline bool shape(const hgn::Tensor* tensor, std::initializer_list<uint64_t> dims) {
+    return tensor && tensor->ndims == dims.size() && std::equal(dims.begin(), dims.end(), tensor->dims);
+}
+
+inline bool matches(const hgn::Checkpoint& base) {
+    return shape(base.find("embed_tokens.weight"), {248320, 2048}) &&
+           shape(base.find("layers.39.mlp.experts.down_proj.weight"), {256, 2048, 512}) &&
+           shape(base.find("layers.39.mlp.experts.gate_up_proj.weight"), {256, 1024, 2048}) &&
+           !base.find("layers.40.mlp.experts.down_proj.weight");
+}
+
+inline uint64_t resident(const hgn::Checkpoint& model) {
+    uint64_t total = 0;
+    for (const auto& entry : model.tensors()) {
+        const auto& t = entry.second;
+        // These tables stay mapped on the host in the companion engine.
+        if (t.dtype == 4 || t.name == "layers.1.ple.ngram_embedding.weight" ||
+            t.name.rfind("mtp.spec_cost.", 0) == 0) continue;
+        total += (t.data_size + 255) & ~uint64_t(255);
+    }
+    return total;
+}
+
+inline uint64_t hgn_weights(hgn::Checkpoint& base, const std::string& ngram, const std::string& draft,
+                            const std::string& vision, const std::string& overlay) {
+    if (!overlay.empty()) base.add_overlay(overlay.c_str());
+    if (!ngram.empty()) base.add_overlay(ngram.c_str());
+    const auto* table = base.find("layers.1.ple.ngram_embedding.weight");
+    if (!table || table->ndims != 3 || table->dims[0] != 128 || table->dims[2] != 128)
+        throw std::runtime_error("Qwen4-35B HGN requires its matching PLE n-gram table");
+    if (!draft.empty()) {
+        // The base can already contain an MTP head. Check the selected sidecar itself.
+        const auto* old = base.find("mtp.fc_hidden.weight");
+        const auto* old_data = old ? old->data : nullptr;
+        base.add_overlay(draft.c_str());
+        const auto* fc = base.find("mtp.fc_hidden.weight");
+        if (!shape(fc, {2048, 2048}) || fc->data == old_data ||
+            !shape(base.find("mtp.layers.0.mlp.experts.gate_up_proj.weight"), {256, 1024, 2048}))
+            throw std::runtime_error("Incompatible Qwen4-35B HGN draft head");
+    }
+    uint64_t total = resident(base);
+    if (!vision.empty()) {
+        struct Tower : hgn::Checkpoint {
+            using hgn::Checkpoint::Checkpoint;
+            ~Tower() { close(); }
+        } tower(vision.c_str());
+        const auto* out = tower.find("visual.merger.linear_fc2.weight");
+        if (!out || out->ndims != 2 || out->dims[0] != 2048)
+            throw std::runtime_error("Qwen4-35B requires a 2048-dimensional vision projector");
+        total += resident(tower);
+    }
+    return total;
 }
 
 inline uint64_t resident(const gguf::File& f) {

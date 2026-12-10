@@ -65,7 +65,7 @@ def one(items):
     return items[0]
 def check_desired(d):
     if not isinstance(d,dict) or not isinstance(d.get('model'),str) or not re.fullmatch(r'[A-Za-z0-9_.:/-]{1,128}',d['model']):raise SyncError('Invalid model ID')
-    if type(d.get('context')) is not int or not 1024<=d['context']<=524288:raise SyncError('Invalid context capacity')
+    if type(d.get('context')) is not int or not 1024<=d['context']<=1048576:raise SyncError('Invalid context capacity')
     if not re.fullmatch(r'http://(?:127\.0\.0\.1|localhost):\d{1,5}/v1',d.get('base_url','')):raise SyncError('Only a local API can be synchronized')
     if 'sync_api_key' in d and type(d['sync_api_key']) is not bool:raise SyncError('Invalid credential synchronization option')
 

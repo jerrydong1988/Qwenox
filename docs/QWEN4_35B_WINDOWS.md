@@ -1,6 +1,6 @@
-# Windows 日用启动器的 Qwen4-35B-A3B GGUF 支持
+# Windows 日用启动器的 Qwen4-35B-A3B 支持
 
-官方 v0.1.6 开始支持 Qwen4-35B-A3B。自维护启动器根据 GGUF 中的模型维度选择引擎。Flash 继续用自维护引擎，35B 使用独立目录中的官方 v0.1.8 gfx1151 Windows 引擎、同包 ROCm 运行库和计算内核。两条路径共用启动器、服务地址和原有认证设置。[官方 v0.1.8 发布](https://github.com/IIIIIllllIIIIIlllll/Qwenox/releases/tag/v0.1.8)
+官方 v0.1.6 开始支持 Qwen4-35B-A3B。自维护启动器根据 HGN 或 GGUF 的模型维度选择引擎。Flash 使用自维护引擎，35B 使用独立目录中的官方 v0.1.8 gfx1151 Windows 引擎、同包 ROCm 运行库和计算内核。两条路径共用启动器、服务地址和原有认证设置。[官方 v0.1.8 发布](https://github.com/IIIIIllllIIIIIlllll/Qwenox/releases/tag/v0.1.8)
 
 ## 已验证的启动方案
 
@@ -10,12 +10,13 @@
 | Qwen4-35B-A3B · UD-Q8_K_XL | Unsloth，两分片 | 同目录系列 Q8_0 | BF16 |
 | Qwen4-35B-A3B Uncensored · Q4_K_M | OpenUncensored，单文件 | 同系列 Q4_K_M | BF16 |
 | Qwen4-35B-A3B Uncensored · Q8_0 | OpenUncensored，单文件 | 同系列 Q8_0 | BF16 |
+| Qwen4-35B-A3B Uncensored · HGN HT4 · 1M | wanleung HT4，独立 n-gram PLE 表 | drafter-v2，chain，gamma 4 | 纯文本 |
 
-四个方案均设为单请求 262144 token、单槽、2048-token 预填充块，使用 BF16 分页 KV。模型元数据中的原生上下文为 1048576，方案使用原生 RoPE。每种量化都有独立 API 模型名和 token 缓存文件。35B 的磁盘 KV 快照位于所选缓存根目录的 `qwen4-35b-v018` 子目录。
+五个日用方案均采用原生上下文 **1,048,576 token**、单槽、同容量的 BF16 分页 KV 池和 2,048-token 预填充块。`ROPE_FACTOR=1`，每种量化都有独立 API 模型名。GGUF 沿用各自的 MTP 和缓存设置。HGN 使用配套 PLE 和 drafter-v2，并按本机实测配置关闭磁盘 KV 快照、循环状态检查点和 API token 缓存。
 
 35B 分支按 GGUF 的 `qwen4exp` 元数据识别 2048 隐藏维、256 个专家、top-8 和 512 专家中间维度。启动前读取全部分片，检查主干、MTP 及视觉投影的尺寸。内存估算分别计入驻留权重、KV、工作区和余量。PLE 大表从映射文件读取。最终分配由引擎完成。
 
-35B API 使用自维护的鉴权、CORS、Chat Completions、Responses 和 Messages 代码，并通过官方同版本的 Jinja 解释器渲染模型文件中的 `tokenizer.chat_template`。启动器把选中的模型文件同时传给推理引擎和 API。外置 MTP 路径为空时关闭投机草稿。
+35B API 使用自维护的鉴权、CORS、Chat Completions、Responses 和 Messages 代码，并通过官方同版本的 Jinja 解释器渲染 GGUF 中的 `tokenizer.chat_template`。GGUF 方案把主文件同时传给引擎和 API。HGN 方案将主权重、PLE 和草稿文件传给引擎，API 从 `TOKENIZER_DIR` 指定的同源 Uncensored Q4_K_M GGUF 读取词表和聊天模板，该 GGUF 需保留在原路径。外置 MTP 路径为空时关闭投机草稿。
 
 ## 构建和安装
 
@@ -32,6 +33,8 @@ python tools/install_qwen4_runtime.py --archive /path/to/qwenox-0.1.8-win64.zip 
 
 ## 验证与后续同步
 
-2026-12-10 在 Windows gfx1151 上通过正式安装的程序验证了四个 35B 方案。每个方案都加载了独立 MTP 和输出维度 2048 的视觉投影，文字短请求均返回 `42` 和 `stop`。两种 Flash 方案也各完成了一次短请求。四份 GGUF 的模板与 Python Jinja2 逐字节对照共 108 项，全部通过。[验证数据](benchmarks/qwen4-35b-windows-20261210.json)
+2026-12-10，四个 GGUF 方案先在 256K 完成初次验证。每个方案都加载了独立 MTP 和输出维度 2048 的视觉投影，文字短请求均返回 `42` 和 `stop`。两种 Flash 方案也各完成了一次短请求。四份 GGUF 的模板与 Python Jinja2 逐字节对照共 108 项，全部通过。[256K 验证数据](benchmarks/qwen4-35b-windows-20261210.json)
+
+同日将五个 35B 方案切到原生 1M 后，逐个从启动器启动。API 报告的单请求上下文和 KV 池均为 1,048,576，五套权重均完成文字短请求，草稿提议均出现在引擎日志中。DeepSeek Harness 和 Zcode 的已保存连接共通过十组模型列表与聊天检查，四套 GGUF 均正确识别红色测试图。测试覆盖 1M 的启动分配和短请求；完整长度提示的生成质量未评测。部署目录的 `deployment-qwen4-1m-20261210.json` 记录了各方案、实测分配和程序校验值。
 
 后续上游同步优先核对新模型、权重与 KV 格式、聊天模板和 API 能力。升级 35B 引擎时，同时核对官方发布 SHA、配套 HIP 库、INFO/GEN 协议和内存估算，再通过正式启动入口验证对应权重。模板对照可用 `tools/qwen4_template_ab_test.py --gguf FIRST_SHARD` 重跑。

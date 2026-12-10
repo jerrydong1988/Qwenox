@@ -1541,9 +1541,9 @@ void handle_config_get(const http::Request& q, http::Response* r, http::Stream*)
         }
         const std::string tok = resolved(g_conf, "TOKENIZER_DIR");
         json tj;
-        tj["path"] = tok + "/tokenizer.json";
-        tj["exists"] = file_exists(tok + "/tokenizer.json") ||
-                       file_exists(tok + "\\tokenizer.json");
+        const std::string asset = qwen4_35b::is_gguf_path(tok) ? tok : tok + "/tokenizer.json";
+        tj["path"] = asset;
+        tj["exists"] = file_exists(asset);
         files["TOKENIZER_JSON"] = std::move(tj);
     }
     j["files"] = std::move(files);
@@ -1555,8 +1555,8 @@ void handle_config_get(const http::Request& q, http::Response* r, http::Stream*)
                          {"pool", p.pool}, {"required_pool", p.required},
                          {"automatic", p.automatic}, {"error", p.error}};
         j["memory"] = memory_for(g_conf,config_wv);
-        if (j["memory"].value("backend", std::string()) == qwen4_35b::backend)
-            j["capacity"]["backend"] = qwen4_35b::backend;
+        const auto backend = j["memory"].value("backend", std::string());
+        if (qwen4_35b::uses_companion(backend)) j["capacity"]["backend"] = backend;
     }
     // 端口与编译产物预检
     json ports;
@@ -1568,7 +1568,7 @@ void handle_config_get(const http::Request& q, http::Response* r, http::Stream*)
     j["ports"] = std::move(ports);
     json bins;
 #ifdef _WIN32
-    const bool q4 = j["memory"].value("backend", std::string()) == qwen4_35b::backend;
+    const bool q4 = qwen4_35b::uses_companion(j["memory"].value("backend", std::string()));
     const std::string runtime = q4 ? qwen4_35b::directory : "build";
     bins["api"] = file_exists(runtime + "/" + (q4 ? qwen4_35b::api : "qwenox-win.exe"));
     bins["engine"] = file_exists(runtime + "/" + (q4 ? qwen4_35b::engine : "qwenox-engine-win.exe"));

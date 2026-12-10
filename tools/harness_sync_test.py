@@ -6,6 +6,12 @@ import harness_sync as h
 
 MODEL='qwen3.8-27b-hgn';URL='http://127.0.0.1:18861/v1';SECRET='DO-NOT-EXPOSE-TEST-CREDENTIAL'
 class SyncTests(unittest.TestCase):
+    def test_one_million_token_launcher_context(self):
+        params={'model': 'qwen4-35b-a3b-uncensored-hgn-ht4', 'context': 1048576, 'base_url': URL}
+        h.check_desired(params)
+        with self.assertRaises(h.SyncError):
+            h.check_desired({**params, 'context': 1048577})
+
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(prefix="qwenox-sync-test-");self.home=Path(self.tmp.name)/'home';self.root=Path(self.tmp.name)/'deployment';self.root.mkdir()
         self.desired={'model':MODEL,'context':262144,'base_url':URL}
