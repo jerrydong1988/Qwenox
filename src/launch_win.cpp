@@ -1151,8 +1151,9 @@ int main(int argc, char** argv) {
     fflush(stdout); // fail() terminates through ExitProcess; keep --check evidence.
     if(!memory_plan.available||!memory_plan.allowed)fail(memory_plan.error);
     g_qwen4_35b = qwen4_35b::uses_companion(memory_plan.backend);
-    if (g_qwen4_35b && !gguf && !qwen4_35b::is_gguf_path(tokenizer_dir))
-        fail("Qwen4-35B HGN 需要包含匹配词表与聊天模板的 GGUF：TOKENIZER_DIR");
+    if (memory_plan.backend == qwen4_35b::hgn_backend && !qwen4_35b::is_gguf_path(tokenizer_dir) &&
+        !file_exists(tokenizer_dir + "/chat_template.jinja"))
+        fail("Qwen4-35B HGN 找不到聊天模板：" + tokenizer_dir + "/chat_template.jinja");
     const std::string runtime = g_qwen4_35b ? qwen4_35b::directory : "build";
     if (!file_exists(engine_executable())) fail("缺少推理引擎：" + engine_executable());
     if (!file_exists(api_executable())) fail("缺少 API：" + api_executable());

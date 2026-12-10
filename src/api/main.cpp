@@ -1132,7 +1132,7 @@ bool stream_wants_usage(const json& body) {
 chat_template::Options model_chat_options(const json& body) {
     chat_template::Options opts;
 #ifdef QWENOX_QWEN4_API
-    opts.jinja_source = &g_tok.gguf_template();
+    opts.jinja_source = &g_tok.chat_template();
     require_optional_boolean(body, "preserve_reasoning");
     require_optional_boolean(body, "auto_disable_thinking_with_tools");
     if (body.contains("preserve_reasoning")) opts.preserve_reasoning = &body["preserve_reasoning"];
@@ -1154,7 +1154,7 @@ const json* normalize_reasoning_effort(const json* value, json* storage) {
     if (value == nullptr || value->is_null()) return nullptr;
     if (!value->is_string()) http::fail(400, "reasoning_effort must be a string");
 #ifdef QWENOX_QWEN4_API
-    // The embedded template defines the valid effort names for this model.
+    // The model's chat template defines its valid effort names.
     return value;
 #else
     const std::string& effort = value->get_ref<const std::string&>();
@@ -3188,8 +3188,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 #ifdef QWENOX_QWEN4_API
-    if (g_tok.gguf_template().empty()) {
-        fprintf(stderr, "Qwen4 API requires tokenizer.chat_template in the model GGUF\n");
+    if (g_tok.chat_template().empty()) {
+        fprintf(stderr, "Qwen4 API requires tokenizer.chat_template in %s\n", g_cfg.tokenizer_dir.c_str());
         return 1;
     }
 #endif

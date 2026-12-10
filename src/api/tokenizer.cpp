@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <utility>
@@ -380,6 +381,31 @@ size_t match_pretoken(const std::vector<CP>& s, size_t i) {
     return i;  // unreachable for valid input; caller skips one codepoint
 }
 
+#ifdef QWENOX_QWEN4_API
+bool read_directory_template(const std::string& dir, std::string& text, std::string* err) {
+    const auto path = std::filesystem::u8path(dir) / "chat_template.jinja";
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        if (err) *err = "cannot open " + path.u8string();
+        return false;
+    }
+    // Match Jinja text-file loading on CRLF, LF and CR checkouts.
+    for (char ch; file.get(ch);) {
+        if (ch == '\r') {
+            if (file.peek() == '\n') file.get();
+            ch = '\n';
+        }
+        text.push_back(ch);
+    }
+    if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);
+    if (file.bad() || text.find_first_not_of(" \t\n") == std::string::npos) {
+        if (err) *err = "empty or unreadable chat template: " + path.u8string();
+        return false;
+    }
+    return true;
+}
+#endif
+
 }  // namespace
 
 namespace gdec {
@@ -388,7 +414,16 @@ bool Tokenizer::load_preferred(const std::string& source, const std::string& fal
                                const std::string& bundled_dir, std::string* err) {
     std::string ext = source.size() < 5 ? "" : source.substr(source.size() - 5);
     for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (ext != ".gguf") return load(source, err);
+    if (ext != ".gguf") {
+        Tokenizer candidate;
+        if (!candidate.load(source, err)) return false;
+#ifdef QWENOX_QWEN4_API
+        if (!read_directory_template(source, candidate.chat_template_, err)) return false;
+        fprintf(stderr, "qwenox: using tokenizer.json and chat_template.jinja from %s\n", source.c_str());
+#endif
+        *this = std::move(candidate);
+        return true;
+    }
 
     std::string errors;
     Tokenizer embedded;
@@ -416,7 +451,7 @@ bool Tokenizer::load_preferred(const std::string& source, const std::string& fal
 
 bool Tokenizer::load(const std::string& dir, std::string* err) {
     init_alphabet();
-    std::ifstream f(dir + "/tokenizer.json");
+    std::ifstream f(std::filesystem::u8path(dir) / "tokenizer.json");
     if (!f) {
         if (err) *err = "cannot open " + dir + "/tokenizer.json";
         return false;
@@ -472,7 +507,7 @@ bool Tokenizer::load_gguf(const std::string& path, std::string* err) {
 #ifdef QWENOX_QWEN4_API
     const auto tpl = kv.find("tokenizer.chat_template");
     if (tpl != kv.end() && !tpl->second.is_array && tpl->second.type == 8)
-        gguf_template_ = tpl->second.s;
+        chat_template_ = tpl->second.s;
 #endif
     return from_json_text(j.dump(), path + " (GGUF metadata)", err);
 }

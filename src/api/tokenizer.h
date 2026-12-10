@@ -90,6 +90,7 @@ class Tokenizer {
 
     // A GGUF supplies its own vocabulary. Older GGUFs may need the configured
     // HF directory or the bundled one. A directory source is itself authoritative.
+    // The 35B API also reads chat_template.jinja from an explicit directory.
     bool load_preferred(const std::string& source, const std::string& fallback_dir,
                         const std::string& bundled_dir, std::string* err = nullptr);
 
@@ -139,7 +140,7 @@ class Tokenizer {
     bool is_added_token(int id) const { return added_special_.count(id) != 0; }
     int vocab_size() const { return static_cast<int>(id_to_token_.size()); }
 #ifdef QWENOX_QWEN4_API
-    const std::string& gguf_template() const { return gguf_template_; }
+    const std::string& chat_template() const { return chat_template_; }
 #endif
     int eos_token_id() const { return eos_id_; }   // <|im_end|>
     int pad_token_id() const { return pad_id_; }   // <|endoftext|>
@@ -157,7 +158,7 @@ class Tokenizer {
 
     std::unordered_map<std::string, int> vocab_;      // token str -> id
 #ifdef QWENOX_QWEN4_API
-    std::string gguf_template_;
+    std::string chat_template_;
 #endif
     std::vector<std::string> id_to_token_;            // id -> token str
     // Merge table: (left_id, right_id) -> (rank << 32) | merged_id.

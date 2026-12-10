@@ -77,7 +77,7 @@ zh:{
   pre_fail:"以下检查没通过：\n{list}\n\n仍要启动吗？",
   ck:{MODEL_FILE:"主模型",NGRAM_FILE:"n-gram 表",OVERLAY_FILE:"overlay",MTP_FILE:"MTP 草稿",
       VISION_FILE:"视觉塔",GGUF_FILE:"GGUF 主模型",GGUF_MTP_FILE:"MTP 草稿",GGUF_VISION_FILE:"视觉塔",
-      TOKENIZER_JSON:"tokenizer.json",api:"API 程序",engine:"引擎程序",kernel_db:"kernel 库",
+      TOKENIZER_JSON:"词表",CHAT_TEMPLATE:"聊天模板",api:"API 程序",engine:"引擎程序",kernel_db:"kernel 库",
       scripts:"启动脚本",eport:"引擎端口",aport:"API 端口"},
   ck_off:"未启用", ck_empty:"未填写", ck_free:"空闲", ck_busy:"被占用", ck_missing:"缺少",
   log:"日志", log_engine:"引擎", log_api:"API", log_script:"启动脚本", log_launcher:"启动器",
@@ -149,7 +149,7 @@ en:{
   pre_fail:"These checks failed:\n{list}\n\nStart anyway?",
   ck:{MODEL_FILE:"main model",NGRAM_FILE:"n-gram table",OVERLAY_FILE:"overlay",MTP_FILE:"MTP draft",
       VISION_FILE:"vision tower",GGUF_FILE:"GGUF model",GGUF_MTP_FILE:"MTP draft",GGUF_VISION_FILE:"vision tower",
-      TOKENIZER_JSON:"tokenizer.json",api:"API binary",engine:"engine binary",kernel_db:"kernel db",
+      TOKENIZER_JSON:"Tokenizer",CHAT_TEMPLATE:"Chat template",api:"API binary",engine:"engine binary",kernel_db:"kernel db",
       scripts:"launch scripts",eport:"engine port",aport:"API port"},
   ck_off:"disabled", ck_empty:"empty", ck_free:"free", ck_busy:"in use", ck_missing:"missing",
   log:"Logs", log_engine:"Engine", log_api:"API", log_script:"Launch script", log_launcher:"Launcher",
@@ -224,7 +224,7 @@ const FIELDS = [
   {k:"GGUF_VISION_FILE", tab:"w", wv:["gguf"], type:"file", opt:1, ext:[".gguf"], nameZh:"视觉塔（mmproj）", nameEn:"Vision (mmproj)",
    helpZh:"关闭后不支持图片输入", helpEn:"Off = no image input"},
   {k:"TOKENIZER_DIR", tab:"w", wv:["v1","v2"], type:"dir", req:1, tok:1, nameZh:"分词器", nameEn:"Tokenizer",
-   helpZh:"选择含 tokenizer.json 的目录。Windows 上的 Qwen4-35B HGN 请选择含同模型词表和聊天模板的 GGUF 文件。", helpEn:"Select a directory containing tokenizer.json. For Qwen4-35B HGN on Windows, select a GGUF with the matching vocabulary and chat template."},
+   helpZh:"选择含 tokenizer.json 的目录。Windows 上的 Qwen4-35B HGN 还需同目录的 chat_template.jinja，也可选用内嵌两者的 GGUF。", helpEn:"Select a directory containing tokenizer.json. Qwen4-35B HGN on Windows also reads chat_template.jinja from that directory, or accepts a GGUF containing both."},
   // ---- 推理：上下文与并发 ----
   {k:"MAX_CONTEXT", tab:"i", grp:"ctx", type:"ctx", nameZh:"单请求上下文", nameEn:"Context per request",
    helpZh:"单条请求输入+输出上限，也是 KV 池默认大小", helpEn:"Per-request input+output cap; also the default KV pool size"},
@@ -991,6 +991,8 @@ function preflight(){
   }
   if (wv !== "gguf" && fl.TOKENIZER_JSON)
     out.push({k:"TOKENIZER_JSON", st: fl.TOKENIZER_JSON.exists ? "ok" : "bad", note: fl.TOKENIZER_JSON.path});
+  if (fl.CHAT_TEMPLATE)
+    out.push({k:"CHAT_TEMPLATE", st: fl.CHAT_TEMPLATE.exists ? "ok" : "bad", note: fl.CHAT_TEMPLATE.path});
   for (const [k, v] of Object.entries(c.binaries || {}))
     out.push({k, st: v ? "ok" : "bad", note: v ? "" : t("ck_missing")});
   if (!ACTIVE.includes(S.svc.state) && c.ports){

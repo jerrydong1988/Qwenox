@@ -1557,6 +1557,13 @@ void handle_config_get(const http::Request& q, http::Response* r, http::Stream*)
         j["memory"] = memory_for(g_conf,config_wv);
         const auto backend = j["memory"].value("backend", std::string());
         if (qwen4_35b::uses_companion(backend)) j["capacity"]["backend"] = backend;
+        if (backend == qwen4_35b::hgn_backend) {
+            const auto tok = resolved(g_conf, "TOKENIZER_DIR");
+            if (!qwen4_35b::is_gguf_path(tok)) {
+                const auto path = tok + "/chat_template.jinja";
+                j["files"]["CHAT_TEMPLATE"] = {{"path", path}, {"exists", file_exists(path)}};
+            }
+        }
     }
     // 端口与编译产物预检
     json ports;
