@@ -863,7 +863,7 @@ async function ensureModelBackend(){
 let memoryPlanState={signature:null,plan:null,pending:false};
 function memoryValues(){
   const values={...(S.cfg?.values||{}),...collectAll()},out={};
-  const keys=new Set(["MODEL_FILE","NGRAM_FILE","OVERLAY_FILE","MTP_FILE","GGUF_FILE","GGUF_MTP_FILE","MAX_CONTEXT","PARALLEL","KV_PAGED","KV_POOL_MODE","KV_POOL_TOKENS","PREFILL_CHUNK"]);
+  const keys=new Set(["MODEL_FILE","NGRAM_FILE","OVERLAY_FILE","MTP_FILE","GGUF_FILE","GGUF_MTP_FILE","GGUF_VISION_FILE","MAX_CONTEXT","PARALLEL","KV_PAGED","KV_POOL_MODE","KV_POOL_TOKENS","PREFILL_CHUNK"]);
   for(const [k,v] of Object.entries(values))if(keys.has(k)||(/^(GDEC_|SPEC_|V2_)/.test(k)&&!k.startsWith("GDEC_API_")))out[k]=v;
   return out;
 }
@@ -1223,7 +1223,10 @@ function renderCapacitySummary(){
   if(memory?.available){
     host.append(el("p",{class:memory.within_arena_budget?"fhelp":"capacity-warning",text:say(`设备内存预估 ${memory.required_gib.toFixed(1)} GiB · ${memoryBudgetLabel(memory)} ${memory.budget_gib.toFixed(1)} GiB · ${memory.kv_precision}`,`Estimated device memory ${memory.required_gib.toFixed(1)} GiB · ${memoryBudgetLabel(memory)} ${memory.budget_gib.toFixed(1)} GiB · ${memory.kv_precision}`)}));
     host.append(el("p",{class:"fhelp",text:say(`权重 ${memory.weights_gib.toFixed(1)} + KV ${memory.kv_gib.toFixed(1)} + 工作区 ${memory.workspace_gib.toFixed(1)} + 预留 ${memory.reserve_gib.toFixed(1)} GiB`,`Weights ${memory.weights_gib.toFixed(1)} + KV ${memory.kv_gib.toFixed(1)} + workspace ${memory.workspace_gib.toFixed(1)} + reserve ${memory.reserve_gib.toFixed(1)} GiB`)}));
-    if(!memory.within_arena_budget)host.append(el("p",{class:"capacity-warning",role:"status",text:memoryBudgetMessage(memory)}));
+    if(!memory.allowed)host.append(el("p",{class:"capacity-warning",role:"alert",text:memory.backend==="flash_gguf_ht4r"
+      ?say("当前 Flash 引擎只支持估算内嵌 HT4R 权重的显存。启动此模型需要 HT4R 推理内核。","Flash can estimate embedded HT4R weights. Starting this model requires HT4R inference kernels.")
+      :memory.error}));
+    else if(!memory.within_arena_budget)host.append(el("p",{class:"capacity-warning",role:"status",text:memoryBudgetMessage(memory)}));
   }else host.append(el("p",{class:"fhelp",text:memory?say("暂不能估算内存，请核对权重文件；启动前必须通过内存检查。","Memory cannot be estimated yet. Check the weight files; a memory check is required before startup."):say("正在按权重和 KV 布局估算内存…","Estimating memory from weights and KV layout…")}));
   if(c.shared)host.append(el("p",{class:"capacity-warning",text:say("共享池小于各路满上下文之和。长请求可能排队，每路上限仍保持不变。","The shared pool cannot hold every slot at full length. Long requests may queue; the per-request limit is unchanged.")}));
   host.append(el("button",{class:"btn ghost mini",text:say("保存并检查客户端容量","Save and check client limits"),disabled:syncBusy||Object.keys(validate(S.draft)).length>0,onclick:async()=>{if(isDirty()&&!(await saveDraft()))return;gotoTab("h");await previewHarness();}}));

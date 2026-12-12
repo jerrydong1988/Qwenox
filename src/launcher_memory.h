@@ -91,7 +91,7 @@ inline Metadata metadata(const svcconf::Conf& c,bool gguf,bool q27,const Env& en
   struct MappingScope { bool meta=gguf_map::g_metadata_only,native=gguf_map::g_native_dense;~MappingScope(){gguf_map::g_metadata_only=meta;gguf_map::g_native_dense=native;} } scope;
   if(gguf){
     if(env.count("GDEC_GGUF_DENSE_FILTER"))throw std::runtime_error("Memory estimation does not support filtered GGUF tensors");
-    base=std::make_unique<gguf::File>();base->open(path("GGUF_FILE"));
+    base=std::make_unique<gguf::File>();base->open(path("GGUF_FILE"), /*allow_ht4r=*/true);
     auto sidecar=path("GGUF_MTP_FILE");if(!sidecar.empty()){draft=std::make_unique<gguf::File>();draft->open(sidecar);}
     if(qwen4_35b::matches(*base)){
 #ifdef _WIN32
@@ -102,6 +102,22 @@ inline Metadata metadata(const svcconf::Conf& c,bool gguf,bool q27,const Env& en
 #else
       throw std::runtime_error("This launcher requires the Windows Qwen4-35B companion runtime");
 #endif
+    }
+    if (base->has_ht4r()) {
+      // The local Flash backend has no HT4R kernels. Report the footprint
+      // without feeding the replaced tensors into the standard GGUF mapper.
+      const FlashShape flash;
+      if (base->arch() != "qwen4exp" || base->kv_i("qwen4exp.embedding_length", 0) != flash.d ||
+          base->kv_i("qwen4exp.expert_count", 0) != flash.experts ||
+          base->kv_i("qwen4exp.expert_feed_forward_length", 0) != flash.moe_mid)
+        throw std::runtime_error("Unsupported Flash HT4R model geometry");
+      m.backend = "flash_gguf_ht4r";
+      m.mtp = bool(draft) || base->kv_i("qwenox.ht4r.mtp", 0) > 0;
+      m.weights = qwen4_35b::resident(*base);
+      if (draft) m.weights += qwen4_35b::resident(*draft);
+      if (cache.size() >= 12) cache.clear();
+      cache[identity] = m;
+      return m;
     }
     ck=std::make_unique<hgn::Checkpoint>();gguf_map::g_metadata_only=true;gguf_map::g_native_dense=value("GDEC_GGUF_NATIVE","1")!="0";
     gguf_map::build(*ck,*base,draft.get());
@@ -214,8 +230,12 @@ inline Plan evaluate(const svcconf::Conf& c,const std::string& wv,Device hardwar
       out.reserve=std::min<uint64_t>(uint64_t(slack*GiB),out.weights+work<out.budget?out.budget-out.weights-work:0);
       out.required=out.weights+work+out.reserve;
     }
-    out.available=true;out.allowed=true;out.within_arena_budget=out.required<=out.budget;
-    if(!out.within_arena_budget)out.error="Memory estimate "+gib(out.required)+" GiB exceeds the "+gib(out.budget)+" GiB main arena budget; additional allocations may use shared memory. Startup is allowed; actual allocation determines success.";
+    out.available = true;
+    out.allowed = model.backend != "flash_gguf_ht4r";
+    out.within_arena_budget = out.required <= out.budget;
+    if (!out.allowed)
+      out.error = "Embedded HT4R GGUF is estimate-only on the Flash backend. Startup requires HT4R kernels.";
+    else if(!out.within_arena_budget)out.error="Memory estimate "+gib(out.required)+" GiB exceeds the "+gib(out.budget)+" GiB main arena budget; additional allocations may use shared memory. Startup is allowed; actual allocation determines success.";
   }catch(const std::exception& e){
     std::string detail=e.what();
 #ifdef _WIN32

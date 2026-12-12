@@ -39,6 +39,7 @@ enum Type : uint32_t {
   Q2_K = 10, Q3_K = 11, Q4_K = 12, Q5_K = 13, Q6_K = 14, Q8_K = 15,
   IQ3_XXS = 18, IQ4_NL = 20, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23,
   I8 = 24, I16 = 25, I32 = 26, I64 = 27, F64 = 28, BF16 = 30, Q2_0 = 42,
+  QWENOX_HT4R = 257,
 };
 
 // (elements per block, bytes per block); {0,0} = unsupported.
@@ -66,6 +67,7 @@ inline void block_info(uint32_t t, uint32_t& be, uint32_t& bb) {
     case IQ3_XXS: be = 256; bb = 98; return;
     case IQ2_S: be = 256; bb = 82; return;
     case Q2_0: be = 64; bb = 18; return;
+    case QWENOX_HT4R: be = 128; bb = 64; return;
     default: be = 0; bb = 0; return;
   }
 }
@@ -79,6 +81,7 @@ inline const char* type_name(uint32_t t) {
     case Q6_K: return "Q6_K"; case IQ4_NL: return "IQ4_NL"; case IQ4_XS: return "IQ4_XS";
     case IQ3_S: return "IQ3_S"; case IQ3_XXS: return "IQ3_XXS";
     case IQ2_S: return "IQ2_S"; case Q2_0: return "Q2_0";
+    case QWENOX_HT4R: return "QWENOX_HT4R";
     case I32: return "I32"; case I64: return "I64";
     default: return "?";
   }
@@ -150,7 +153,8 @@ class File {
   }
 
   // Opens `path`; if it matches *-0000i-of-0000n.gguf all n shards are opened.
-  void open(const std::string& path) {
+  // Only the launcher inspects HT4R. The native Flash loader lacks these kernels.
+  void open(const std::string& path, bool allow_ht4r = false) {
     std::vector<std::string> files{path};
     size_t p = path.rfind("-of-");
     if (p != std::string::npos && p >= 6 && path.size() == p + 4 + 5 + 5 &&
@@ -164,7 +168,7 @@ class File {
         files.push_back(stem + buf);
       }
     }
-    for (size_t i = 0; i < files.size(); i++) map_shard(files[i], (int)i);
+    for (size_t i = 0; i < files.size(); i++) map_shard(files[i], (int)i, allow_ht4r);
   }
 
   const Tensor* find(const std::string& n) const {
@@ -199,8 +203,10 @@ class File {
   const std::unordered_map<std::string, Value>& kvs() const { return kv_; }
   const std::vector<Mapping>& mappings() const { return maps_; }
   std::string arch() const { return kv_s("general.architecture"); }
+  bool has_ht4r() const { return has_ht4r_; }
 
  private:
+  bool has_ht4r_ = false;
   std::vector<Mapping> maps_;
   std::unordered_map<std::string, Tensor> index_;
   std::vector<std::string> order_;
@@ -244,7 +250,7 @@ class File {
     }
   }
 
-  void map_shard(const std::string& path, int shard) {
+  void map_shard(const std::string& path, int shard, bool allow_ht4r) {
     Mapping m;
     m.path = path;
 #ifdef _WIN32
@@ -334,10 +340,18 @@ class File {
       uint32_t be, bb;
       block_info(t.type, be, bb);
       if (!be) throw std::runtime_error("gguf: unsupported type for " + t.name);
+      if (t.type == QWENOX_HT4R) {
+        if (!allow_ht4r) throw std::runtime_error("gguf: unsupported HT4R tensor " + t.name);
+        // Trellis-4 tiles span both axes. Reject partial tiles before computing bytes.
+        if ((t.nd != 2 && t.nd != 3) || !t.ne[0] || !t.ne[1] || !t.ne[2] ||
+            t.ne[0] % 128 || t.ne[1] % 128 || t.ne[0] > UINT64_MAX / t.ne[1] / t.ne[2])
+          throw std::runtime_error("gguf: invalid HT4R grid for " + t.name);
+        has_ht4r_ = true;
+      }
       t.nbytes = t.numel() / be * bb;
-      t.file_off = base + offs[i];
-      if (t.file_off + t.nbytes > m.len)
+      if (base > m.len || offs[i] > m.len - base || t.nbytes > m.len - base - offs[i])
         throw std::runtime_error("gguf: tensor past EOF: " + t.name);
+      t.file_off = base + offs[i];
       t.data = m.base + t.file_off;
       if (index_.count(t.name)) throw std::runtime_error("gguf: duplicate " + t.name);
       order_.push_back(t.name);

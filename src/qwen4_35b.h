@@ -86,15 +86,61 @@ inline uint64_t resident(const gguf::File& f) {
     return total;
 }
 
+// The official embedder replaces gate/up/down with a fused gate-up matrix
+// and a down matrix, and stores rotation scales as separate F16 tensors.
+inline bool embedded_ht4r_experts(const gguf::File& base) {
+    if (!base.has_ht4r()) return false;
+    const auto layers = base.kv_i("qwenox.ht4r.layers", 0);
+    const bool mtp = base.kv_i("qwenox.ht4r.mtp", 0) != 0;
+    if (base.kv_i("qwenox.ht4r.version", 0) != 1 || (layers != 0 && layers != 40) ||
+        ((layers || mtp) && base.kv_i("qwenox.ht4r.experts", 0) != 256))
+        throw std::runtime_error("Unsupported Qwen4-35B HT4R metadata");
+
+    auto scales = [&](const std::string& name, uint64_t elements) {
+        const auto& t = base.at(name);
+        if (t.type != gguf::F16 || t.numel() != elements)
+            throw std::runtime_error("Invalid HT4R rotation scales: " + name);
+    };
+    int64_t dense = 0, experts = 0;
+    for (const auto& entry : base.tensors()) {
+        const auto& t = entry.second;
+        if (t.type != gguf::QWENOX_HT4R) continue;
+        const auto suffix = t.name.rfind(".weight");
+        if (suffix == std::string::npos || suffix + 7 != t.name.size())
+            throw std::runtime_error("Invalid HT4R weight name: " + t.name);
+        const std::string stem = t.name.substr(0, suffix);
+        if (t.nd == 2) ++dense;
+        else ++experts;
+        if (t.nd == 3 && !base.find(stem + ".suh"))
+            scales(stem.substr(0, stem.rfind('.')) + ".su", t.ne[0]);
+        else
+            scales(stem + ".suh", t.ne[2] * t.ne[0]);
+        scales(stem + ".svh", t.ne[2] * t.ne[1]);
+    }
+    if (dense != base.kv_i("qwenox.ht4r.dense", 0) || experts != 2 * (layers + mtp))
+        throw std::runtime_error("Incomplete Qwen4-35B HT4R tensor set");
+    for (int i = 0; i < layers + mtp; ++i) {
+        const std::string prefix = (i == layers ? "mtp.layers.0" : "layers." + std::to_string(i)) + ".mlp.experts.";
+        const auto& gu = base.at(prefix + "gate_up_proj.weight");
+        const auto& down = base.at(prefix + "down_proj.weight");
+        if (gu.type != gguf::QWENOX_HT4R || gu.ne[0] != 2048 || gu.ne[1] != 1024 || gu.ne[2] != 256 ||
+            down.type != gguf::QWENOX_HT4R || down.ne[0] != 512 || down.ne[1] != 2048 || down.ne[2] != 256)
+            throw std::runtime_error("Invalid Qwen4-35B HT4R expert geometry: " + prefix);
+    }
+    return layers != 0;
+}
+
 inline uint64_t weights(const gguf::File& base, const gguf::File* draft, const std::string& vision) {
     const auto layers = base.kv_i("qwen4exp.block_count", 0);
     const auto& embedding = base.at("token_embd.weight");
     if ((layers != 40 && layers != 41) || embedding.ne[0] != 2048 || embedding.ne[1] != 248320 ||
         base.at("per_layer_token_embd.weight").ne[0] != 128)
         throw std::runtime_error("Unsupported Qwen4-35B trunk or PLE geometry");
-    const auto& gate = base.at("blk.39.ffn_gate_exps.weight");
-    if (gate.ne[0] != 2048 || gate.ne[1] != 512 || gate.ne[2] != 256)
-        throw std::runtime_error("Unsupported Qwen4-35B routed expert geometry");
+    if (!embedded_ht4r_experts(base)) {
+        const auto& gate = base.at("blk.39.ffn_gate_exps.weight");
+        if (gate.ne[0] != 2048 || gate.ne[1] != 512 || gate.ne[2] != 256)
+            throw std::runtime_error("Unsupported Qwen4-35B routed expert geometry");
+    }
     uint64_t size = resident(base) + 205 * MiB;
     if (draft) {
         if (!matches(*draft) || draft->at("blk.40.nextn.eh_proj.weight").ne[0] != 4096 ||

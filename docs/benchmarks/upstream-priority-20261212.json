@@ -1,0 +1,214 @@
+{
+  "date": "2026-12-12",
+  "branch": "codex/qwen38-27b",
+  "baseline": "173f15e00a2844edc671bbebc08926d4a07ffa7b",
+  "upstream_base": "90c4100c23905d2116c3a37971c172ca23209e8b",
+  "upstream_head": "3b6291a30ac6647ff55f5f428776ea38705cee62",
+  "release": {
+    "tag": "v0.1.8",
+    "commit": "1b08e02ebe85a217599e4405bf3a7afca2e8884b",
+    "post_release_commits": 3
+  },
+  "commits_in_range": 2,
+  "other_branch_tips_in_main": true,
+  "backported": [
+    {
+      "commit": "77a5630de3b2b5bf978bc696f77b28323fd98b84",
+      "change": "Embedded HT4R GGUF memory estimates and admission checks"
+    },
+    {
+      "commit": "3b6291a30ac6647ff55f5f428776ea38705cee62",
+      "change": "Effective per-request sampling diagnostics"
+    }
+  ],
+  "verification": {
+    "platform": "Windows x64",
+    "backend": "CPU host tests and recording fake engine",
+    "gpu_inference": false,
+    "daily_deployment_changed": false,
+    "sampling_log_vs_command": {
+      "standard_api": 11,
+      "qwen4_api": 11,
+      "endpoints": [
+        "completions",
+        "chat/completions",
+        "responses",
+        "messages"
+      ]
+    },
+    "regressions": {
+      "api_disconnect_test": {
+        "result": "RESULT PASS",
+        "pass_lines": 49
+      },
+      "api_disconnect_test-2": {
+        "result": "RESULT PASS",
+        "pass_lines": 49
+      },
+      "api_auth_test": {
+        "result": "PASS 88 API authentication assertions",
+        "pass_lines": 1
+      },
+      "api_responses_reasoning_test": {
+        "result": "PASS 158 assertions (slots=2)",
+        "pass_lines": 1
+      },
+      "api_tool_resume_test": {
+        "result": "PASS 395 assertions",
+        "pass_lines": 1
+      },
+      "api_capacity_health_test": {
+        "result": "RESULT PASS",
+        "pass_lines": 3
+      },
+      "launcher-auth": {
+        "result": "PASS 36 launcher credential assertions",
+        "pass_lines": 1
+      },
+      "planner-parity": {
+        "result": "PASS Flash workspace allocation parity with deployed engine source",
+        "pass_lines": 1
+      },
+      "native-preflight": {
+        "result": "PASS native --check rejects Flash HT4R before engine dispatch.",
+        "pass_lines": 1
+      }
+    },
+    "real_tokenizer_comparisons": [
+      {
+        "model": "qwen3.8-flash-next",
+        "wire_sha256": "62a2e9aed237d349ac4140f3aa1a072a42fdc05299731227224a636e1900bbf1",
+        "identical_requests": 2
+      },
+      {
+        "model": "qwen3.8-flash-next-uncensored-q4_k_m",
+        "wire_sha256": "62a2e9aed237d349ac4140f3aa1a072a42fdc05299731227224a636e1900bbf1",
+        "identical_requests": 2
+      },
+      {
+        "model": "qwen4-35b-a3b-ud-q4_k_xl",
+        "wire_sha256": "2c7b7ff123eabc481a0245a08014c11ba016a94cf06c3b4f5b63d3c317f2cf83",
+        "identical_requests": 2
+      },
+      {
+        "model": "qwen4-35b-a3b-ud-q8_k_xl",
+        "wire_sha256": "2c7b7ff123eabc481a0245a08014c11ba016a94cf06c3b4f5b63d3c317f2cf83",
+        "identical_requests": 2
+      },
+      {
+        "model": "qwen4-35b-a3b-uncensored-q4_k_m",
+        "wire_sha256": "2c7b7ff123eabc481a0245a08014c11ba016a94cf06c3b4f5b63d3c317f2cf83",
+        "identical_requests": 2
+      },
+      {
+        "model": "qwen4-35b-a3b-uncensored-q8_0",
+        "wire_sha256": "2c7b7ff123eabc481a0245a08014c11ba016a94cf06c3b4f5b63d3c317f2cf83",
+        "identical_requests": 2
+      },
+      {
+        "model": "qwen4-35b-a3b-uncensored-hgn-ht4",
+        "wire_sha256": "2c7b7ff123eabc481a0245a08014c11ba016a94cf06c3b4f5b63d3c317f2cf83",
+        "identical_requests": 2
+      }
+    ],
+    "real_tokenizer_cases": [
+      "greedy",
+      "sampled with seed 18446744073709551615"
+    ],
+    "existing_profile_comparison": [
+      {
+        "id": "qwen3.8-27b-hgn",
+        "same_plan": true,
+        "main_file_available": false,
+        "backend": "flash_hgn",
+        "estimated": false,
+        "weights_gib": 0.0
+      },
+      {
+        "id": "qwen3.8-flash-next",
+        "same_plan": true,
+        "main_file_available": true,
+        "backend": "flash_hgn",
+        "estimated": true,
+        "weights_gib": 62.10746169090271
+      },
+      {
+        "id": "qwen3.8-flash-next-gguf",
+        "same_plan": true,
+        "main_file_available": false,
+        "backend": "flash_gguf",
+        "estimated": false,
+        "weights_gib": 0.0
+      },
+      {
+        "id": "qwen3.8-flash-next-uncensored-q4_k_m",
+        "same_plan": true,
+        "main_file_available": true,
+        "backend": "flash_gguf",
+        "estimated": true,
+        "weights_gib": 81.34160995483398
+      },
+      {
+        "id": "qwen4-35b-a3b-ud-q4_k_xl",
+        "same_plan": true,
+        "main_file_available": true,
+        "backend": "qwen4_35b_gguf",
+        "estimated": true,
+        "weights_gib": 26.2039737701416
+      },
+      {
+        "id": "qwen4-35b-a3b-ud-q8_k_xl",
+        "same_plan": true,
+        "main_file_available": true,
+        "backend": "qwen4_35b_gguf",
+        "estimated": true,
+        "weights_gib": 40.92917442321777
+      },
+      {
+        "id": "qwen4-35b-a3b-uncensored-q4_k_m",
+        "same_plan": true,
+        "main_file_available": true,
+        "backend": "qwen4_35b_gguf",
+        "estimated": true,
+        "weights_gib": 22.93559169769287
+      },
+      {
+        "id": "qwen4-35b-a3b-uncensored-q8_0",
+        "same_plan": true,
+        "main_file_available": true,
+        "backend": "qwen4_35b_gguf",
+        "estimated": true,
+        "weights_gib": 38.250609397888184
+      },
+      {
+        "id": "qwen4-35b-a3b-uncensored-hgn-ht4",
+        "same_plan": true,
+        "main_file_available": true,
+        "backend": "qwen4_35b_hgn",
+        "estimated": true,
+        "weights_gib": 17.964057445526123
+      }
+    ],
+    "local_gguf_files_scanned": 44,
+    "local_files_with_type_257": 0,
+    "ht4r_flash": {
+      "synthetic": true,
+      "weights_bytes": 82432,
+      "excluded_ple_bytes": 40960,
+      "available": true,
+      "allowed": false,
+      "probe_and_http_match": true
+    },
+    "ht4r_35b": {
+      "synthetic_metadata_only": true,
+      "full_fused_trunk_layers": 40,
+      "expected_weight_bytes": 16833217536,
+      "measured_weight_bytes": 16833217536,
+      "rejected": [
+        "Model memory estimate unavailable: gguf: missing tensor layers.39.mlp.experts.down_proj.svh",
+        "Model memory estimate unavailable: Incomplete Qwen4-35B HT4R tensor set",
+        "Model memory estimate unavailable: Unsupported Qwen4-35B HT4R metadata"
+      ]
+    }
+  }
+}

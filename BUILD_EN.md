@@ -162,7 +162,13 @@ API first; on Windows, use `--api build/qwenox-win.exe` instead:
 ```bash
 python tools/api_disconnect_test.py --api build/qwenox-api
 python tools/api_disconnect_test.py --api build/qwenox-api --slots 2
+python tools/api_sampling_test.py --api build/qwenox-api
 ```
+
+The sampling test matches each API start record to the fake engine's `GEN` command.
+On Windows, use `--api build/qwenox-api-35b-win.exe` to check the 35B API too. To test
+HT4R memory estimates, run
+`python tools/launcher_ht4r_test.py --probe build/qwenox-memory-probe.exe --launcher launcher_settings.exe`.
 
 Engine listen-address and launcher configuration regressions (no model needed):
 

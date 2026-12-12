@@ -146,7 +146,12 @@ API 断连回归无需 GPU 或模型权重：测试会在临时目录创建合�
 ```bash
 python tools/api_disconnect_test.py --api build/qwenox-api
 python tools/api_disconnect_test.py --api build/qwenox-api --slots 2
+python tools/api_sampling_test.py --api build/qwenox-api
 ```
+
+采样测试逐条比对 API 的 `REQ <id> start` 日志和假引擎收到的 `GEN` 命令。Windows 上也可传入
+`--api build/qwenox-api-35b-win.exe` 验证 35B 接口。启动器的 HT4R 显存估算可用
+`python tools/launcher_ht4r_test.py --probe build/qwenox-memory-probe.exe --launcher launcher_settings.exe` 检查。
 
 引擎监听地址与启动配置回归（均无需模型）：
 
