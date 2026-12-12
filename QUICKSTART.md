@@ -126,6 +126,15 @@ HIP 设备分配、`mmap + hipHostRegister` 的专家权重、pinned host 内存
 被改写的字段写进响应头 `X-Gdec-Overrides`(流式同样有)。当前表也出现在
 `/health` 的 `server_overrides`。
 
+API 日志的 `REQ <id> start` 行记录补齐默认值并应用覆盖后，实际发给引擎的采样参数。
+
+```text
+REQ 42 start chatcmpl-abc prompt=128 max=1024 sampled temp=1 top_k=20 top_p=0.95 min_p=0 seed=18273645(random)
+```
+
+`pinned` 表示客户端提供了种子，`random` 表示 API 随机生成种子。贪心请求显示 `greedy`。
+命令携带惩罚、词元偏置或对数概率选项时，日志追加 `penalty=存在惩罚,频率惩罚`、`bias=偏置项数` 或 `logprobs`。
+
 接口:`GET /admin/overrides` 读取,`POST /admin/overrides` 整表替换,`{}`
 表示清空。示例:
 

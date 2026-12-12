@@ -115,6 +115,18 @@ The engine uses `tools/run_capped.sh`, with a default memory cap of 86 GiB and a
 If there is no progress in logs, engine I/O, or GPU GTT allocation for 60 seconds during loading, startup stops; the maximum
 startup time is 360 seconds. Exit only cleans up the processes started this time.
 
+## Sampling in the API log
+
+The API records the parameters sent to the engine after applying defaults and server overrides.
+
+```text
+REQ 42 start chatcmpl-abc prompt=128 max=1024 sampled temp=1 top_k=20 top_p=0.95 min_p=0 seed=18273645(random)
+```
+
+`pinned` marks a client-supplied seed and `random` an API-generated seed. Greedy requests show
+`greedy`. The optional fields `penalty=presence,frequency`, `bias=count` and `logprobs` correspond
+to the options present in the engine command.
+
 ## Build Environment
 
 Verified environment: Ubuntu, `gfx1151` GPU, ROCm HIP 7.x / AMD clang.

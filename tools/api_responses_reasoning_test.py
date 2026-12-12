@@ -39,7 +39,7 @@ def wire(port):
 
 
 @contextmanager
-def server(api, slots):
+def server(api, slots, *, trace_dir=None):
     ep, ap = free_port(), free_port()
     while ep == ap:
         ap = free_port()
@@ -47,15 +47,19 @@ def server(api, slots):
     with tempfile.TemporaryDirectory(prefix='qwenox-responses-') as tmp:
         root = Path(tmp)
         make_tokenizer(root / 'tokenizer')
+        # The 35B build also reads a template beside the synthetic vocabulary.
+        (root / 'tokenizer/chat_template.jinja').write_text(
+            '{{ messages[0].content }}<|im_end|><|im_start|>assistant\n', encoding='utf8')
         env = {k: v for k, v in os.environ.items() if not k.startswith(('GDEC_', 'QWENOX_'))}
         env.update(GDEC_API_TOKCACHE_FILE='', GDEC_API_TOKCACHE='0',
                    GDEC_API_ADMIN_KEY='', GDEC_REQSTAT='0', ROPE_FACTOR='1')
         flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-        with (root / 'server.log').open('w+') as log:
+        with ((trace_dir or root) / 'server.log').open('w+', encoding='utf8') as log:
             try:
                 children.append(subprocess.Popen([
                     sys.executable, str(Path(__file__).with_name('api_fake_engine.py')),
-                    '--port', str(ep), '--slots', str(slots)], cwd=root, env=env,
+                    '--port', str(ep), '--slots', str(slots),
+                    *(['--gen-log', str(trace_dir / 'gen.log')] if trace_dir else [])], cwd=root, env=env,
                     stdout=log, stderr=log, creationflags=flags))
                 def ready():
                     try:

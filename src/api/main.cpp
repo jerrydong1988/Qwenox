@@ -679,6 +679,7 @@ struct GenSpec {
     float top_p = 0.95f;
     float min_p = 0.0f;
     unsigned long long seed = 0;
+    bool seed_pinned = false;
     float presence = 0.0f;
     float frequency = 0.0f;
     std::vector<std::pair<int, float>> bias;
@@ -706,6 +707,27 @@ struct GenOutcome {
     bool hit_stop = false;
     bool client_gone = false;
 };
+
+// Log the final GEN parameters after overrides, budget clamping and any
+// tool-call continuation edits. Only the number of biased IDs is needed.
+std::string sampling_summary(const gdec::GenParams& p, bool seed_pinned) {
+    auto number = [](float value) {
+        char buf[32];
+        auto result = std::to_chars(buf, buf + sizeof buf, value, std::chars_format::general);
+        return std::string(buf, result.ptr);
+    };
+    std::string text = p.sample ? "sampled" : "greedy";
+    if (p.sample) {
+        text += " temp=" + number(p.temp) + " top_k=" + std::to_string(p.top_k) +
+                " top_p=" + number(p.top_p) + " min_p=" + number(p.min_p) +
+                " seed=" + std::to_string(p.seed) + (seed_pinned ? "(pinned)" : "(random)");
+    }
+    if (p.presence != 0.0f || p.frequency != 0.0f)
+        text += " penalty=" + number(p.presence) + "," + number(p.frequency);
+    if (!p.bias.empty()) text += " bias=" + std::to_string(p.bias.size());
+    if (p.logprobs) text += " logprobs";
+    return text;
+}
 
 // on_delta receives each incremental piece of text; returning false aborts the
 // generation (stop sequence matched, or the HTTP client vanished). May be
@@ -776,7 +798,7 @@ GenOutcome run_generation(GenSpec& spec,
     long long emitted = 0;
     auto t0 = std::chrono::steady_clock::now();
     fprintf(stderr, "REQ %lld start %s prompt=%zu max=%d %s\n", req_id, log_tag.c_str(),
-            spec.ids.size(), p.max_tokens, spec.sample ? "sampled" : "greedy");
+            p.ids.size(), p.max_tokens, sampling_summary(p, spec.seed_pinned).c_str());
 
     auto deliver = [&](const std::string& piece) -> bool {
         if (piece.empty()) return true;
@@ -1025,7 +1047,8 @@ void apply_sampling(const json& body, GenSpec* spec) {
                    "served without it would be indistinguishable from one that "
                    "honoured it.");
 
-    if (body.contains("seed") && !body["seed"].is_null()) {
+    spec->seed_pinned = body.contains("seed") && !body["seed"].is_null();
+    if (spec->seed_pinned) {
         const json& s = body["seed"];
         if (s.is_number_unsigned()) spec->seed = s.get<unsigned long long>();
         else if (s.is_number_integer())

@@ -22,6 +22,7 @@ def send_line(conn, line):
 SLOTS = 1
 POOL = 0
 INFO_FILE = None
+GEN_LOG = None
 TRACE = []
 TRACE_LOCK = threading.Lock()
 IDS_LOG = []  # Test-only wire evidence for count/literal-range requests.
@@ -137,6 +138,9 @@ def handle(conn):
                 continue
             if not line.startswith("GEN "):
                 continue
+            if GEN_LOG is not None:
+                with TRACE_LOCK, GEN_LOG.open("a", encoding="ascii") as trace:
+                    print(line, file=trace)
 
             fields = line.split()
             req = int(fields[1])
@@ -315,11 +319,13 @@ def main():
     parser.add_argument("--pool", type=int, default=0,
                         help="INFO kv_pool_tokens; 0 = omit (old engine)")
     parser.add_argument("--info-file", type=Path, help="Test-only live INFO override; HANG delays INFO")
+    parser.add_argument("--gen-log", type=Path, help="Save GEN lines for the sampling log test")
     args = parser.parse_args()
-    global SLOTS, POOL, INFO_FILE
+    global SLOTS, POOL, INFO_FILE, GEN_LOG
     SLOTS = args.slots
     POOL = args.pool
     INFO_FILE = args.info_file
+    GEN_LOG = args.gen_log
     with socket.socket() as server:
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind(("127.0.0.1", args.port))
