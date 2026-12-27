@@ -51,6 +51,9 @@
 #include "service_conf.h"
 #include "launcher_capacity.h"
 #include "qwen4_runtime_paths.h"
+#ifdef _WIN32
+#include "windows_runtime.h"
+#endif
 #include "api_key.h"
 #include "version.h"
 #include "launcher_static_gen.inc"  // 生成物：build 脚本由 src/launcher_static/ 生成
@@ -150,6 +153,7 @@ const char* kExtraKeys[] = {
     "VIZ",             "REQLOG",        "REQLOG_DIR",    "REQLOG_LEVEL",
     "CONC_PREFILL_CHUNK", "PLE_URING",  "MEMORY_CAP_GB", "MIN_AVAILABLE_GB",
     "START_TIMEOUT",   "STALL_TIMEOUT", "KV_POOL_MODE", "API_KEY",
+    "QWENOX_PREFILL_STALL_SEC", "QWENOX_VIT_CACHE_MB", "QWENOX_API_IMG_CACHE_MB",
 };
 
 bool is_model_key(const std::string& key) {
@@ -195,10 +199,11 @@ const std::pair<const char*, const char*> kDefaults[] = {
     {"PREFILL_CHUNK", "0"}, {"CONC_PREFILL_CHUNK", "8192"},
     {"ROPE_FACTOR", "1"}, {"QSA_INDEXER_BUDGET", "0"},
     {"KVSNAP_MAX_GB", "20"}, {"KVSNAP_DIR", ""}, {"RCKPT_MAX", "8"},
-    {"MTP_GAMMA", "0"}, {"MOE_A4", "0"}, {"MAX_IMAGES", "32"},
+    {"MTP_GAMMA", "0"}, {"MOE_A4", "0"}, {"GGUF_NATIVE", "bf16"}, {"ROUTER_Q8", "0"}, {"MAX_IMAGES", "32"},
     {"VIZ", "0"}, {"AFFINITY", ""}, {"PLE_URING", "1"},
     {"MEMORY_CAP_GB", "86"}, {"MIN_AVAILABLE_GB", "100"},
     {"START_TIMEOUT", "1800"}, {"STALL_TIMEOUT", "60"},
+    {"QWENOX_PREFILL_STALL_SEC", "120"}, {"QWENOX_VIT_CACHE_MB", "256"}, {"QWENOX_API_IMG_CACHE_MB", "256"},
     {"REQLOG", "0"}, {"REQLOG_DIR", "logs/reqlog"}, {"REQLOG_LEVEL", "6"},
 };
 
@@ -1196,8 +1201,9 @@ const char* kProfileKeys[] = {
     // 推理设置
     "MAX_CONTEXT", "PARALLEL", "KV_PAGED", "KV_POOL_TOKENS", "KV_POOL_MODE", "PREFILL_CHUNK",
     "CONC_PREFILL_CHUNK", "QSA_INDEXER_BUDGET", "KVSNAP_MAX_GB", "KVSNAP_DIR",
-    "MOE_A4", "MAX_IMAGES", "VIZ", "AFFINITY", "PLE_URING", "MEMORY_CAP_GB",
+    "MOE_A4", "GGUF_NATIVE", "ROUTER_Q8", "MAX_IMAGES", "VIZ", "AFFINITY", "PLE_URING", "MEMORY_CAP_GB",
     "MIN_AVAILABLE_GB", "START_TIMEOUT", "STALL_TIMEOUT",
+    "QWENOX_PREFILL_STALL_SEC", "QWENOX_VIT_CACHE_MB", "QWENOX_API_IMG_CACHE_MB",
 };
 
 bool is_profile_key(const std::string& key) {
@@ -1575,12 +1581,13 @@ void handle_config_get(const http::Request& q, http::Response* r, http::Stream*)
     j["ports"] = std::move(ports);
     json bins;
 #ifdef _WIN32
-    const bool q4 = qwen4_35b::uses_companion(j["memory"].value("backend", std::string()));
-    const std::string runtime = q4 ? qwen4_35b::directory : "build";
-    bins["api"] = file_exists(runtime + "/" + (q4 ? qwen4_35b::api : "qwenox-win.exe"));
-    bins["engine"] = file_exists(runtime + "/" + (q4 ? qwen4_35b::engine : "qwenox-engine-win.exe"));
-    bins["kernel_db"] = dir_exists(runtime + "/rocblas/library") &&
-                        dir_exists(runtime + "/hipblaslt/library");
+    const auto selection = win_runtime::resolve(j["memory"].value("backend", std::string()), false);
+    bins["api"] = selection.api_ok;
+    bins["engine"] = selection.engine_ok;
+    bins["kernel_db"] = selection.kernels_ok;
+    j["runtime"] = {{"version", selection.version}, {"engine", selection.engine},
+                    {"api", selection.api}, {"directory", selection.directory},
+                    {"current", selection.current}, {"error", selection.error}};
 #else
     bins["api"] = file_exists("build/qwenox-api");
     bins["engine"] = file_exists("build/qwenox-engine");
@@ -1623,6 +1630,9 @@ bool extra_validate(const svcconf::Conf& conf, std::string* err) {
     }
     const std::string pp = svcconf::cfg(conf, "GDEC_QWEN27_PREFILL_MODE", "compensated");
     if (pp != "compensated" && pp != "fp32") { *err = "27B prefill mode must be compensated or fp32"; return false; }
+    const auto native = svcconf::cfg(conf,"GGUF_NATIVE","bf16");
+    if (native!="bf16" && native!="0" && native!="1") { *err="GGUF_NATIVE must be bf16, 0 or 1"; return false; }
+    if (!int_range("ROUTER_Q8","0",0,1)) return false;
     if (!int_range("MOE_A4", "0", 0, 3)) return false;
     if (!int_range("MAX_IMAGES", "8", 1, 256)) return false;
     if (!int_range("VIZ", "0", 0, 1)) return false;
@@ -1635,6 +1645,9 @@ bool extra_validate(const svcconf::Conf& conf, std::string* err) {
     if (!int_range("MIN_AVAILABLE_GB", "100", 1, 4096)) return false;
     if (!int_range("START_TIMEOUT", "360", 30, 86400)) return false;
     if (!int_range("STALL_TIMEOUT", "60", 5, 3600)) return false;
+    if (!int_range("QWENOX_PREFILL_STALL_SEC", "120", 30, 86400) ||
+        !int_range("QWENOX_VIT_CACHE_MB", "256", 0, 65536) ||
+        !int_range("QWENOX_API_IMG_CACHE_MB", "256", 0, 65536)) return false;
     sockaddr_in addr{};
     const std::string eh = svcconf::cfg(conf, "ENGINE_HOST", "127.0.0.1");
     if (!engine_net::address(eh, 1, &addr)) {
@@ -2838,6 +2851,9 @@ int main(int argc, char** argv) {
     g_console_local = host == "127.0.0.1";
     g_console_port = port;
     route("GET", "/api/console/requests", handle_console_read);
+    route("GET", "/api/console/kv", handle_console_read);
+    route("GET", "/api/console/presets", handle_console_read);
+    route("POST", "/api/console/presets", handle_console_overrides);
     route("GET", "/api/console/memory", handle_console_read);
     route("GET", "/api/console/overrides", handle_console_read);
     route("POST", "/api/console/overrides", handle_console_overrides);

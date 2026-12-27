@@ -1,6 +1,6 @@
 # Windows 日用启动器的 Qwen4-35B-A3B 支持
 
-官方 v0.1.6 开始支持 Qwen4-35B-A3B。自维护启动器根据 HGN 或 GGUF 的模型维度选择引擎。Flash 使用自维护引擎，35B 使用独立目录中的官方 v0.1.8 gfx1151 Windows 引擎、同包 ROCm 运行库和计算内核。两条路径共用启动器、服务地址和原有认证设置。[官方 v0.1.8 发布](https://github.com/IIIIIllllIIIIIlllll/Qwenox/releases/tag/v0.1.8)
+自维护启动器按 HGN 或 GGUF 的模型维度选择引擎与 API。Windows 版本化安装读取根目录的 `runtime.json`。Flash 与 35B 共用 [Qwenox c44d39d4](https://github.com/IIIIIllllIIIIIlllll/Qwenox/commit/c44d39d49ccbf22ca0eabd2be4d2f9ee6d16fc2e) 的 gfx1151 引擎，分别配套原有两种定制 API。保留原服务地址、认证设置和各自的快照目录。
 
 ## 已验证的启动方案
 
@@ -10,7 +10,7 @@
 | Qwen4-35B-A3B · UD-Q8_K_XL | Unsloth，两分片 | 同目录系列 Q8_0 | BF16 |
 | Qwen4-35B-A3B Uncensored · Q4_K_M | OpenUncensored，单文件 | 同系列 Q4_K_M | BF16 |
 | Qwen4-35B-A3B Uncensored · Q8_0 | OpenUncensored，单文件 | 同系列 Q8_0 | BF16 |
-| Qwen4-35B-A3B Uncensored · HGN HT4 · 1M | wanleung HT4，独立 n-gram PLE 表 | drafter-v2，chain，gamma 4 | 纯文本 |
+| Qwen4-35B-A3B Uncensored · HGN HT4 · 1M | wanleung HT4，独立 n-gram PLE 表 | drafter-v2，chain，gamma 4 | 配套视觉塔 |
 
 五个日用方案均采用原生上下文 **1,048,576 token**、单槽、同容量的 BF16 分页 KV 池和 2,048-token 预填充块。`ROPE_FACTOR=1`，每种量化都有独立 API 模型名。GGUF 沿用各自的 MTP 和缓存设置。HGN 使用配套 PLE 和 drafter-v2，并按本机实测配置关闭磁盘 KV 快照、循环状态检查点和 API token 缓存。
 
@@ -22,16 +22,41 @@ DeepSeek Harness 和 Zcode 的五个 35B 预设提供 `off`、`low`、`high`、`
 
 ## 构建和安装
 
-使用本分支的 Windows 构建环境编译启动器、内存探针和 35B API。然后将发布页上的 `qwenox-0.1.8-win64.zip` 交给安装工具。该工具校验完整 ZIP 的 SHA-256，并将所需程序、DLL、gfx1151 内核数据库和许可证安装到目标的 `build/qwen4-35b-v0.1.8/`。
+在 Git Bash 中分别构建本分支的启动器、探针与两套 API。35B 引擎固定在上面的官方提交，在对应的独立源码目录中运行其 Windows 构建入口。使用同一套 SDK 的头文件、编译器和运行库。Linux 量化工具使用该提交的 `tools/gguf/gguf_ht4_patch.hip` 和配套头文件。
 
 ```bash
 bash build_win.sh launcher
 bash build_win.sh web-launcher
 bash build_win.sh qwen4-api
-python tools/install_qwen4_runtime.py --archive /path/to/qwenox-0.1.8-win64.zip --api build/qwenox-api-35b-win.exe --root /path/to/Qwenox
 ```
 
-`--root` 指定正式部署根目录。启动器和探针使用本分支重新构建的 `start_win.exe`、`launcher_settings.exe` 和 `build/qwenox-memory-probe.exe`。单独运行安装工具时，原有服务配置和启动方案由启动器继续管理。
+### 版本化运行时
+
+从干净的暂存目录组包。Windows 的 Web 预检、`start_win.exe --check` 和正式启动共享 `src/windows_runtime.h`。主程序位于 `build/runtime/<短提交>/`，包含 `qwenox-engine-win.exe`、`qwenox-api-35b-win.exe`、`qwenox-api-flash-win.exe` 和匹配的 DLL、rocBLAS、hipBLASLt。旧引擎和它原有的运行库、独立 Flash API 副本在 `build/legacy/`。仅在启动器进程设置 `QWENOX_FLASH_LEGACY=1` 即可回退 Flash，退出后移除此变量。35B 不受影响。清单缺失或失效时，版本化安装拒绝启动，不回退到同名文件。
+
+更新时在仓库运行下列 PowerShell 示例。变量分别指向已验证的上游引擎目录、已编译的两个启动器所在目录、API、完整提交和不存在的输出目录。工具要求 Python 3.12 或以上。只在验证后切换整个包。首次从旧布局迁移时 `--legacy` 和 `--utilities` 均指向原 build，Flash API 的输入文件为 `gdec-api-win.exe`。
+
+```powershell
+python -B -X utf8 tools/package_windows_runtime.py assemble --current $engineDir --commit $commit --launchers $launchers --legacy "$install/build/legacy" --utilities "$install/build" --flash-api $flashApi --api-35b $api35b --destination $stage
+python -B -X utf8 tools/package_windows_runtime.py verify $stage
+python -B -X utf8 tools/windows_runtime_test.py
+```
+
+完整校验包括两组运行库、内核库及辅助程序。快照后缀保留 `qwen4-35b-<短提交>` 和 `flash-<短提交>`，实际路径不随本次目录调整而变更。`tools/install_qwen4_runtime.py` 仅用于旧版 v0.1.8 归档。
+
+### 采样、精度和监控
+
+- 在请求参数覆盖页保存并切换方案。使用 `/v1/models` 列出的 `模型名-方案名` 只为单个请求选择方案。裸模型名与未知后缀使用全局表。管理写入沿用管理密钥检查。
+- 35B 的 `GGUF_NATIVE=bf16` 默认保留 BF16，`1` 为混合模型重编码，`0` 将非 Q8_0 矩阵重编码为 q8g32。`ROUTER_Q8=0` 默认保留 Router 原始精度。两项均在下次加载时生效。
+- 运行时内存页每 1.5 秒获取一次 `/kv` 快照，显示页池、共享页和各槽位的进度。直接访问启用鉴权的 API 时需提供现有凭据。
+- 使用 `python tools/api_preset_id_test.py --api <API程序>` 对两套 API 分别验证模型后缀、实际采样命令和四类接口。
+
+### 图片复用、预填充保护与内存
+
+- 35B 引擎按图像内容复用视觉嵌入，API 在各自进程内缓存预处理结果。缓存命中仍计入单请求的图像预算。图像末尾可作为 35B 的检查点边界，能否复用还取决于最小检查点长度和图像是否一致。
+- Windows 启动器仅在引擎和 API 都达到就绪状态后，对预填充停滞退出码 86 尝试一次恢复。会话的两个自管子进程一起重启，重试日志另加 .retry 后缀。主动停止、端口占用、其他退出码及重试失败均不会再重启。正在处理的请求可能需要调用方重新发送。
+- Flash 在预分配池放不下整个权重集时，改为按张量申请空间。单个张量保持连续，已分配的池优先使用。不修改现有预设或系统显存设置。
+- 本地验证工具为 tools/power/power_guard.py。使用 --abort-on-violation 包裹独立测试进程。保留 110 W 持续目标、超过 120 W 连续 3 秒和达到 95 °C 连续 5 秒的中止条件，补充芯片最高温度超过 100 °C 立即中止。传感器缺失视为异常。此工具按需运行，未安装常驻服务。
 
 ## 验证与后续同步
 

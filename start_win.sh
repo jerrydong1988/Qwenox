@@ -13,6 +13,15 @@
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
+# Versioned Windows installations share the native launcher's role selection.
+if [[ -f runtime.json || -d build/runtime || -d build/legacy ]]; then
+  case "$#:${1:-}" in
+    0:) exec ./start_win.exe --console ;;
+    1:--check) exec ./start_win.exe --check ;;
+    1:-h|1:--help) sed -n '2,13p' "$0"; exit 0 ;;
+    *) echo 'Usage: bash start_win.sh [--check]' >&2; exit 2 ;;
+  esac
+fi
 # 部署参数（模型/端口/上下文等）读根目录 service.conf，与 Linux start.sh、
 # Windows start_win.exe 同一文件；环境变量优先。计时类平台项不取 conf
 #（Windows 冷加载分钟级，START_TIMEOUT 内置 1800）。

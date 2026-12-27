@@ -243,6 +243,9 @@ const FIELDS = [
   {k:"QSA_INDEXER_BUDGET", tab:"i", grp:"ctx", type:"select", nameZh:"QSA 检索预算", nameEn:"QSA indexer budget",
    opts:[["0","2048（默认）","2048 (default)"],["4096","4096（扩大）","4096 (extended)"]]},
   // ---- 推理：缓存 ----
+  {k:"QWENOX_API_IMG_CACHE_MB",tab:"i",grp:"cache",type:"int",unit:"MiB",plat:"windows",nameZh:"图片预处理缓存",nameEn:"Image preprocessing cache",helpZh:"每个 API 进程的内存上限，0 关闭。命中后仍核验图片预算。",helpEn:"Per API process. Set 0 to disable. Cached frames still count toward request limits."},
+  {k:"QWENOX_VIT_CACHE_MB",tab:"i",grp:"cache",type:"int",unit:"MiB",plat:"windows",nameZh:"35B · 视觉嵌入缓存",nameEn:"35B · Vision embedding cache",helpZh:"用于重复图片。仅 35B 引擎生效，0 关闭。",helpEn:"For repeated images on the 35B engine only. Set 0 to disable."},
+  {k:"QWENOX_PREFILL_STALL_SEC",tab:"i",grp:"guard",type:"int",unit:"s",plat:"windows",nameZh:"预填充停滞超时",nameEn:"Prefill stall timeout",helpZh:"30–86400 秒。服务就绪后因停滞退出最多恢复一次。功耗保护工具独立运行，Flash HGN 双路长提示仍需复核。",helpEn:"30–86400 seconds. One recovery after readiness. Power guard runs separately. Dual long prompts on Flash HGN remain unqualified."},
   {k:"KVSNAP_MAX_GB", tab:"i", grp:"cache", type:"int", unit:"GiB", nameZh:"SSD 缓存上限", nameEn:"SSD cache cap",
    helpZh:"0 = 关闭 SSD prompt cache", helpEn:"0 = SSD prompt cache off"},
   {k:"KVSNAP_DIR", tab:"i", grp:"cache", type:"dir", nameZh:"SSD 缓存目录", nameEn:"SSD cache dir",
@@ -251,6 +254,13 @@ const FIELDS = [
   {k:"MOE_A4", tab:"i", grp:"misc", type:"select", nameZh:"prefill 4-bit 加速", nameEn:"Prefill 4-bit act",
    helpZh:"仅 hgn v2；快约 9%，精度略降", helpEn:"hgn v2 only; ~9% faster, slightly less precise",
    opts:[["0","关闭","Off"],["1","gate/up","gate/up"],["2","down","down"],["3","两者","Both"]]},
+  {k:"GGUF_NATIVE", tab:"i", grp:"misc", wv:["gguf"], type:"select", nameZh:"35B · GGUF 稠密层格式", nameEn:"35B · GGUF dense format",
+   helpZh:"默认保留 BF16 稠密层，避免重量化",
+   helpEn:"Preserves BF16 dense layers by default to avoid requantization",
+   opts:[["bf16","保留原生 BF16（默认）","Preserve native BF16 (default)"],["1","混合模型 BF16 转为 q8g32","Mixed-model BF16 to q8g32"],["0","非 Q8_0 转为 q8g32","Non-Q8_0 to q8g32"]]},
+  {k:"ROUTER_Q8", tab:"i", grp:"misc", type:"check", nameZh:"35B · Router Q8 量化", nameEn:"35B · Router Q8 quantization",
+   helpZh:"默认关闭，保留原始 BF16 Router；开启后按行量化为 INT8，减少读取量但引入量化误差",
+   helpEn:"Off by default to preserve the original BF16 router; enable per-row INT8 quantization to reduce reads at the cost of quantization error"},
   {k:"MAX_IMAGES", tab:"i", grp:"misc", type:"int", nameZh:"单请求图片上限", nameEn:"Images per request", helpZh:"1–256", helpEn:"1–256"},
   {k:"VIZ", tab:"i", grp:"misc", type:"check", nameZh:"运行时可视化", nameEn:"Runtime viz",
    helpZh:"开启后局域网可看到生成内容", helpEn:"LAN can see generated content when on"},
@@ -287,7 +297,7 @@ const GROUPS = {
   net:["网络与端口","Network & ports"], reqlog:["请求日志（注意隐私）","Request logging (privacy)"],
 };
 const FMAP = Object.fromEntries(FIELDS.map(f => [f.k, f]));
-const RANGES = {MTP_GAMMA:[0,8], RCKPT_MAX:[0,1024], GDEC_QWEN27_MTP_GAMMA:[1,3],GDEC_QWEN27_DFLASH_GAMMA:[1,7],ENGINE_PORT:[1,65535], API_PORT:[1,65535], MAX_CONTEXT:[1024,1048576], PARALLEL:[1,8],
+const RANGES = {QWENOX_PREFILL_STALL_SEC:[30,86400], QWENOX_VIT_CACHE_MB:[0,65536], QWENOX_API_IMG_CACHE_MB:[0,65536], MTP_GAMMA:[0,8], RCKPT_MAX:[0,1024], GDEC_QWEN27_MTP_GAMMA:[1,3],GDEC_QWEN27_DFLASH_GAMMA:[1,7],ENGINE_PORT:[1,65535], API_PORT:[1,65535], MAX_CONTEXT:[1024,1048576], PARALLEL:[1,8],
   KV_POOL_TOKENS:[0,16777216], PREFILL_CHUNK:[0,1048576], CONC_PREFILL_CHUNK:[0,1048576],
   KVSNAP_MAX_GB:[0,65536], MAX_IMAGES:[1,256], REQLOG_LEVEL:[0,9], MEMORY_CAP_GB:[1,2048],
   MIN_AVAILABLE_GB:[1,4096], START_TIMEOUT:[30,86400], STALL_TIMEOUT:[5,3600], GDEC_API_FIRST_TOKEN_TIMEOUT_S:[1,86400]};

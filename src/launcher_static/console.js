@@ -89,6 +89,25 @@
       await load();
     }
     async function memory(epoch){
+      const kv=el("section",{class:"runtime-memory"});
+      st.pane.append(kv);
+      async function snapshot(){
+        if(epoch!==st.epoch||!kv.isConnected)return;
+        try {
+          const r=await api("/api/console/kv");
+          if(epoch!==st.epoch)return;
+          const k=r.data;
+          const bar=el("progress",{max:Math.max(1,k.pool_tokens),value:k.used_tokens});
+          bar.style.width="100%";
+          kv.replaceChildren(el("div",{},[
+            el("h3",{text:say("KV 页池","KV pool")+" · "+k.kv_type+" · "+num(k.used_tokens,0)+" / "+num(k.pool_tokens,0)+" tokens"}),
+            bar,note(say("共享页 ","Shared pages ")+k.shared_pages+say(" · 检查点独占页 "," · Checkpoint-only pages ")+k.rckpt_only_pages),
+            ...k.slots.map(x=>el("div",{class:"memory-row",text:say("槽位 ","Slot ")+(x.slot+1)+" · "+x.stage+" · "+num(x.tokens,0)+" / "+num(x.max_tokens,0)}))
+          ]));
+          setTimeout(snapshot,1500);
+        }catch(error){if(epoch===st.epoch)kv.replaceChildren(note(say("KV 快照不可用","KV snapshot unavailable")+" · "+error.message));}
+      }
+      snapshot();
       const refresh=button(say("采集内存","Collect memory"),load);st.pane.append(note(say("仅在引擎空闲时采集，查询会使用引擎控制通道。分配记账、进程驻留和 HIP 状态是不同口径；UMA 共享内存不能当成额外独立显存相加。","Collect while the engine is idle. Allocations, process residency and HIP state are distinct measures; UMA shared memory is not additional dedicated VRAM.")),el("div",{class:"runtime-actions"},refresh),el("div",{class:"runtime-memory",id:"runtime-memory-values"}));
       async function load(){refresh.disabled=true;status(say("正在采集…","Collecting…"));try{const reply=await api("/api/console/memory");if(epoch!==st.epoch)return;identity(reply.target);st.memory=reply;
         const box=st.pane.querySelector("#runtime-memory-values");box.replaceChildren();
@@ -112,6 +131,37 @@
         table.append(body);box.append(el("div",{class:"runtime-table-wrap"},table));
         if(o.state?.admin_key_required){const key=el("input",{type:"password",autocomplete:"off",value:o.admin,oninput:e=>o.admin=e.target.value});box.append(field(say("管理密钥（仅本页使用）","Management key (this page only)"),key));}
         box.append(note(o.state?.persist_path?say("规则保存位置：","Rules file: ")+o.state.persist_path:say("当前服务仅在内存中保存规则。","This service stores rules in memory only.")));controls();}
+      const presets=el("select",{"aria-label":say("采样方案","Sampling preset")});
+      const group=el("div",{class:"runtime-actions"});
+      actions.before(group);
+      async function refreshPresets(){
+        try {
+          const r=await api("/api/console/presets");
+          if(epoch!==st.epoch)return;
+          presets.replaceChildren(...Object.keys(r.data.presets).map(name=>el("option",{value:name,text:name})));
+          if(r.data.active)presets.value=r.data.active;
+        }catch(err){if(epoch===st.epoch)status(err.message,true);}
+      }
+      async function manage(action){
+        if(o.pending||!o.loaded||epoch!==st.epoch)return;
+        const name=action==="save"?window.prompt(say("另存为采样方案","Save as sampling preset"))?.trim():presets.value;
+        if(!name)return;
+        if(action==="delete"&&!window.confirm(say("删除方案 ","Delete preset ")+name+"?"))return;
+        if(action==="apply"&&o.dirty&&!window.confirm(say("放弃未保存修改并应用方案？","Discard edits and apply preset?")))return;
+        o.pending=true;controls();
+        try {
+          const table=clone(o.draft);
+          if(action==="save")for(const f of fields)if(table[f[0]])table[f[0]].value=valueOf(f,String(table[f[0]].value));
+          const r=await api("/api/console/presets","POST",{target:o.target.id,previous:o.base,overrides:table,admin_key:o.admin,name,action});
+          if(epoch!==st.epoch)return;
+          if(action==="apply"){o.state=r.applied;o.base=clone(r.applied.overrides);o.draft=clone(o.base);o.dirty=false;draw();}
+          await refreshPresets();
+          if(action==="save")presets.value=name;
+          status(r.save_error||say("已完成","Done"),!!r.save_error);
+        }catch(err){if(epoch===st.epoch)status(err.message,true);}finally{o.pending=false;controls();}
+      }
+      group.append(presets,button(say("应用方案","Apply preset"),()=>manage("apply")),button(say("另存方案","Save as preset"),()=>manage("save")),button(say("删除方案","Delete preset"),()=>manage("delete")));
+      refreshPresets();
       st.drawOverrides=draw;st.overrideControls=controls;
       if(o.loaded&&o.dirty){identity(o.target);draw();status(say("有未保存的请求覆盖修改；如果服务已重启，请先重新读取。","Unsaved override edits. Reload first if the service restarted."));}else load(true);
     }

@@ -61,7 +61,9 @@ void handle_console_read(const http::Request& q,http::Response* r,http::Stream*)
         const auto health=console_fetch(t,"/health");
         if(health.value("busy",false)||health.value("in_flight",0)>0)http::fail(409,"Memory is collected while the engine is idle; retry after generation");
         data=console_fetch(t,"/memory");
-    } else data=console_fetch(t,"/admin/overrides");
+    } else if(q.path=="/api/console/kv") data=console_fetch(t,"/kv");
+    else if(q.path=="/api/console/presets") data=console_fetch(t,"/admin/presets");
+    else data=console_fetch(t,"/admin/overrides");
     send_json(r,{{"target",console_identity(t)},{"data",data}});
 #else
     http::fail(501,"Runtime tools are available on Windows");
@@ -78,7 +80,17 @@ void handle_console_overrides(const http::Request& q,http::Response* r,http::Str
     if(!api_key::valid(admin))http::fail(400,"Invalid management key");
 #ifdef _WIN32
     if(console_fetch(t,"/admin/overrides")["overrides"]!=body["previous"])http::fail(409,"Parameters changed elsewhere; reload before saving");
-    auto result=http_call("POST",t.host,t.port,"/admin/overrides",body["overrides"].dump(),5000,2u*1024*1024,admin);
+    std::string path="/admin/overrides";
+    json payload=body["overrides"];
+    if (q.path=="/api/console/presets") {
+        const auto action=body.value("action",std::string());
+        if(action!="save" && action!="delete" && action!="apply") http::fail(400,"Invalid preset action");
+        path="/admin/presets";
+        payload={{"name",body.value("name",std::string())}};
+        if(action=="save") payload["table"]=body["overrides"];
+        else path+="/"+action;
+    }
+    auto result=http_call("POST",t.host,t.port,path,payload.dump(),5000,2u*1024*1024,admin);
     console_current(t);r->status=result.status?result.status:502;r->body=result.body;
     if(!result.status)r->body=http::error_json("Runtime API unavailable");
     r->set("Cache-Control","no-store");

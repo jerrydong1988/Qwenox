@@ -14,7 +14,4 @@ inline bool is_gguf_path(const std::string& path) {
     for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return ext == ".gguf";
 }
-inline constexpr const char* directory = "build/qwen4-35b-v0.1.8";
-inline constexpr const char* engine = "qwenox-engine-win.exe";
-inline constexpr const char* api = "qwenox-api-win.exe";
 }  // namespace qwen4_35b
