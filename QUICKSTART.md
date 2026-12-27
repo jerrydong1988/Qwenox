@@ -10,7 +10,7 @@ bash start_hgn.sh    # hgn 权重(tools/flashnext2hgn.py 转换得到)
 bash start_gguf.sh   # 或 GGUF 权重(Unsloth UD-Q4_K_XL,与 llama.cpp 同一份文件)
 ```
 
-`build.sh` 一次编译 GPU 引擎和原生 API,输出 `build/gdec`、`build/gdec-api`。
+`build.sh` 一次编译 GPU 引擎和原生 API,输出 `build/qwenox-engine`、`build/qwenox-api`。
 两个启动器除了读哪份权重之外完全相同:先加载引擎,等就绪后启动 API。
 默认 256K 上下文、MTP gamma 3。按 **Ctrl+C** 同时停止本次启动的 API 和引擎。
 启动不会退出终端;保持 SSH 会话打开,或在 tmux 中运行。旧的 `start.sh`
@@ -22,12 +22,12 @@ bash start_gguf.sh   # 或 GGUF 权重(Unsloth UD-Q4_K_XL,与 llama.cpp 同一�
 ## 模型文件
 
 两个启动器都从项目根目录的 `models/` 读取权重(`service.conf` 的
-`MODEL_DIR`,默认 `./models`),`tokenizer/` 两种格式共用(只需
-`tokenizer.json`,取自原模型 HF 仓库)。只需放自己要用的那一种:
+`MODEL_DIR`，默认 `./models`)。HGN 需要原模型 HF 仓库中的 `tokenizer.json`。
+GGUF 优先读取首个分片内嵌的词表。按要使用的权重格式准备文件。
 
 ```text
 models/
-  tokenizer/tokenizer.json                              # 两种都要
+  tokenizer/tokenizer.json                              # HGN 词表，GGUF 可用作回退
   # --- bash start_hgn.sh ---
   qwen38-flash-next-w4b.hgn                             # 主模型
   qwen38-flash-next-w4b.overlay.hgn                     # overlay
@@ -61,7 +61,7 @@ models/
   (仍有 ngram 草稿)。精度与性能对比见 GGUF.md。
 
 两者纯文本服务都可以把视觉塔设为空(`VISION_FILE=""` / `GGUF_VISION_FILE=""`)。
-`TOKENIZER_DIR` 两者共用。
+GGUF 内嵌词表加载失败时，启动器依次尝试 `TOKENIZER_DIR` 和 `data/tokenizer`。
 
 所有相对路径都以脚本所在项目目录为基准,不受打开终端的位置影响。
 也可临时指定配置,无需修改文件(同名环境变量优先):
@@ -126,6 +126,15 @@ HIP 设备分配、`mmap + hipHostRegister` 的专家权重、pinned host 内存
 被改写的字段写进响应头 `X-Gdec-Overrides`(流式同样有)。当前表也出现在
 `/health` 的 `server_overrides`。
 
+API 日志的 `REQ <id> start` 行记录补齐默认值并应用覆盖后，实际发给引擎的采样参数。
+
+```text
+REQ 42 start chatcmpl-abc prompt=128 max=1024 sampled temp=1 top_k=20 top_p=0.95 min_p=0 seed=18273645(random)
+```
+
+`pinned` 表示客户端提供了种子，`random` 表示 API 随机生成种子。贪心请求显示 `greedy`。
+命令携带惩罚、词元偏置或对数概率选项时，日志追加 `penalty=存在惩罚,频率惩罚`、`bias=偏置项数` 或 `logprobs`。
+
 接口:`GET /admin/overrides` 读取,`POST /admin/overrides` 整表替换,`{}`
 表示清空。示例:
 
@@ -137,7 +146,7 @@ curl -X POST http://127.0.0.1:8731/admin/overrides -H 'Content-Type: application
 ```
 
 表持久化在 `data/api-overrides.json`(相对启动目录,重启后自动加载);
-`gdec-api --overrides FILE` 可改路径,`--overrides ''` 表示只放内存。默认
+`qwenox-api --overrides FILE` 可改路径,`--overrides ''` 表示只放内存。默认
 任何能访问 API 的人都能修改覆盖表(与 API 本身同样开放)。需要限制时在
 启动 API 的环境里设置 `GDEC_API_ADMIN_KEY=<密钥>`,之后 POST 必须带
 `X-Admin-Key: <密钥>` 或 `Authorization: Bearer <密钥>`;控制台会显示

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Windows (TheRock) 启动入口：与 Linux start.sh 并列。
 # 起引擎（行协议 ENGINE_PORT，默认 8730）+ OpenAI HTTP API 前端
-# （gdec-api-win，API_PORT，默认 8731）；Ctrl+C 同时停两者。
+# （qwenox-win，API_PORT，默认 8731）；Ctrl+C 同时停两者。
 #
 # 用法:
 #   bash start_win.sh            # 前台运行，Ctrl+C 停止
@@ -13,12 +13,23 @@
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT"
+# Versioned Windows installations share the native launcher's role selection.
+if [[ -f runtime.json || -d build/runtime || -d build/legacy ]]; then
+  case "$#:${1:-}" in
+    0:) exec ./start_win.exe --console ;;
+    1:--check) exec ./start_win.exe --check ;;
+    1:-h|1:--help) sed -n '2,13p' "$0"; exit 0 ;;
+    *) echo 'Usage: bash start_win.sh [--check]' >&2; exit 2 ;;
+  esac
+fi
 # 部署参数（模型/端口/上下文等）读根目录 service.conf，与 Linux start.sh、
 # Windows start_win.exe 同一文件；环境变量优先。计时类平台项不取 conf
 #（Windows 冷加载分钟级，START_TIMEOUT 内置 1800）。
 if [[ -f service.conf ]]; then
   _env_start_timeout="${START_TIMEOUT-}"
   source service.conf
+  export QWENOX_PLE_IO_TIMEOUT_MS QWENOX_PLE_MAP QWENOX_SEND_TIMEOUT QWENOX_API_CORS
+  export GDEC_GR_COMBINE_SIG GDEC_AXPY_SG_OUT GDEC_LT_BUCKET GDEC_QWEN27_GPU_GREEDY
   START_TIMEOUT="${_env_start_timeout:-1800}"
 fi
 fail() { echo "错误：$*" >&2; exit 1; }
@@ -86,11 +97,21 @@ if [[ "$engine_connect_host" == 0.0.0.0 ]]; then engine_connect_host=127.0.0.1; 
 [[ "$ROPE_BETA_FAST" =~ ^[0-9]+([.][0-9]+)?$ ]] || fail 'ROPE_BETA_FAST 必须为非负小数'
 [[ "$ROPE_BETA_SLOW" =~ ^[0-9]+([.][0-9]+)?$ ]] || fail 'ROPE_BETA_SLOW 必须为非负小数'
 [[ "$ROPE_ATTN_SCALE" =~ ^[0-9]+([.][0-9]+)?$ ]] || fail 'ROPE_ATTN_SCALE 必须为非负小数'
-awk "BEGIN { exit !($ROPE_FACTOR >= 1 && $ROPE_BETA_FAST > 0 && $ROPE_BETA_SLOW > 0 && $ROPE_ATTN_SCALE >= 0) }" || \
-  fail 'ROPE_FACTOR 必须 >=1，beta 必须 >0，ROPE_ATTN_SCALE 必须 >=0'
+awk "BEGIN { exit !($ROPE_FACTOR >= 1 && $ROPE_BETA_FAST >= $ROPE_BETA_SLOW && $ROPE_BETA_SLOW > 0 && $ROPE_ATTN_SCALE >= 0) }" || \
+  fail 'ROPE_FACTOR 必须 >=1，beta_fast>=beta_slow>0，ROPE_ATTN_SCALE 必须 >=0'
+# 与引擎 52_main.inc 一致：YaRN 开启时 MAX_CONTEXT 上限 = ROPE_FACTOR ×
+# ROPE_ORIGINAL_CTX；并发容量用 KV_POOL_TOKENS 扩，不要拉伸 MAX_CONTEXT。
+awk "BEGIN { exit !($ROPE_FACTOR <= 1 || $MAX_CONTEXT <= $ROPE_FACTOR * $ROPE_ORIGINAL_CTX) }" || \
+  fail "MAX_CONTEXT=$MAX_CONTEXT 超出 YaRN 上限 ROPE_FACTOR×ROPE_ORIGINAL_CTX；调小 MAX_CONTEXT 或调大 ROPE_FACTOR（并发容量用 KV_POOL_TOKENS 扩）"
+awk "BEGIN { exit !($ROPE_FACTOR > 1 || $MAX_CONTEXT <= $ROPE_ORIGINAL_CTX) }" || \
+  echo "警告：ROPE_FACTOR=1 且 MAX_CONTEXT=$MAX_CONTEXT 超过原生 $ROPE_ORIGINAL_CTX，超出部分的位置编码未验证（需要时请设 ROPE_FACTOR）" >&2
 (( PARALLEL == 1 || KV_PAGED )) || fail 'PARALLEL>1 需要 KV_PAGED=1'
-[[ -f build/gdec-win.exe ]] || fail '缺少 build/gdec-win.exe，请先运行 bash build_win.sh'
-[[ -f build/gdec-api-win.exe ]] || fail '缺少 build/gdec-api-win.exe，请先运行 bash build_win.sh api'
+ENGINE_EXE=build/qwenox-engine-win.exe
+[[ -f "$ENGINE_EXE" ]] || ENGINE_EXE=build/gdec-win.exe
+API_EXE=build/qwenox-win.exe
+[[ -f "$API_EXE" ]] || API_EXE=build/gdec-api-win.exe
+[[ -f "$ENGINE_EXE" ]] || fail '缺少 build/qwenox-engine-win.exe，请先运行 bash build_win.sh'
+[[ -f "$API_EXE" ]] || fail '缺少 build/qwenox-win.exe，请先运行 bash build_win.sh api'
 [[ -r "$MODEL_FILE" ]] || fail "找不到模型：$MODEL_FILE"
 [[ -r "$NGRAM_FILE" ]] || fail "找不到 n-gram 表：$NGRAM_FILE（w4b 与 MODEL_FILE 相同）"
 [[ -z "$MTP_FILE" || -r "$MTP_FILE" ]] || fail "找不到 MTP 权重：$MTP_FILE"
@@ -140,6 +161,10 @@ if (( KV_PAGED )); then
 fi
 export GDEC_PARALLEL="$PARALLEL"
 export GDEC_API_MAX_IMAGES="$MAX_IMAGES"
+# Optional R19 policy keys; absent keys leave the engine defaults unchanged.
+for key in SPEC_PRECISION SPEC_SERIAL_ORDER_MR V2_MOE V2_NATIVE_HT V2_DENSE_BACKEND V2_EXPERT_BACKEND V2_HT_ORDERED; do
+  [[ -z "${!key:-}" ]] || export "GDEC_$key=${!key}"
+done
 export GDEC_ROPE_FACTOR="$ROPE_FACTOR"
 export GDEC_ROPE_ORIGINAL_CTX="$ROPE_ORIGINAL_CTX"
 export GDEC_ROPE_BETA_FAST="$ROPE_BETA_FAST"
@@ -149,7 +174,7 @@ export GDEC_ROPE_ATTN_SCALE="$ROPE_ATTN_SCALE"
 mkdir -p logs
 ENGINE_LOG="logs/engine-win-$(date +%Y%m%d-%H%M%S).log"
 
-engine=(build/gdec-win.exe "$MODEL_FILE")
+engine=("$ENGINE_EXE" "$MODEL_FILE")
 [[ -z "$OVERLAY_FILE" ]] || engine+=("$OVERLAY_FILE")
 [[ "$NGRAM_FILE" -ef "$MODEL_FILE" ]] || engine+=("$NGRAM_FILE")
 [[ -z "$MTP_FILE" ]] || engine+=("$MTP_FILE")
@@ -179,7 +204,7 @@ until grep -q 'serve: listening' "$ENGINE_LOG" 2>/dev/null; do
   sleep 2
 done
 
-build/gdec-api-win.exe --tokenizer "$TOKENIZER_DIR" \
+"$API_EXE" --tokenizer "$TOKENIZER_DIR" \
   --engine "$engine_connect_host:$ENGINE_PORT" --host "$API_HOST" \
   --port "$API_PORT" --context "$MAX_CONTEXT" >"$API_LOG" 2>&1 &
 api_pid=$!

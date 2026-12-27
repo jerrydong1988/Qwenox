@@ -1,0 +1,165 @@
+{
+  "schema": 1,
+  "date": "2026-11-16",
+  "platform": "Windows gfx1151",
+  "source_base": "ee4ad5885cde8b2923a55ccb96336587c7e2f2a8",
+  "configuration": {
+    "context_capacity": 65536,
+    "prefill_chunk": 512,
+    "mtp_gamma": 3,
+    "slots": 1,
+    "cached_tokens": 0
+  },
+  "baseline_rounds": 1,
+  "candidate_rounds": 2,
+  "performance": [
+    {
+      "input_tokens": 8192,
+      "baseline_seconds": 63.5608,
+      "baseline_tps": 128.88446967313186,
+      "attention_only_seconds": 46.5385,
+      "candidate_seconds": [
+        38.9065,
+        39.1025
+      ],
+      "candidate_median_seconds": 39.0045,
+      "candidate_tps": 210.0270481611096,
+      "speedup": 1.6295760745555,
+      "latency_reduction_pct": 38.63434695598546,
+      "tokens_sha256": "f01d977f5b23e0af2628b1c80ccec71e8137487c1f747e52ec6eaceaedf7e241",
+      "output": "[\"ALPHA-A-731\", \"BETA-A-482\", \"GAMMA-A-965\"]"
+    },
+    {
+      "input_tokens": 32768,
+      "baseline_seconds": 507.984,
+      "baseline_tps": 64.50596869192731,
+      "attention_only_seconds": 219.701,
+      "candidate_seconds": [
+        190.634,
+        192.886
+      ],
+      "candidate_median_seconds": 191.76,
+      "candidate_tps": 170.8802670004172,
+      "speedup": 2.6490613266583227,
+      "latency_reduction_pct": 62.25077955211188,
+      "tokens_sha256": "f01d977f5b23e0af2628b1c80ccec71e8137487c1f747e52ec6eaceaedf7e241",
+      "output": "[\"ALPHA-A-731\", \"BETA-A-482\", \"GAMMA-A-965\"]"
+    }
+  ],
+  "attention_unit": {
+    "cases": 42,
+    "worst_abs": 2.7179718e-05,
+    "worst_relative_l2": 1.53918137e-05,
+    "worst_cpu64_abs": 1.26560878e-05,
+    "pass": true
+  },
+  "ffn_unit": {
+    "cases": 108,
+    "pass": true
+  },
+  "trace": {
+    "pass": true,
+    "worst_layer_relative_l2": 4.7342698464894105e-05,
+    "logit_max_abs": 0.00030875205993652344,
+    "kl": [
+      9.920729854047885e-10,
+      2.4273217815706666e-09,
+      1.5791536068616152e-09,
+      1.3220087076136992e-09
+    ],
+    "expected_tokens": [
+      5328,
+      220,
+      4,
+      5
+    ],
+    "actual_tokens": [
+      5328,
+      220,
+      4,
+      5
+    ],
+    "failures": []
+  },
+  "quality": [
+    {
+      "case": "wikitext2-test-prefix",
+      "positions": 2048,
+      "baseline_nll": 1.6040238368217183,
+      "candidate_nll": 1.6040233364892555,
+      "nll_delta": -5.003324627939065e-07,
+      "max_logprob_delta": 0.00016032480999950138,
+      "top1_matches": 2047,
+      "pass": true
+    },
+    {
+      "case": "chinese-original",
+      "positions": 320,
+      "baseline_nll": 1.9892066352832216,
+      "candidate_nll": 1.9892068678585357,
+      "nll_delta": 2.3257531411857713e-07,
+      "max_logprob_delta": 5.745231000009454e-05,
+      "top1_matches": 320,
+      "pass": true
+    },
+    {
+      "case": "python-source",
+      "positions": 512,
+      "baseline_nll": 1.5105909955784742,
+      "candidate_nll": 1.5105911551910358,
+      "nll_delta": 1.5961256161212134e-07,
+      "max_logprob_delta": 5.606806999924885e-05,
+      "top1_matches": 512,
+      "pass": true
+    }
+  ],
+  "fallback_8k_seconds": 63.593,
+  "service": {
+    "protocol_checks": 13,
+    "api_checks": 7,
+    "seeded_8k_repeats": 3,
+    "tokens_and_logprobs_identical": true,
+    "mtp_8k_target_parity": true,
+    "isolated_ports_released": true,
+    "production_launcher_state": "idle"
+  },
+  "binary_sha256": {
+    "baseline.exe": "fa2673d142393f8ce8d19120baf2fccf11f83cd5b2775f929b5b7e2294231990",
+    "prefill-wmma.exe": "0cadf50c25d8dfc297f97b0718b594037f2145f8627dfbf6f7d1622c14c769d6",
+    "attention-stage3.exe": "1bbd8dab497a66650246a0c0e5f63eab90f0e63c71fe9edde65dde7cc31647fe",
+    "gdec-api-win.exe": "10ed272329652c571490bcfc4e7e9ac2cedd9ac6d422b693fd74b3de895f6fee"
+  },
+  "runtime_dlls": {
+    "amdhip64_7.dll": {
+      "sha256": "546fb3d6e2d2194a9526fb94ec2fd3aa5b92a48a7595f04efece80162047ef69",
+      "matches_deployed": true
+    },
+    "rocblas.dll": {
+      "sha256": "8ecbe340d8052e5292a47b96f3c93c20767ced0032db47851b792da7039d1e0b",
+      "matches_deployed": true
+    },
+    "libhipblaslt.dll": {
+      "sha256": "746fa2f7e037b3d03a0b904659bfc21bfbf0fe1a86f127564ac2dee38b85442e",
+      "matches_deployed": true
+    }
+  },
+  "source_sha256": {
+    "src/gpu/parts/53_qwen27.inc": "0295fcfd192036f29bbc222860ab06442d85ecfbf731dcdf303444ed98355838",
+    "src/gpu/qwen27_attention.h": "5910e7beb0b965680d328259c6633bd4677e2559026a206f2eed3feb8c45fae1",
+    "src/gpu/qwen27_ffn.h": "3c0ff52ff6164226deac16decc72c89a5821565c51b41cf0a32f5fd1d0f5ee29",
+    "tools/qwen27_attention_test.cu": "50c56dee3e29c55d26ce70e5e3f92f27bb7aa37c1c64550cdd7fccf62f38a9da",
+    "tools/qwen27_ffn_test.cu": "63fb8044f6fe8ad635d406626bff8c8898d4b8f3448321ab39a00f458675cfba"
+  },
+  "input_sha256": {
+    "8192": "8a023808059eedfb6838462b216972bed3f03cc07d6b5a504dbc0d58ee10ac8a",
+    "32768": "c05a432c7d28c2626113e8b60fff71c63221cd265d2f8b0d2b49a9ae6430b26c"
+  },
+  "production_hashes_unchanged": true,
+  "deployment_replaced": false,
+  "input_256k_tested": false,
+  "notes": [
+    "One new baseline round and two candidate rounds; previous diagnostic baseline is separate.",
+    "Near-256K requests and other GPU architectures were not validated.",
+    "One of 2880 teacher-forced top1 choices changed; no bitwise cross-version equivalence claim."
+  ]
+}

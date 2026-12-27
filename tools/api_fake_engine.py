@@ -6,6 +6,8 @@ Run this on port 18730, start gdec-api with --engine 127.0.0.1:18730 and
 """
 import argparse
 import json
+import re
+from pathlib import Path
 import select
 import socket
 import struct
@@ -18,8 +20,13 @@ def send_line(conn, line):
 
 
 SLOTS = 1
+POOL = 0
+INFO_FILE = None
+GEN_LOG = None
 TRACE = []
 TRACE_LOCK = threading.Lock()
+IDS_LOG = []  # Test-only wire evidence for count/literal-range requests.
+RESUME_LOG = []
 
 
 def handle(conn):
@@ -36,6 +43,18 @@ def handle(conn):
         entry = {"req": req, "seed": seed, "cancel": 0, "tokens": 0, "done": False}
         with TRACE_LOCK:
             TRACE.append(entry)
+        if seed == 616164:
+            # Fault injection: acknowledge neither GEN nor cancel. The API
+            # must retire this connection after its cancellation grace period.
+            while True:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    return
+                pending += chunk
+                while b"\n" in pending:
+                    command, pending = pending.split(b"\n", 1)
+                    if command == f"X {req}".encode("ascii"):
+                        record_cancel(req)
         deadline = time.monotonic() + (2.2 if seed == 616163 else 6.0)
         cancelled = False
         while time.monotonic() < deadline:
@@ -84,7 +103,15 @@ def handle(conn):
                 send_line(conn, "PONG")
                 continue
             if line == "INFO":
-                send_line(conn, f"I 1 0 262144 8 1 1 0 0 0 {SLOTS} 262144 0 1")
+                if INFO_FILE is not None:
+                    reply = INFO_FILE.read_text(encoding="ascii").strip()
+                    if reply == "HANG":
+                        time.sleep(2)
+                    else:
+                        send_line(conn, reply)
+                        continue
+                pool = f" {POOL}" if POOL > 0 else ""
+                send_line(conn, f"I 1 0 262144 8 1 1 0 0 0 {SLOTS} 262144 0 1{pool}")
                 continue
             if line == "MEM":
                 send_line(conn, "M 1 100 120 200 10 20 310 900 1000 100 400 50")
@@ -96,11 +123,24 @@ def handle(conn):
                 with TRACE_LOCK:
                     send_line(conn, json.dumps(TRACE))
                 continue
+            if line == "IDSLOG":
+                with TRACE_LOCK:
+                    send_line(conn, json.dumps(IDS_LOG))
+                    IDS_LOG.clear()
+                continue
+            if line == "RESUMELOG":
+                with TRACE_LOCK:
+                    send_line(conn, json.dumps(RESUME_LOG))
+                    RESUME_LOG.clear()
+                continue
             if line.startswith("X "):
                 record_cancel(int(line.split()[1]))
                 continue
             if not line.startswith("GEN "):
                 continue
+            if GEN_LOG is not None:
+                with TRACE_LOCK, GEN_LOG.open("a", encoding="ascii") as trace:
+                    print(line, file=trace)
 
             fields = line.split()
             req = int(fields[1])
@@ -108,6 +148,8 @@ def handle(conn):
             n_ids_at = 4 + n_eos
             n_ids = int(fields[n_ids_at])
             ids = [int(v) for v in fields[n_ids_at + 1:n_ids_at + 1 + n_ids]]
+            with TRACE_LOCK:
+                IDS_LOG.append(ids)
 
             grids = []
             if "MROPE" in fields:
@@ -144,7 +186,93 @@ def handle(conn):
                 continue
 
             seed = int(fields[fields.index("SAMPLE") + 5]) if "SAMPLE" in fields else 0
-            if seed in (616161, 616162, 616163):
+            # Byte-tokenizer Responses fixtures: real reasoning, tool ordering,
+            # UTF-8 fragmentation, cached usage, and failures before/after SSE.
+            if 719100 <= seed <= 719107:
+                reasoning = "先检查输入。Let me check."
+                call = "<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>"
+                variants = [reasoning + "</think>\n\n42", reasoning,
+                            reasoning + "</think>\n\n" + call, reasoning,
+                            reasoning, "", reasoning + "</think>\n\n" + call.replace("read_file", "unknown_file"),
+                            "42"]
+                tokens = [1024 + b for b in variants[seed - 719100].encode()]
+                for token in tokens:
+                    send_line(conn, f"T {req} {token} -0.1")
+                reason = "error" if seed in (719104, 719105) else "length" if seed == 719103 else "done"
+                send_line(conn, f"D {req} {reason} {n_ids} {len(tokens)} 1.0 2.0 0 0 0 7 0")
+                continue
+            # Byte-tokenizer fixtures: identify the case from the original prompt
+            # even in greedy mode (which carries no seed in the wire protocol).
+            prompt = bytes(t - 1024 for t in ids if 1024 <= t < 1280).decode(errors="replace")
+            scenario = re.search(r"resume-case-(\d+)", prompt)
+            if scenario:
+                case = int(scenario[1])
+                call = "<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>"
+                first = {1: call.split("\n</parameter>")[0],
+                         2: "</think>\n\n<tool_call>",
+                         3: call + "<tool_call>",
+                         4: call.replace("read_file", "unknown_file"),
+                         9: "<tool_call>garbage"}.get(case, "<tool_call>")
+                resumed = prompt.endswith(first)
+                cap = int(fields[2])
+                bias = []
+                if "BIAS" in fields:
+                    at = fields.index("BIAS"); count = int(fields[at + 1])
+                    bias = [(int(fields[at+2+i*2]), float(fields[at+3+i*2])) for i in range(count)]
+                with TRACE_LOCK:
+                    RESUME_LOG.append({"case": case, "resumed": resumed, "ids": ids,
+                                       "max": cap, "bias": bias, "sampled": "SAMPLE" in fields,
+                                       "connection": id(conn)})
+                if not resumed:
+                    text = first
+                    reason = "length" if case == 7 else "done"
+                elif case in (5, 8):
+                    text = "x" * cap
+                    reason = "length"
+                elif case == 6:
+                    text, reason = "", "done"
+                elif case == 10:
+                    text, reason = "some text HALT more", "done"
+                elif case == 11:
+                    # Keep generating during the repair until the HTTP client
+                    # disconnects. The existing cancellation trace records X.
+                    cancellable(req, 616162)
+                    continue
+                else:
+                    text = call[len(first):] if case == 1 else call[len("<tool_call>"):]
+                    reason = "done"
+                tokens = [1024 + b for b in text.encode()][:cap]
+                for token in tokens:
+                    send_line(conn, f"T {req} {token} -0.1")
+                send_line(conn, f"D {req} {reason} {n_ids} {len(tokens)} 1.0 2.0 0 0 0 0 0")
+                continue
+            # api_tool_failure_test uses the byte-only synthetic tokenizer.
+            if 717100 <= seed <= 717116:
+                valid = "<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>"
+                unknown = valid.replace("read_file", "unknown_file")
+                unfinished = valid.split("</parameter>")[0]
+                variants = [valid, unknown, "<tool_call>\n<function=read_file>\n</function>\n</tool_call>",
+                            unfinished, unfinished, "ordinary answer", valid + unknown]
+                def extra(key, value):
+                    return valid.replace('</function>', '<parameter='+key+'>\n'+value+'\n</parameter>\n</function>')
+                variants += [extra('count', 'oops'), extra('action', 'erase'), extra('path', 'other'),
+                             extra('payload', '{"n":"secret-value"}'), extra('payload', '{"n":4}'),
+                             extra('undeclared', 'x'), extra('count', '7')]
+                present = ('<tool_call>\n<function=present>\n<parameter=files>\n'
+                           '[{"path":"secret-value-a.docx"},{"path":"secret-value-b.html"},'
+                           '{"path":"secret-value-c.xlsx","status":"completed"}]'
+                           '\n</parameter>\n</function>\n</tool_call>')
+                search = ('<tool_call>\n<function=web_search>\n<parameter=queries>\n'
+                          '["valid query",{"query":"secret-value"}]'
+                          '\n</parameter>\n</function>\n</tool_call>')
+                variants += [valid + present, search, present.replace(',"status":"completed"', '')]
+                tokens = [1024 + b for b in variants[seed - 717100].encode()]
+                for token in tokens:
+                    send_line(conn, f"T {req} {token} -0.1")
+                reason = "length" if seed == 717104 else "done"
+                send_line(conn, f"D {req} {reason} {n_ids} {len(tokens)} 1.0 2.0 0 0 0 0 0")
+                continue
+            if seed in (616161, 616162, 616163, 616164):
                 cancellable(req, seed)
                 continue
 
@@ -188,9 +316,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=18730)
     parser.add_argument("--slots", type=int, default=1, help="INFO kv_slots")
+    parser.add_argument("--pool", type=int, default=0,
+                        help="INFO kv_pool_tokens; 0 = omit (old engine)")
+    parser.add_argument("--info-file", type=Path, help="Test-only live INFO override; HANG delays INFO")
+    parser.add_argument("--gen-log", type=Path, help="Save GEN lines for the sampling log test")
     args = parser.parse_args()
-    global SLOTS
+    global SLOTS, POOL, INFO_FILE, GEN_LOG
     SLOTS = args.slots
+    POOL = args.pool
+    INFO_FILE = args.info_file
+    GEN_LOG = args.gen_log
     with socket.socket() as server:
         server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         server.bind(("127.0.0.1", args.port))

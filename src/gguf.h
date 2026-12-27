@@ -29,13 +29,17 @@
 #ifdef _WIN32
 #include "gpu/os_win32.h"
 #endif
+#include "gguf_iq3s_grid.h"
+#include "gguf_iq3xxs_iq2s_grid.h"
 
 namespace gguf {
 
 enum Type : uint32_t {
   F32 = 0, F16 = 1, Q4_0 = 2, Q4_1 = 3, Q5_0 = 6, Q5_1 = 7, Q8_0 = 8, Q8_1 = 9,
   Q2_K = 10, Q3_K = 11, Q4_K = 12, Q5_K = 13, Q6_K = 14, Q8_K = 15,
-  IQ4_NL = 20, IQ4_XS = 23, I8 = 24, I16 = 25, I32 = 26, I64 = 27, F64 = 28, BF16 = 30,
+  IQ3_XXS = 18, IQ4_NL = 20, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23,
+  I8 = 24, I16 = 25, I32 = 26, I64 = 27, F64 = 28, BF16 = 30, Q2_0 = 42,
+  QWENOX_HT4R = 257,
 };
 
 // (elements per block, bytes per block); {0,0} = unsupported.
@@ -59,6 +63,11 @@ inline void block_info(uint32_t t, uint32_t& be, uint32_t& bb) {
     case Q5_K: be = 256; bb = 176; return;
     case Q6_K: be = 256; bb = 210; return;
     case IQ4_XS: be = 256; bb = 136; return;
+    case IQ3_S: be = 256; bb = 110; return;
+    case IQ3_XXS: be = 256; bb = 98; return;
+    case IQ2_S: be = 256; bb = 82; return;
+    case Q2_0: be = 64; bb = 18; return;
+    case QWENOX_HT4R: be = 128; bb = 64; return;
     default: be = 0; bb = 0; return;
   }
 }
@@ -70,6 +79,9 @@ inline const char* type_name(uint32_t t) {
     case Q5_1: return "Q5_1"; case Q8_0: return "Q8_0"; case Q2_K: return "Q2_K";
     case Q3_K: return "Q3_K"; case Q4_K: return "Q4_K"; case Q5_K: return "Q5_K";
     case Q6_K: return "Q6_K"; case IQ4_NL: return "IQ4_NL"; case IQ4_XS: return "IQ4_XS";
+    case IQ3_S: return "IQ3_S"; case IQ3_XXS: return "IQ3_XXS";
+    case IQ2_S: return "IQ2_S"; case Q2_0: return "Q2_0";
+    case QWENOX_HT4R: return "QWENOX_HT4R";
     case I32: return "I32"; case I64: return "I64";
     default: return "?";
   }
@@ -117,6 +129,9 @@ class File {
     size_t len = 0;
     std::string path;
     int fd = -1;
+    // Windows: buffered mapping handle. Arena uploads reopen the same file
+    // object for direct I/O only when this shard has weights to upload.
+    void* os_handle = nullptr;
   };
 
   File() = default;
@@ -129,11 +144,17 @@ class File {
       if (m.base) munmap((void*)m.base, m.len);
       if (m.fd >= 0) ::close(m.fd);
     }
+#else
+    for (auto& m : maps_) {
+      if (m.base) UnmapViewOfFile((void*)m.base);
+      if (m.os_handle) CloseHandle((HANDLE)m.os_handle);
+    }
 #endif
   }
 
   // Opens `path`; if it matches *-0000i-of-0000n.gguf all n shards are opened.
-  void open(const std::string& path) {
+  // Only the launcher inspects HT4R. The native Flash loader lacks these kernels.
+  void open(const std::string& path, bool allow_ht4r = false) {
     std::vector<std::string> files{path};
     size_t p = path.rfind("-of-");
     if (p != std::string::npos && p >= 6 && path.size() == p + 4 + 5 + 5 &&
@@ -147,7 +168,7 @@ class File {
         files.push_back(stem + buf);
       }
     }
-    for (size_t i = 0; i < files.size(); i++) map_shard(files[i], (int)i);
+    for (size_t i = 0; i < files.size(); i++) map_shard(files[i], (int)i, allow_ht4r);
   }
 
   const Tensor* find(const std::string& n) const {
@@ -182,8 +203,10 @@ class File {
   const std::unordered_map<std::string, Value>& kvs() const { return kv_; }
   const std::vector<Mapping>& mappings() const { return maps_; }
   std::string arch() const { return kv_s("general.architecture"); }
+  bool has_ht4r() const { return has_ht4r_; }
 
  private:
+  bool has_ht4r_ = false;
   std::vector<Mapping> maps_;
   std::unordered_map<std::string, Tensor> index_;
   std::vector<std::string> order_;
@@ -227,15 +250,30 @@ class File {
     }
   }
 
-  void map_shard(const std::string& path, int shard) {
+  void map_shard(const std::string& path, int shard, bool allow_ht4r) {
     Mapping m;
     m.path = path;
 #ifdef _WIN32
-    struct _stat64 st;
-    if (_stat64(path.c_str(), &st) != 0) throw std::runtime_error("gguf: stat " + path);
-    m.len = (size_t)st.st_size;
-    m.base = (const uint8_t*)os_map_ro(path.c_str(), m.len);
-    if (!m.base) throw std::runtime_error("gguf: map " + path);
+    HANDLE fh = CreateFileA(path.c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (fh == INVALID_HANDLE_VALUE) throw std::runtime_error("gguf: open " + path);
+    LARGE_INTEGER sz;
+    if (!GetFileSizeEx(fh, &sz)) {
+      CloseHandle(fh);
+      throw std::runtime_error("gguf: GetFileSizeEx " + path);
+    }
+    m.len = (size_t)sz.QuadPart;
+    HANDLE mh = CreateFileMappingA(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (mh) {
+      m.base = (const uint8_t*)MapViewOfFile(mh, FILE_MAP_READ, 0, 0, m.len);
+      CloseHandle(mh);
+    }
+    if (!m.base) {
+      CloseHandle(fh);
+      throw std::runtime_error("gguf: map " + path);
+    }
+    m.os_handle = (void*)fh;
 #else
     m.fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (m.fd < 0) throw std::runtime_error("gguf: open " + path + ": " + strerror(errno));
@@ -302,10 +340,18 @@ class File {
       uint32_t be, bb;
       block_info(t.type, be, bb);
       if (!be) throw std::runtime_error("gguf: unsupported type for " + t.name);
+      if (t.type == QWENOX_HT4R) {
+        if (!allow_ht4r) throw std::runtime_error("gguf: unsupported HT4R tensor " + t.name);
+        // Trellis-4 tiles span both axes. Reject partial tiles before computing bytes.
+        if ((t.nd != 2 && t.nd != 3) || !t.ne[0] || !t.ne[1] || !t.ne[2] ||
+            t.ne[0] % 128 || t.ne[1] % 128 || t.ne[0] > UINT64_MAX / t.ne[1] / t.ne[2])
+          throw std::runtime_error("gguf: invalid HT4R grid for " + t.name);
+        has_ht4r_ = true;
+      }
       t.nbytes = t.numel() / be * bb;
-      t.file_off = base + offs[i];
-      if (t.file_off + t.nbytes > m.len)
+      if (base > m.len || offs[i] > m.len - base || t.nbytes > m.len - base - offs[i])
         throw std::runtime_error("gguf: tensor past EOF: " + t.name);
+      t.file_off = base + offs[i];
       t.data = m.base + t.file_off;
       if (index_.count(t.name)) throw std::runtime_error("gguf: duplicate " + t.name);
       order_.push_back(t.name);
@@ -357,6 +403,21 @@ inline void dequant_row(uint32_t t, const uint8_t* src, float* y, uint64_t k) {
     }
     return;
   }
+  if (t == Q5_0) {
+    for (uint64_t b = 0; b < k / 32; b++, src += 22) {
+      uint16_t dh; memcpy(&dh, src, 2);
+      uint32_t qh; memcpy(&qh, src + 2, 4);
+      const float d = h2f(dh);
+      for (int j = 0; j < 16; j++) {
+        const uint8_t q = src[6 + j];
+        const int lo = (q & 15) | (((qh >> j) & 1) << 4);
+        const int hi = (q >> 4) | (((qh >> (j + 16)) & 1) << 4);
+        y[b * 32 + j] = (lo - 16) * d;
+        y[b * 32 + j + 16] = (hi - 16) * d;
+      }
+    }
+    return;
+  }
   if (t == Q5_1) {
     for (uint64_t b = 0; b < k / 32; b++, src += 24) {
       uint16_t dh, mh; memcpy(&dh, src, 2); memcpy(&mh, src + 2, 2);
@@ -385,6 +446,17 @@ inline void dequant_row(uint32_t t, const uint8_t* src, float* y, uint64_t k) {
     }
     return;
   }
+  if (t == Q2_0) {  // 18 B / 64: d, qs[16] (4 x 2-bit); q=0..3 -> (-1,0,1,2)*d
+    for (uint64_t b = 0; b < k / 64; b++, src += 18) {
+      uint16_t dh; memcpy(&dh, src, 2);
+      const float d = h2f(dh);
+      for (int j = 0; j < 64; j++) {
+        const int q = (src[2 + j / 4] >> (2 * (j % 4))) & 3;
+        y[b * 64 + j] = (float)(q - 1) * d;
+      }
+    }
+    return;
+  }
   if (t == IQ4_XS) {  // 136 B / 256: d, scales_h, scales_l[4], qs[128]
     static const int8_t kv[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
                                   1, 13, 25, 38, 53, 69, 89, 113};
@@ -400,6 +472,108 @@ inline void dequant_row(uint32_t t, const uint8_t* src, float* y, uint64_t k) {
         for (int j = 0; j < 16; j++) {
           yy[j] = dl * kv[qs[j] & 0xF];
           yy[j + 16] = dl * kv[qs[j] >> 4];
+        }
+      }
+    }
+    return;
+  }
+  if (t == IQ3_S) {  // 110 B / 256: d, qs[64], qh[8], signs[32], scales[4]
+    static const uint32_t grid[512] = GGUF_IQ3S_GRID_INIT;
+    for (uint64_t b = 0; b < k / 256; b++, src += 110) {
+      uint16_t dh; memcpy(&dh, src, 2);
+      const float d = h2f(dh);
+      const uint8_t* qs = src + 2;
+      const uint8_t* qh = src + 66;
+      const uint8_t* sg = src + 74;
+      const uint8_t* sc = src + 106;
+      float* yy = y + b * 256;
+      for (int ib = 0; ib < 8; ib++) {  // 32-element sub-block: 8 grid entries
+        const float db = d * (float)(1 + 2 * ((sc[ib / 2] >> (4 * (ib & 1))) & 0xF));
+        const uint8_t h = qh[ib];
+        for (int l = 0; l < 4; l++) {
+          const uint32_t g1 = grid[qs[ib * 8 + 2 * l] | ((h << (8 - 2 * l)) & 256)];
+          const uint32_t g2 = grid[qs[ib * 8 + 2 * l + 1] | ((h << (7 - 2 * l)) & 256)];
+          const uint8_t s = sg[ib * 4 + l];
+          for (int j = 0; j < 4; j++) {
+            const float m1 = (float)((g1 >> (8 * j)) & 0xFF), m2 = (float)((g2 >> (8 * j)) & 0xFF);
+            yy[ib * 32 + l * 8 + j] = db * m1 * ((s >> j) & 1 ? -1.f : 1.f);
+            yy[ib * 32 + l * 8 + j + 4] = db * m2 * ((s >> (j + 4)) & 1 ? -1.f : 1.f);
+          }
+        }
+      }
+    }
+    return;
+  }
+  if (t == IQ3_XXS) {  // 98 B / 256: d, qs[64], scales_and_signs[32]
+    static const uint32_t grid[256] = GGUF_IQ3XXS_GRID_INIT;
+    static const uint8_t signs_tab[128] = GGUF_KSIGNS_IQ2XS_INIT;
+    for (uint64_t b = 0; b < k / 256; b++, src += 98) {
+      uint16_t dh; memcpy(&dh, src, 2);
+      const float d = h2f(dh);
+      const uint8_t* qs = src + 2;
+      const uint8_t* ss = src + 66;
+      float* yy = y + b * 256;
+      for (int ib = 0; ib < 8; ib++) {  // 32 elements: 8 grid words + 4 sign bytes
+        uint32_t aux; memcpy(&aux, ss + 4 * ib, 4);
+        const float db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+        for (int l = 0; l < 4; l++) {
+          const uint8_t signs = signs_tab[(aux >> (7 * l)) & 127];
+          const uint32_t g1 = grid[qs[8 * ib + 2 * l + 0]];
+          const uint32_t g2 = grid[qs[8 * ib + 2 * l + 1]];
+          for (int j = 0; j < 4; j++) {
+            const float m1 = (float)((g1 >> (8 * j)) & 0xFF), m2 = (float)((g2 >> (8 * j)) & 0xFF);
+            yy[ib * 32 + l * 8 + j] = db * m1 * ((signs >> j) & 1 ? -1.f : 1.f);
+            yy[ib * 32 + l * 8 + j + 4] = db * m2 * ((signs >> (j + 4)) & 1 ? -1.f : 1.f);
+          }
+        }
+      }
+    }
+    return;
+  }
+  if (t == IQ2_S) {  // 82 B / 256: d, qs[64], qh[8], scales[8]
+    static const uint64_t grid[1024] = GGUF_IQ2S_GRID_INIT;
+    for (uint64_t b = 0; b < k / 256; b++, src += 82) {
+      uint16_t dh; memcpy(&dh, src, 2);
+      const float d = h2f(dh);
+      const uint8_t* qs = src + 2;
+      const uint8_t* qh = src + 66;
+      const uint8_t* sc = src + 74;
+      const uint8_t* signs = qs + 32;
+      float* yy = y + b * 256;
+      for (int ib = 0; ib < 8; ib++) {
+        const float db0 = d * (0.5f + (float)(sc[ib] & 0xF)) * 0.25f;
+        const float db1 = d * (0.5f + (float)(sc[ib] >> 4)) * 0.25f;
+        for (int l = 0; l < 4; l++) {
+          const uint64_t g = grid[qs[4 * ib + l] | ((qh[ib] << (8 - 2 * l)) & 0x300)];
+          const uint8_t s = signs[4 * ib + l];
+          const float dl = l < 2 ? db0 : db1;
+          for (int j = 0; j < 8; j++)
+            yy[ib * 32 + l * 8 + j] = dl * (float)((g >> (8 * j)) & 0xFF) *
+                                      ((s >> j) & 1 ? -1.f : 1.f);
+        }
+      }
+    }
+    return;
+  }
+  if (t == Q6_K) {  // 210 B / 256: ql[128], qh[64], scales[16] (int8), d
+    for (uint64_t b = 0; b < k / 256; b++, src += 210) {
+      uint16_t dh; memcpy(&dh, src + 208, 2);
+      const float d = h2f(dh);
+      const uint8_t* ql = src;
+      const uint8_t* qh = src + 128;
+      const int8_t* sc = (const int8_t*)(src + 192);
+      float* yy = y + b * 256;
+      for (int n = 0; n < 256; n += 128, yy += 128, ql += 64, qh += 32, sc += 8) {
+        for (int l = 0; l < 32; l++) {
+          const int is = l / 16;
+          const int q1 = ((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+          const int q2 = ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+          const int q3 = ((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+          const int q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+          yy[l] = d * sc[is] * q1;
+          yy[l + 32] = d * sc[is + 2] * q2;
+          yy[l + 64] = d * sc[is + 4] * q3;
+          yy[l + 96] = d * sc[is + 6] * q4;
         }
       }
     }

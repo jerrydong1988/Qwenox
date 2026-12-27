@@ -16,17 +16,22 @@
 // Numerics: w = f16(f16(lut) * f16(scale)), F32 accumulate — like the GGUF path
 // (IQ: lut / 256 and scale * 256, exact rescale keeping scales out of fp16 subnormals).
 //
-//   kPair (gate/up): hid F16 [slot][m] = up * silu(gate), grid = (m / 64, tiles)
-//     kRaw: F16 [slot][2m] = gate | up unfused (hgn v2: rotation comes first)
-//   !kPair (down):   pairs F32 [slot][m],                grid = (m / 128, tiles)
+// HGN v2 Group128 instead multiplies the exact Q4 integers on matrix cores,
+// resets the dot accumulator every 128 columns, and applies that group's
+// original signed scale in FP32. Precise adds a second matrix product for
+// the low activation part. Its input row is [hi[k], lo[k]] in FP16, where
+// x ~= hi + lo/256, occupying the same bytes as the FP32 scratch row.
+// This avoids rounding decoded weights to FP16; it is not bit-identical to
+// the reference FP32 summation tree. Both matrix modes require activations
+// representable in FP16 (the split does not extend FP16's exponent range).
 //
-// hgn v2 i4r (dtype 23, kI4R): q4cp code plane, linear book -8..7 (p.cb), one
-// fp16 scale per 128 elements, scale rows unpadded (sstride = k / 128 * 2).
+//   kPair (gate/up): hid F16 [slot][m] = up * silu(gate), grid = (m / 64, tiles)
+//   !kPair (down):   pairs F32 [slot][m],                grid = (m / 128, tiles)
 
 namespace moelut {
 
 constexpr int kQ4CP = 100, kIQ4NL = 20, kIQ4XS = 23;  // IQ: gguf::Type values
-constexpr int kI4R = 101;  // hgn v2 routed experts
+constexpr int kQ4R128 = 101; // HGN v2: (nibble - 8) * signed fp16 scale, groups of 128
 
 __constant__ int8_t c_iq4_values[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
                                         1, 13, 25, 38, 53, 69, 89, 113};
@@ -46,7 +51,7 @@ struct LutW {
 
 template <int T>
 __host__ __device__ constexpr size_t lut_row_bytes(size_t k) {
-  return (T == kQ4CP || T == kI4R) ? k / 2 : T == kIQ4NL ? (k / 32) * 18 : (k / 256) * 136;
+  return T == kQ4CP || T == kQ4R128 ? k / 2 : T == kIQ4NL ? (k / 32) * 18 : (k / 256) * 136;
 }
 
 // IQ block codes (qs[0..15]: low nibbles = elements 0..15, high = 16..31)
@@ -67,47 +72,91 @@ __device__ __forceinline__ uint4 iq_to_pairs(uint4 q) {
                     __builtin_amdgcn_perm(pair_hi(q.w), pair_hi(q.z), sel));
 }
 
+// The grouped-v2 stage exchanges only LDS. Global weights/activations are
+// read-only throughout this CTA, and global output is written after the K loop.
+// Global loads feed registers used by commit_stage's LDS stores, so the compiler
+// must complete those dependencies before their use. Drain LDS reads/writes and
+// meet all waves before consuming/reusing the tile; no global cache invalidation
+// is needed for this local exchange. Keep the ordinary barrier as the default.
+// This is the same gfx11 LDS-only sequence used by the dense GEMM's gwmma_sync.
+template<bool LdsOnly>
+__device__ __forceinline__ void stage_sync() {
+  if constexpr (LdsOnly) {
+    __asm__ volatile(
+        "s_waitcnt lgkmcnt(0)\n\t"
+        "s_waitcnt_vscnt null, 0x0\n\t"
+        "s_barrier" :: : "memory");
+  } else {
+    __syncthreads();
+  }
+}
+
 }  // namespace moelut
 
-template <int kLut, bool kPair, int BN = 64, bool kRaw = false>
+template <int kLut, bool kPair, int BN = 64, bool Precise = false, bool Group128 = false,
+          bool LdsSync = false, bool DeferredScale = false, bool PermuteQ4 = false,
+          int TileGroup = 1>
 __launch_bounds__(256) __global__
-    void k_moe_lut(moelut::LutW p, const __half* __restrict__ x, const int* __restrict__ tokidx,
+    void k_moe_lut(moelut::LutW p, const void* __restrict__ input, const int* __restrict__ tokidx,
                    const MoeTile* __restrict__ tiles, const int* __restrict__ ntiles,
                    float* __restrict__ out, __half* __restrict__ out_half, int m, int k) {
   using namespace moegg;
   using namespace moelut;
   constexpr int BM = 128, BK = 2;
+  static_assert(TileGroup == 1 || (TileGroup == 4 && BN == 64 &&
+                kLut == kQ4R128 && !kPair && Precise && Group128),
+                "grouped traversal is a bounded v2 BN64 experiment");
   static_assert(BN % 16 == 0 && BN <= 64, "BN must match the MoeTile size (<= 64)");
-  static_assert(kLut == kQ4CP || kLut == kIQ4NL || kLut == kIQ4XS || kLut == kI4R, "LUT type");
-  static_assert(!kRaw || kPair, "kRaw is a gate/up epilogue");
+  static_assert(kLut == kQ4CP || kLut == kQ4R128 || kLut == kIQ4NL || kLut == kIQ4XS, "LUT type");
+  static_assert(kLut != kQ4R128 || !kPair, "rotated gate/up must be unrotated before SiLU");
+  static_assert(!Precise || kLut == kQ4R128, "compensated input is only used for v2");
+  static_assert(!Group128 || kLut == kQ4R128, "group scaling requires v2 weights");
+  static_assert(!LdsSync || (kLut == kQ4R128 && !kPair && Precise && Group128),
+                "LDS-only synchronization is an opt-in compensated v2 experiment");
+  static_assert(!DeferredScale || (kLut == kQ4R128 && !kPair && Precise && Group128),
+                "deferred scale widening is an opt-in compensated v2 experiment");
+  static_assert(!PermuteQ4 || (kLut == kQ4R128 && !kPair && Precise && Group128),
+                "permuted Q4 unpack is an opt-in compensated v2 experiment");
+  const __half* x=(const __half*)input;
+  const float* xf=(const float*)input;
   constexpr int kTokTiles = BN / 16;
   constexpr int kCodeBytes = BM * BK * 16;
   constexpr int kScaleBytes = BK * BM * 4;
   constexpr int kActStride = BN + 1;
   constexpr int kActBytes = BK * 4 * kActStride * 16;
-  constexpr int kStageBytes = kCodeBytes + kScaleBytes + kActBytes;
+  constexpr int kStageBytes = kCodeBytes + kScaleBytes + kActBytes*(Precise?2:1);
   constexpr int kLdsBytes = kStageBytes > 8 * 1024 ? kStageBytes : 8 * 1024;
   __shared__ __attribute__((aligned(16))) uint8_t lds[kLdsBytes];
   __shared__ uint32_t s_cbp[256];
   auto* s_codes = reinterpret_cast<uint4*>(lds);
   auto* s_scale = reinterpret_cast<uint32_t*>(lds + kCodeBytes);
   auto* s_act = reinterpret_cast<uint4*>(lds + kCodeBytes + kScaleBytes);
+  auto* s_act_lo = s_act + kActBytes/16;
 
-  if ((int)blockIdx.y >= *ntiles) return;
+  const int tile_index = (int)blockIdx.y * TileGroup + (int)blockIdx.x % TileGroup;
+  if (tile_index >= *ntiles) return;
   const int tid = threadIdx.x;
-  {
+  for(int cbidx=tid;!Group128 && cbidx<256;cbidx+=BM*2){
     float lo, hi;
-    if constexpr (kLut == kQ4CP || kLut == kI4R) {
-      lo = p.cb[tid & 15];
-      hi = p.cb[tid >> 4];
+    if constexpr (kLut == kQ4CP) {
+      lo = p.cb[cbidx & 15];
+      hi = p.cb[cbidx >> 4];
+    } else if constexpr (kLut == kQ4R128) {
+      lo = float((cbidx & 15) - 8);
+      hi = float((cbidx >> 4) - 8);
     } else {
-      lo = (float)c_iq4_values[tid & 15] * (1.0f / 256.0f);  // exact; scale carries * 256
-      hi = (float)c_iq4_values[tid >> 4] * (1.0f / 256.0f);
+      lo = (float)c_iq4_values[cbidx & 15] * (1.0f / 256.0f);  // exact; scale carries * 256
+      hi = (float)c_iq4_values[cbidx >> 4] * (1.0f / 256.0f);
     }
-    s_cbp[tid] = __builtin_bit_cast(uint32_t, __floats2half2_rn(lo, hi));
+    s_cbp[cbidx] = __builtin_bit_cast(uint32_t, __floats2half2_rn(lo, hi));
   }  // visible after the first __syncthreads of the main loop
 
-  const MoeTile tile = tiles[blockIdx.y];
+  MoeTile tile = tiles[tile_index];
+  if constexpr(BN<64){
+    const int start=blockIdx.z*BN;
+    if(start>=tile.count)return;
+    tile.first+=start;tile.count=min(BN,tile.count-start);
+  }
   const int expert = tile.expert;
   const int slot0 = tile.first;
   const int nrows = tile.count;  // <= BN
@@ -120,7 +169,7 @@ __launch_bounds__(256) __global__
   const int sub_lane = lane_id & 15;
   const int half_id = lane_id >> 4;
   constexpr int kRows = kPair ? BM / 2 : BM;
-  const int r_block = (int)blockIdx.x * kRows;
+  const int r_block = ((int)blockIdx.x / TileGroup) * kRows;
 
   // Weight fetch: thread = (row tid/2, K block kb0 + tid%2).
   const int f_c = tid & 1;
@@ -133,28 +182,33 @@ __launch_bounds__(256) __global__
     f_live = r < m;
     const size_t row = (size_t)expert * p.e_rows + (upper ? p.up_off : 0) + (f_live ? r : (m - 1));
     f_ptr = (upper ? p.w_up : p.w) + row * rb;
-    if constexpr (kLut == kQ4CP || kLut == kI4R)
+    if constexpr (kLut == kQ4CP || kLut == kQ4R128)
       f_sp = (upper ? p.sc_up : p.sc) + row * (size_t)p.sstride;
   }
   uint4 f_codes = make_uint4(0u, 0u, 0u, 0u);
   uint32_t f_s = 0;   // q4cp / IQ4_NL: fp16 scale bits; IQ4_XS: header word 0 (d | scales_h << 16)
+  // Keep the pending v2 scale as raw 16-bit storage until LDS commit. Widening
+  // it in fetch_stage can introduce a dependent high-half register clear and
+  // force vmcnt(0) before current-stage compute, defeating the prefetch overlap.
+  // This candidate changes neither the stored scale nor any floating-point op.
+  uint16_t f_s16 = 0;
   uint32_t f_sl = 0;  // IQ4_XS: scales_l[0..3]
   int f_ib = 0;       // IQ4_XS: sub-block
   uint4 f_scv = make_uint4(0u, 0u, 0u, 0u);  // q4cp: scales of K blocks kb0 & ~7 .. +7
-  constexpr int kActFetch = 2;
   constexpr int kActChunks = BN * BK * 4;
-  static_assert(kActChunks <= kActFetch * 256, "activation fetch");
+  constexpr int kActFetch = (kActChunks+BM*2-1)/(BM*2);
   uint4 a_data[kActFetch];
+  uint4 a_low[kActFetch];
   const __half* a_src[kActFetch];
   int a_slot[kActFetch];
 #pragma unroll
   for (int i = 0; i < kActFetch; ++i) {
-    const int chunk = tid + i * 256;
+    const int chunk = tid + i * BM*2;
     const int t = chunk / (BK * 4);
     const int sub = chunk % (BK * 4);
     int src = -1;
     if (chunk < kActChunks && t < nrows) src = tokidx ? tokidx[slot0 + t] : slot0 + t;
-    a_src[i] = src >= 0 ? x + (size_t)src * k + sub * 8 : nullptr;
+    a_src[i] = src >= 0 ? ((Group128 && Precise) ? x+(size_t)src*k*2+sub*8 : Precise ? (const __half*)(xf+(size_t)src*k+sub*8) : x + (size_t)src * k + sub * 8) : nullptr;
     a_slot[i] = chunk < kActChunks ? sub * kActStride + t : -1;
   }
 
@@ -169,9 +223,12 @@ __launch_bounds__(256) __global__
       const int si = (kb0 % 8) + f_c;
       const uint32_t sw = si < 2 ? f_scv.x : si < 4 ? f_scv.y : si < 6 ? f_scv.z : f_scv.w;
       f_s = (si & 1) ? sw >> 16 : sw & 0xFFFFU;
-    } else if constexpr (kLut == kI4R) {
+    } else if constexpr (kLut == kQ4R128) {
       f_codes = *reinterpret_cast<const uint4*>(f_ptr + (size_t)kb * 16);
-      f_s = *reinterpret_cast<const uint16_t*>(f_sp + (size_t)(kb >> 2) * 2);
+      if constexpr (DeferredScale)
+        f_s16 = reinterpret_cast<const uint16_t*>(f_sp)[kb / 4];
+      else
+        f_s = reinterpret_cast<const uint16_t*>(f_sp)[kb / 4];
     } else if constexpr (kLut == kIQ4NL) {
       // 18 B block at a 4 B (kb even) or 2 B (kb odd) boundary: 5 aligned
       // words cover it exactly (rows are 36-byte multiples, num_kb even).
@@ -197,17 +254,29 @@ __launch_bounds__(256) __global__
       f_codes = make_uint4(q0.x, q0.y, q1.x, q1.y);
     }
 #pragma unroll
-    for (int i = 0; i < kActFetch; ++i)
-      a_data[i] = a_src[i] ? *reinterpret_cast<const uint4*>(a_src[i] + kb0 * 32)
-                           : make_uint4(0u, 0u, 0u, 0u);
+    for (int i = 0; i < kActFetch; ++i) {
+      if constexpr(Group128 && Precise){
+        a_data[i]=a_src[i]?*reinterpret_cast<const uint4*>(a_src[i]+kb0*32):make_uint4(0,0,0,0);
+        a_low[i]=a_src[i]?*reinterpret_cast<const uint4*>(a_src[i]+k+kb0*32):make_uint4(0,0,0,0);
+      }else if constexpr (Precise) {
+        __half hi[8],lo[8];const float* src=(const float*)a_src[i];
+#pragma unroll
+        for(int j=0;j<8;j++){float v=src?src[kb0*32+j]:0.f;hi[j]=__float2half(v);lo[j]=__float2half((v-__half2float(hi[j]))*256.f);}
+        __builtin_memcpy(&a_data[i],hi,16);__builtin_memcpy(&a_low[i],lo,16);
+      } else {
+        a_data[i] = a_src[i] ? *reinterpret_cast<const uint4*>(a_src[i] + kb0 * 32)
+                             : make_uint4(0u, 0u, 0u, 0u);
+      }
+    }
   };
 
   const auto commit_stage = [&]() {
     const int row = tid >> 1;
     uint32_t s16;
-    if constexpr (kLut == kQ4CP || kLut == kI4R) {
+    if constexpr (kLut == kQ4CP || kLut == kQ4R128) {
       s_codes[swizzle(row, f_c)] = f_codes;
-      s16 = f_s;
+      if constexpr (DeferredScale) s16 = uint32_t(f_s16);
+      else s16 = f_s;
     } else {
       s_codes[swizzle(row, f_c)] = iq_to_pairs(f_codes);
       // IQ scales are ~1e-5 (fp16 subnormal range): carry scale * 256 and
@@ -225,14 +294,17 @@ __launch_bounds__(256) __global__
     s_scale[f_c * BM + row] = f_live ? (s16 | (s16 << 16)) : 0U;
 #pragma unroll
     for (int i = 0; i < kActFetch; ++i)
-      if (a_slot[i] >= 0) s_act[a_slot[i]] = a_data[i];
+      if (a_slot[i] >= 0) {s_act[a_slot[i]] = a_data[i];if constexpr(Precise)s_act_lo[a_slot[i]]=a_low[i];}
   };
 
   v8f acc[kTokTiles];
+  v8f acc_lo[kTokTiles];
+  v8f group[kTokTiles],group_lo[kTokTiles];
 #pragma unroll
-  for (int j = 0; j < kTokTiles; ++j) acc[j] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
+  for (int j = 0; j < kTokTiles; ++j) {acc[j] = v8f{0, 0, 0, 0, 0, 0, 0, 0};if constexpr(Precise)acc_lo[j]=acc[j];}
+  if constexpr(Group128)for(int j=0;j<kTokTiles;j++){group[j]=acc[j];group_lo[j]=acc[j];}
 
-  const auto compute_stage = [&]() {
+  const auto compute_stage = [&](int kb0) {
     const int row = wave_id * 16 + sub_lane;
     uint4 raw[BK];
 #pragma unroll
@@ -242,14 +314,41 @@ __launch_bounds__(256) __global__
       const __half2 scale2 = __builtin_bit_cast(__half2, s_scale[kb * BM + row]);
       const uint32_t words[4] = {raw[kb].x, raw[kb].y, raw[kb].z, raw[kb].w};
       __half2 h[16];
+      __half2 hl[16];
 #pragma unroll
       for (int i = 0; i < 16; ++i) {
         const uint32_t b = (words[i >> 2] >> (8 * (i & 3))) & 0xFFU;
-        h[i] = __hmul2(__builtin_bit_cast(__half2, s_cbp[b]), scale2);
+        if constexpr(Group128){
+          // At exponent 10 each FP16 mantissa step is exactly one. Construct
+          // two values 1024+nibble, then subtract 1032 to decode signed Q4.
+          // This replaces a randomly indexed LDS codebook with packed ALU.
+          uint32_t bits;
+          if constexpr (PermuteQ4) {
+            // Byte selectors 0..3 choose word bytes; 4..7 choose (word>>4).
+            // Keep each nibble in the same FP16 mantissa bits as the baseline.
+            const uint32_t word = words[i >> 2];
+            const uint32_t selector = 0x04040000u + 0x01010101u * (i & 3);
+            const uint32_t paired = __builtin_amdgcn_perm(word >> 4, word, selector);
+            bits = (paired & 0x000f000fu) | 0x64006400u;
+          } else {
+            bits=0x64006400u|(b&15u)|((b&240u)<<12);
+          }
+          h[i]=__hsub2(__builtin_bit_cast(__half2,bits),
+                      __builtin_bit_cast(__half2,0x64086408u));
+        }
+        else h[i] = __hmul2(__builtin_bit_cast(__half2, s_cbp[b]), scale2);
+        if constexpr(Precise && !Group128){
+          __half2 codes=__builtin_bit_cast(__half2,s_cbp[b]);
+          float sc=__low2float(scale2);
+          hl[i]=__floats2half2_rn((__low2float(codes)*sc-__low2float(h[i]))*256.f,
+                                (__high2float(codes)*sc-__high2float(h[i]))*256.f);
+        }
       }
       v16h a_lo, a_hi;
       __builtin_memcpy(&a_lo, &h[0], 32);
       __builtin_memcpy(&a_hi, &h[8], 32);
+      v16h al_lo,al_hi;
+      if constexpr(Precise && !Group128){__builtin_memcpy(&al_lo,&hl[0],32);__builtin_memcpy(&al_hi,&hl[8],32);}
 #pragma unroll
       for (int j = 0; j < kTokTiles; ++j) {
         asm volatile("" ::: "memory");  // keep one token tile's fragments live
@@ -261,8 +360,36 @@ __launch_bounds__(256) __global__
         v16h b_lo, b_hi;
         __builtin_memcpy(&b_lo, &b[0], 32);
         __builtin_memcpy(&b_hi, &b[2], 32);
-        acc[j] = wmma(a_lo, b_lo, acc[j]);
-        acc[j] = wmma(a_hi, b_hi, acc[j]);
+        if constexpr(Group128){
+          group[j]=wmma(a_lo,b_lo,group[j]);group[j]=wmma(a_hi,b_hi,group[j]);
+        }else{
+          acc[j] = wmma(a_lo, b_lo, acc[j]);
+          acc[j] = wmma(a_hi, b_hi, acc[j]);
+        }
+        if constexpr(Precise){
+          const uint4* fl=s_act_lo+(kb*4)*kActStride+j*16+sub_lane;
+          uint4 bl[4];
+#pragma unroll
+          for(int q=0;q<4;q++)bl[q]=fl[q*kActStride];
+          v16h bl_lo,bl_hi;__builtin_memcpy(&bl_lo,&bl[0],32);__builtin_memcpy(&bl_hi,&bl[2],32);
+          if constexpr(Group128){
+            group_lo[j]=wmma(a_lo,bl_lo,group_lo[j]);group_lo[j]=wmma(a_hi,bl_hi,group_lo[j]);
+          }else{
+            acc_lo[j]=wmma(al_lo,b_lo,acc_lo[j]);acc_lo[j]=wmma(al_hi,b_hi,acc_lo[j]);
+            acc_lo[j]=wmma(a_lo,bl_lo,acc_lo[j]);acc_lo[j]=wmma(a_hi,bl_hi,acc_lo[j]);
+          }
+        }
+        if constexpr(Group128){
+          if((kb0+kb)%4==3){
+            float sc=__low2float(scale2);
+#pragma unroll
+            for(int z=0;z<8;z++){
+              float v=group[j][z];if constexpr(Precise)v+=group_lo[j][z]*(1.f/256);
+              acc[j][z]=fmaf(v,__shfl(sc,2*z+half_id,32),acc[j][z]);
+            }
+            group[j]=v8f{};group_lo[j]=v8f{};
+          }
+        }
       }
     }
   };
@@ -270,10 +397,14 @@ __launch_bounds__(256) __global__
   fetch_stage(0);
   for (int kb0 = 0; kb0 < num_kb; kb0 += BK) {
     commit_stage();
-    __syncthreads();
+    moelut::stage_sync<LdsSync>();
     if (kb0 + BK < num_kb) fetch_stage(kb0 + BK);
-    compute_stage();
-    __syncthreads();
+    compute_stage(kb0);
+    moelut::stage_sync<LdsSync>();
+  }
+  if constexpr(Precise && !Group128){
+#pragma unroll
+    for(int j=0;j<kTokTiles;j++)acc[j]+=acc_lo[j]*(1.f/256);
   }
 
   if constexpr (kPair) {
@@ -296,13 +427,6 @@ __launch_bounds__(256) __global__
         const int r = flat % kRows;
         if (t < nrows && r_block + r < m) {
           const int idx = (r / 16) * plane + (flat / kRows) * stride + r % 16;
-          if constexpr (kRaw) {
-            const size_t o = (size_t)(slot0 + t) * 2 * m + r_block + r;
-            *reinterpret_cast<__half2*>(out_half + o) = __floats2half2_rn(base[idx], base[idx + 1]);
-            *reinterpret_cast<__half2*>(out_half + o + m) =
-                __floats2half2_rn(base[idx + 4 * plane], base[idx + 1 + 4 * plane]);
-            continue;
-          }
           __half vals[2];
 #pragma unroll
           for (int v = 0; v < 2; ++v) {
@@ -342,9 +466,6 @@ __launch_bounds__(256) __global__
 namespace moelut {
 static bool aligned(const void* ptr, uintptr_t a) { return ((uintptr_t)ptr & (a - 1)) == 0; }
 static bool lut_ok(int type, const LutW& p, bool pair, int k) {
-  if (type == kI4R)
-    return k % 128 == 0 && p.cb && aligned(p.w, 16) && (!pair || aligned(p.w_up, 16)) &&
-           aligned(p.sc, 2) && (!pair || aligned(p.sc_up, 2)) && p.sstride == k / 128 * 2;
   if (k % (type == kIQ4XS ? 256 : 64)) return false;
   const uintptr_t a = type == kQ4CP ? 16 : type == kIQ4NL ? 4 : 8;
   if (!aligned(p.w, a) || (pair && !aligned(p.w_up, a))) return false;
@@ -371,19 +492,6 @@ static bool moe_lut_up(int type, const moelut::LutW& p, const __half* x, const i
   return true;
 }
 
-// hgn v2 gate/up without the fused silu: guv[slot][2m] F16 (gate | up), still
-// in the rotated domain (k_i4r_mid finishes it). F16 halves the round trip
-// through memory (k_i4r_mid is bandwidth-bound at P = 16K).
-static bool moe_lut_up_raw(const moelut::LutW& p, const __half* x, const int* tokidx,
-                           const MoeTile* tiles, const int* ntiles, int max_tiles, __half* guv,
-                           int m, int k, hipStream_t st) {
-  if (m % 64 || !moelut::lut_ok(moelut::kI4R, p, true, k)) return false;
-  dim3 grid(m / 64, max_tiles);
-  k_moe_lut<moelut::kI4R, true, 64, true><<<grid, 256, 0, st>>>(p, x, tokidx, tiles, ntiles, nullptr,
-                                                                guv, m, k);
-  return true;
-}
-
 // down: pairs[slot][m] F32 (unweighted), hid = F16 [slot][k].
 static bool moe_lut_down(int type, const moelut::LutW& p, const __half* hid, const MoeTile* tiles,
                          const int* ntiles, int max_tiles, float* pairs, int m, int k, hipStream_t st) {
@@ -391,8 +499,6 @@ static bool moe_lut_down(int type, const moelut::LutW& p, const __half* hid, con
   dim3 grid(m / 128, max_tiles);
   if (type == moelut::kQ4CP)
     k_moe_lut<moelut::kQ4CP, false><<<grid, 256, 0, st>>>(p, hid, nullptr, tiles, ntiles, pairs, nullptr, m, k);
-  else if (type == moelut::kI4R)
-    k_moe_lut<moelut::kI4R, false><<<grid, 256, 0, st>>>(p, hid, nullptr, tiles, ntiles, pairs, nullptr, m, k);
   else if (type == moelut::kIQ4NL)
     k_moe_lut<moelut::kIQ4NL, false><<<grid, 256, 0, st>>>(p, hid, nullptr, tiles, ntiles, pairs, nullptr, m, k);
   else
@@ -409,19 +515,6 @@ static moelut::LutW lut_q4cp_view(const uint8_t* data, uint64_t rows, uint64_t c
   p.w = p.w_up = data + 64;
   p.sc = p.sc_up = data + 64 + rows * cols / 2;
   p.sstride = (int)scale_stride;
-  p.e_rows = e_rows;
-  p.up_off = up_off;
-  return p;
-}
-
-// i4r view (dtype 23; data = device pointer to [codes][scales], no header).
-static moelut::LutW lut_i4r_view(const uint8_t* data, uint64_t rows, uint64_t cols,
-                                 const float* cb, int e_rows, int up_off) {
-  moelut::LutW p{};
-  p.cb = cb;
-  p.w = p.w_up = data;
-  p.sc = p.sc_up = data + rows * cols / 2;
-  p.sstride = (int)(cols / 128 * 2);
   p.e_rows = e_rows;
   p.up_off = up_off;
   return p;

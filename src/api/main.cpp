@@ -1,4 +1,4 @@
-// main.cpp — gdec-api: C++ OpenAI-compatible front-end.
+// main.cpp — qwenox: C++ OpenAI-compatible front-end.
 //
 // Independently implements the OpenAI-compatible front-end from public API
 // schemas and project-owned black-box conformance fixtures. The tokenizer and
@@ -31,9 +31,12 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include <nlohmann/json.hpp>
+#include "../vision_limits.h"
 
 #ifdef _WIN32
 #include "../gpu/os_win32.h"  // wsa_init()
@@ -45,10 +48,13 @@
 #include "json_py.h"
 #include "reqstat.h"
 #include "reqstat_read.h"
+#include "snap_cuts.h"
+#include "live_stats.h"
 #include "tokenizer.h"
 #include "toolparse.h"
 #include "vision.h"
 #include "../rope.h"
+#include "../api_key.h"
 
 namespace {
 
@@ -61,18 +67,23 @@ struct Config {
     std::string engine_addr = "127.0.0.1:8730";
     std::string listen = "0.0.0.0:8731";
     std::string model = "qwen3.8-flash-next";
+    bool text_only = false;
     int context = 262144;
+    int first_token_timeout_s = 1800;
     RopeConfig rope;
     // Server-side sampling/thinking overrides (see apply_overrides). Relative
     // to the working directory, which every launcher sets to the repo root.
     std::string overrides_path = "data/api-overrides.json";
+    std::string presets_path = "data/api-presets.json";
     std::string admin_key;  // env GDEC_API_ADMIN_KEY; empty = POST open (LAN)
+    std::string api_key;    // env GDEC_API_KEY; empty = existing open behavior
 };
 
 Config g_cfg;
 gdec::Tokenizer g_tok;
 std::mutex g_conn_mtx;  // serialize (re)connects
 std::atomic<long long> g_req_seq{0};
+live_stats::Store g_live;
 
 // The engine runs INFO kv_slots sequences at once (GDEC_PARALLEL, sharing
 // one KV pool; 1 = batch-1) and takes one GEN per connection.  Up to g_slots
@@ -80,6 +91,9 @@ std::atomic<long long> g_req_seq{0};
 // the rest wait in this front-end queue until a slot is released.  Control
 // queries (MEM/CSTAT) use g_ctl and never wait for a generation slot.
 int g_slots = 1;
+int g_kv_pool = 0;  // shared KV pool tokens from INFO (0 = old engine, unknown)
+int g_engine_context = 262144;  // runtime INFO; g_cfg remains immutable after startup
+bool g_engine_info_ready = false;
 std::vector<std::unique_ptr<gdec::EngineClient>> g_pool;  // g_slots clients
 std::vector<gdec::EngineClient*> g_pool_free;             // under g_slot_mtx
 gdec::EngineClient g_ctl;
@@ -88,6 +102,12 @@ std::condition_variable g_slot_cv;
 int g_in_flight = 0;
 int g_queued = 0;
 std::chrono::steady_clock::time_point g_busy_since;  // idle -> busy edge
+
+struct EngineCapacity { int context, slots, kv_pool; };
+EngineCapacity engine_capacity() {
+    std::lock_guard<std::mutex> lk(g_slot_mtx);
+    return {g_engine_context, g_slots, g_kv_pool};
+}
 
 // generation_config.json of this checkpoint.
 const std::vector<int> g_eos = {248046, 248044};
@@ -175,7 +195,7 @@ class SlotGuard {
 bool engine_ready(gdec::EngineClient& eng, std::string* err) {
     std::lock_guard<std::mutex> lk(g_conn_mtx);
     if (eng.connected()) return true;
-    return eng.connect(g_cfg.engine_addr, err);
+    return eng.connect(g_cfg.engine_addr, err, 1.0);
 }
 
 // ------------------------------------------------------- incremental text --
@@ -296,7 +316,7 @@ class TokenCache {
     }
 
     // Persistence (GDEC_API_TOKCACHE_FILE, default data/tcache.bin, "" = off).
-    // Layout, little-endian: magic "GDTC1\0\0\0" | u32 version(1) | u32 vocab
+    // Layout, little-endian: magic "GDTC1\0\0\0" | u32 version(2) | u32 vocab
     // | u64 count | per entry u64 n_ids + n_ids*i32. Byte offsets and pad runs
     // are rebuilt from the ids at load, so the only compatibility guard is the
     // vocab size. Written tmp+rename; a torn file just means an empty cache.
@@ -315,7 +335,7 @@ class TokenCache {
         FILE* f = fopen(tmp.c_str(), "wb");
         if (!f) return;
         const char magic[8] = "GDTC1";
-        const uint32_t ver = 1, vocab = (uint32_t)g_tok.vocab_size();
+        const uint32_t ver = 2, vocab = (uint32_t)g_tok.vocab_size();
         const uint64_t count = snap.size();
         bool ok = fwrite(magic, 1, 8, f) == 8 && fwrite(&ver, 4, 1, f) == 1 &&
                   fwrite(&vocab, 4, 1, f) == 1 && fwrite(&count, 8, 1, f) == 1;
@@ -326,7 +346,7 @@ class TokenCache {
         }
         ok = fclose(f) == 0 && ok;
         if (!ok) {
-            fprintf(stderr, "gdec-api: tcache: save %s failed: %s\n", tmp.c_str(),
+            fprintf(stderr, "qwenox: tcache: save %s failed: %s\n", tmp.c_str(),
                     strerror(errno));
             remove(tmp.c_str());
             return;
@@ -343,7 +363,7 @@ class TokenCache {
         uint32_t ver = 0, vocab = 0;
         uint64_t count = 0;
         bool ok = fread(magic, 1, 8, f) == 8 && !memcmp(magic, "GDTC1\0\0\0", 8) &&
-                  fread(&ver, 4, 1, f) == 1 && ver == 1 &&
+                  fread(&ver, 4, 1, f) == 1 && ver == 2 &&
                   fread(&vocab, 4, 1, f) == 1 && (int)vocab == g_tok.vocab_size() &&
                   fread(&count, 8, 1, f) == 1 && count <= kMaxEntries * 4;
         size_t entries = 0, tokens = 0;
@@ -366,10 +386,10 @@ class TokenCache {
             entries = entries_.size();
         }
         if (!ok)
-            fprintf(stderr, "gdec-api: tcache: %s truncated/mismatched, loaded what parsed\n",
+            fprintf(stderr, "qwenox: tcache: %s truncated/mismatched, loaded what parsed\n",
                     file_.c_str());
         if (entries)
-            fprintf(stderr, "gdec-api: tcache: loaded %zu entries (%zu tokens) from %s\n",
+            fprintf(stderr, "qwenox: tcache: loaded %zu entries (%zu tokens) from %s\n",
                     entries, tokens, file_.c_str());
     }
 
@@ -382,7 +402,12 @@ class TokenCache {
 
     // Longest reusable prefix of `text`. pad_counts = pad tokens per image of
     // this request, in order (an image run is only reused when it matches).
-    Hit splice(const std::string& text, const std::vector<int>& pad_counts) {
+    // added = the added tokens a full encode of `text` would produce
+    // (Tokenizer::added_matches with this request's literal ranges): the same
+    // bytes can be a control token in one request and typed text in another,
+    // so a reused prefix must hold exactly these.
+    Hit splice(const std::string& text, const std::vector<int>& pad_counts,
+               const std::vector<gdec::TokenSpan>& added) {
         Hit best;
         if (!enabled()) return best;
         std::shared_ptr<Entry> pick;
@@ -390,7 +415,7 @@ class TokenCache {
         {
             std::lock_guard<std::mutex> lk(mtx_);
             for (const auto& t : entries_) {
-                const size_t k = cut(*t, text, pad_counts);
+                const size_t k = cut(*t, text, pad_counts, added);
                 if (k == 0) continue;
                 const size_t b = t->off[k];
                 if (!pick || b > pick->off[pick_k] ||
@@ -416,17 +441,31 @@ class TokenCache {
         std::string bytes;           // what the ids decode to (a pad run = one pad)
         std::vector<uint32_t> off;   // off[i] = byte offset of ids[i]; off[n] = bytes.size()
         std::vector<std::pair<uint32_t, uint32_t>> runs;  // image pad runs: (first id, count)
+        std::vector<std::pair<uint32_t, int>> added;  // (byte offset, id) per added token; one per pad run
         int vstart = -1;
         uint64_t used = 0;
     };
 
     // Reusable id count of `t` for `text` (0 = none).
-    size_t cut(const Entry& t, const std::string& text, const std::vector<int>& pad_counts) const {
+    size_t cut(const Entry& t, const std::string& text, const std::vector<int>& pad_counts,
+               const std::vector<gdec::TokenSpan>& added) const {
         const size_t n = t.ids.size();
         const size_t lim = std::min(t.bytes.size(), text.size());
-        const size_t same = static_cast<size_t>(
+        size_t same = static_cast<size_t>(
             std::mismatch(t.bytes.begin(), t.bytes.begin() + lim, text.begin()).first -
             t.bytes.begin());
+        // Within the equal bytes the added tokens must also agree (typed
+        // "<|im_end|>" is BPE, the template's is one id): stop at the first
+        // that differs.
+        for (size_t a = 0, b = 0;; ++a, ++b) {
+            const size_t pa = a < t.added.size() ? t.added[a].first : SIZE_MAX;
+            const size_t pb = b < added.size() ? added[b].start : SIZE_MAX;
+            if (std::min(pa, pb) >= same) break;
+            if (pa != pb || t.added[a].second != added[b].id) {
+                same = std::min(pa, pb);
+                break;
+            }
+        }
         // Last id boundary inside the equal bytes.
         size_t k = static_cast<size_t>(
             std::upper_bound(t.off.begin(), t.off.end(), static_cast<uint32_t>(same)) -
@@ -480,6 +519,7 @@ class TokenCache {
                 t->runs.back().second++;
                 if (run_cont) continue;
             }
+            if (g_tok.is_added_token(ids[i])) t->added.push_back({t->off.back(), ids[i]});
             t->bytes += g_tok.decode_bytes(std::vector<int>{ids[i]}, /*skip_special=*/false);
         }
         t->off.push_back(static_cast<uint32_t>(t->bytes.size()));
@@ -558,20 +598,32 @@ std::vector<int> default_ckpt_tokens() {
             if (!names.empty()) names += ",";
             names += std::to_string(id);
         }
-        fprintf(stderr, "gdec-api: ckpt tokens: %s\n", names.c_str());
+        fprintf(stderr, "qwenox: ckpt tokens: %s\n", names.c_str());
     }
     return ids;
 }
 
 // Encode a rendered prompt, reusing the transcript cache for its prefix.
 // frames == nullptr: raw text (no image expansion, like encode()). starts
-// receives each id's byte offset in `text`.
+// receives each id's byte offset in `text`. literal: the render's client-text
+// ranges (RenderResult::literal), where control-token text stays plain text;
+// nullptr for a raw prompt (/v1/completions), where it is all recognized.
 bool encode_spliced(const std::string& text, const std::vector<vision::Frame>* frames,
-                    std::vector<int>* ids, std::vector<size_t>* starts, std::string* error) {
+                    std::vector<int>* ids, std::vector<size_t>* starts, std::string* error,
+                    const std::vector<gdec::LiteralRange>* literal = nullptr) {
+    // Text-only request: a user-typed <|image_pad|>/<|video_pad|> literal
+    // must tokenize as ordinary text. As the added-token ids it would
+    // make the engine read this as a vision request without images and
+    // reject it ("image placeholder ... without MROPE/VIMG"); only the
+    // vision path (encode_prompt) may produce those ids.
+    static const std::unordered_set<int> kTextNoPads = {kImagePadId, kVideoPadId};
+    const std::unordered_set<int>* exclude = frames ? nullptr : &kTextNoPads;
     std::vector<int> pad_counts;
     if (frames)
         for (const auto& f : *frames) pad_counts.push_back(f.pad_tokens());
-    TokenCache::Hit hit = g_tcache.splice(text, pad_counts);
+    std::vector<gdec::TokenSpan> added;
+    if (g_tcache.enabled()) added = g_tok.added_matches(text, exclude, literal);
+    TokenCache::Hit hit = g_tcache.splice(text, pad_counts, added);
     // The reused text must hold exactly the images the reused ids hold.
     if (hit.bytes > 0) {
         size_t spans = 0;
@@ -582,6 +634,14 @@ bool encode_spliced(const std::string& text, const std::vector<vision::Frame>* f
         if (spans != hit.images || (!frames && hit.images > 0)) hit = TokenCache::Hit{};
     }
     const std::string tail_text = text.substr(hit.bytes);
+    // The literal ranges in tail_text coordinates.
+    std::vector<gdec::LiteralRange> tail_literal;
+    if (literal)
+        for (const auto& r : *literal)
+            if (r.end > hit.bytes)
+                tail_literal.push_back({std::max(r.begin, hit.bytes) - hit.bytes,
+                                        r.end - hit.bytes, r.keep_plain});
+    const std::vector<gdec::LiteralRange>* tl = literal ? &tail_literal : nullptr;
     std::vector<int> tail;
     std::vector<size_t> tail_starts;
     if (frames) {
@@ -591,10 +651,10 @@ bool encode_spliced(const std::string& text, const std::vector<vision::Frame>* f
             f.grid = (*frames)[i].grid;
             rest.push_back(f);
         }
-        if (!vision::encode_prompt(tail_text, g_tok, rest, &tail, error, &tail_starts))
+        if (!vision::encode_prompt(tail_text, g_tok, rest, &tail, error, &tail_starts, tl))
             return false;
     } else {
-        for (const auto& s : g_tok.encode_with_offsets(tail_text)) {
+        for (const auto& s : g_tok.encode_with_offsets(tail_text, false, exclude, tl)) {
             tail.push_back(s.id);
             tail_starts.push_back(s.start);
         }
@@ -620,6 +680,7 @@ struct GenSpec {
     float top_p = 0.95f;
     float min_p = 0.0f;
     unsigned long long seed = 0;
+    bool seed_pinned = false;
     float presence = 0.0f;
     float frequency = 0.0f;
     std::vector<std::pair<int, float>> bias;
@@ -642,9 +703,32 @@ struct GenOutcome {
     int served_max_tokens = 0;
     int clamped_from = 0;
     std::vector<float> logprobs;
+    std::vector<int> tokens;  // exact generated ids for a same-slot continuation
+    std::string stop_hit;
     bool hit_stop = false;
     bool client_gone = false;
 };
+
+// Log the final GEN parameters after overrides, budget clamping and any
+// tool-call continuation edits. Only the number of biased IDs is needed.
+std::string sampling_summary(const gdec::GenParams& p, bool seed_pinned) {
+    auto number = [](float value) {
+        char buf[32];
+        auto result = std::to_chars(buf, buf + sizeof buf, value, std::chars_format::general);
+        return std::string(buf, result.ptr);
+    };
+    std::string text = p.sample ? "sampled" : "greedy";
+    if (p.sample) {
+        text += " temp=" + number(p.temp) + " top_k=" + std::to_string(p.top_k) +
+                " top_p=" + number(p.top_p) + " min_p=" + number(p.min_p) +
+                " seed=" + std::to_string(p.seed) + (seed_pinned ? "(pinned)" : "(random)");
+    }
+    if (p.presence != 0.0f || p.frequency != 0.0f)
+        text += " penalty=" + number(p.presence) + "," + number(p.frequency);
+    if (!p.bias.empty()) text += " bias=" + std::to_string(p.bias.size());
+    if (p.logprobs) text += " logprobs";
+    return text;
+}
 
 // on_delta receives each incremental piece of text; returning false aborts the
 // generation (stop sequence matched, or the HTTP client vanished). May be
@@ -652,7 +736,9 @@ struct GenOutcome {
 GenOutcome run_generation(GenSpec& spec,
                           const std::function<bool(const std::string&)>& on_delta,
                           const std::string& log_tag,
-                          const std::function<bool()>& on_wait = {}) {
+                          const std::function<bool()>& on_wait = {},
+                          SlotGuard* held_slot = nullptr,
+                          const gdec::PrefillFn& on_prefill = {}) {
     GenOutcome out;
     std::function<bool()> wait_callback;
     if (on_wait) {
@@ -662,7 +748,9 @@ GenOutcome run_generation(GenSpec& spec,
             return keep_waiting;
         };
     }
-    SlotGuard slot(wait_callback);
+    std::unique_ptr<SlotGuard> own_slot;
+    if (!held_slot) own_slot = std::make_unique<SlotGuard>(wait_callback);
+    SlotGuard& slot = held_slot ? *held_slot : *own_slot;
     if (!slot.acquired()) {
         out.client_gone = true;
         return out;
@@ -679,7 +767,7 @@ GenOutcome run_generation(GenSpec& spec,
     gdec::GenParams p;
     p.req = req_id;
     p.ids = spec.ids;
-    const long long budget = static_cast<long long>(g_cfg.context) -
+    const long long budget = static_cast<long long>(engine_capacity().context) -
                              static_cast<long long>(spec.ids.size());
     if (budget <= 0) http::fail(400, kEngineRejected);
     const long long requested = spec.max_tokens > 0 ? spec.max_tokens : budget;
@@ -712,7 +800,7 @@ GenOutcome run_generation(GenSpec& spec,
     long long emitted = 0;
     auto t0 = std::chrono::steady_clock::now();
     fprintf(stderr, "REQ %lld start %s prompt=%zu max=%d %s\n", req_id, log_tag.c_str(),
-            spec.ids.size(), p.max_tokens, spec.sample ? "sampled" : "greedy");
+            p.ids.size(), p.max_tokens, sampling_summary(p, spec.seed_pinned).c_str());
 
     auto deliver = [&](const std::string& piece) -> bool {
         if (piece.empty()) return true;
@@ -737,7 +825,10 @@ GenOutcome run_generation(GenSpec& spec,
         size_t cut = std::string::npos;
         for (const std::string& s : spec.stop) {
             size_t at = pending_emit.find(s);
-            if (at != std::string::npos && (cut == std::string::npos || at < cut)) cut = at;
+            if (at != std::string::npos && (cut == std::string::npos || at < cut)) {
+                cut = at;
+                out.stop_hit = s;
+            }
         }
         if (cut != std::string::npos) {
             std::string delta = pending_emit.substr(0, cut);
@@ -758,11 +849,14 @@ GenOutcome run_generation(GenSpec& spec,
         return deliver(delta);
     };
 
+    p.progress = true;
+    live_stats::Lease live_request(g_live, req_id, (long long)p.ids.size());
     gdec::GenResult r = eng.generate(p, [&](int tok, float lp) {
         (void)lp;
         ++emitted;
+        g_live.token(req_id);
         return emit(detok.push(tok));
-    }, wait_callback);
+    }, wait_callback, [&](const gdec::GenProgress& v) { g_live.progress(req_id, v); }, on_prefill);
     out.ttft_ms = ttft;
     if (r.transport_ok && r.reason != "error") {
         // Before the response ends, so a client's next turn always sees it.
@@ -796,6 +890,7 @@ GenOutcome run_generation(GenSpec& spec,
     out.commit = r.commit;
     out.proposed = r.proposed;
     out.logprobs = std::move(r.logprobs);
+    out.tokens = std::move(r.tokens);
 
     if (r.reason == "error") {
         // Concurrent requests share one KV pool; when it runs out the engine
@@ -806,7 +901,7 @@ GenOutcome run_generation(GenSpec& spec,
                             "context full)\n", req_id, emitted);
             http::fail(503, kEngineAborted, "server_error", "server_error");
         }
-        http::fail(400, g_slots > 1 ? kEngineRejectedPar : kEngineRejected);
+        http::fail(400, engine_capacity().slots > 1 ? kEngineRejectedPar : kEngineRejected);
     }
     if (out.hit_stop || r.reason == "done") out.reason = "stop";
     else if (r.reason == "length") out.reason = "length";
@@ -821,7 +916,7 @@ GenOutcome run_generation(GenSpec& spec,
     if (out.rounds > 0)
         fprintf(stderr, "REQ %lld mtp rounds=%d commit=%d proposed=%d acc=%.1f%%\n", req_id,
                 out.rounds, out.commit, out.proposed,
-                out.proposed ? 100.0 * (out.commit - out.rounds) / out.proposed : 0.0);
+                out.proposed ? 100.0 * std::max(0, out.commit - out.rounds) / out.proposed : 0.0);
     {
         auto us = [](double ms) -> uint32_t {
             double v = ms * 1000.0;
@@ -954,7 +1049,8 @@ void apply_sampling(const json& body, GenSpec* spec) {
                    "served without it would be indistinguishable from one that "
                    "honoured it.");
 
-    if (body.contains("seed") && !body["seed"].is_null()) {
+    spec->seed_pinned = body.contains("seed") && !body["seed"].is_null();
+    if (spec->seed_pinned) {
         const json& s = body["seed"];
         if (s.is_number_unsigned()) spec->seed = s.get<unsigned long long>();
         else if (s.is_number_integer())
@@ -1058,9 +1154,34 @@ bool stream_wants_usage(const json& body) {
     return bool_field(body["stream_options"], "include_usage", false);
 }
 
+chat_template::Options model_chat_options(const json& body) {
+    chat_template::Options opts;
+#ifdef QWENOX_QWEN4_API
+    opts.jinja_source = &g_tok.chat_template();
+    require_optional_boolean(body, "preserve_reasoning");
+    require_optional_boolean(body, "auto_disable_thinking_with_tools");
+    if (body.contains("preserve_reasoning")) opts.preserve_reasoning = &body["preserve_reasoning"];
+    if (body.contains("auto_disable_thinking_with_tools")) opts.auto_disable_thinking_with_tools = &body["auto_disable_thinking_with_tools"];
+    if (body.contains("tool_call_format")) opts.tool_call_format = &body["tool_call_format"];
+    for (const char* key : {"max_tool_arg_chars", "max_tool_response_chars"}) {
+        if (body.contains(key) && (!body[key].is_number_integer() || body[key] < 0))
+            http::fail(400, std::string(key) + " must be a non-negative integer");
+    }
+    if (body.contains("max_tool_arg_chars")) opts.max_tool_arg_chars = &body["max_tool_arg_chars"];
+    if (body.contains("max_tool_response_chars")) opts.max_tool_response_chars = &body["max_tool_response_chars"];
+#else
+    (void)body;
+#endif
+    return opts;
+}
+
 const json* normalize_reasoning_effort(const json* value, json* storage) {
     if (value == nullptr || value->is_null()) return nullptr;
     if (!value->is_string()) http::fail(400, "reasoning_effort must be a string");
+#ifdef QWENOX_QWEN4_API
+    // The model's chat template defines its valid effort names.
+    return value;
+#else
     const std::string& effort = value->get_ref<const std::string&>();
     if (effort == "high" || effort == "max" || effort == "ultra") {
         *storage = "xhigh";
@@ -1071,6 +1192,7 @@ const json* normalize_reasoning_effort(const json* value, json* storage) {
         return storage;
     }
     return value;
+#endif
 }
 
 // ------------------------------------------------------- server overrides --
@@ -1100,6 +1222,16 @@ const OverrideField kOverrideFields[] = {
     {"frequency_penalty", 'n', -2.0, 2.0},
     {"max_tokens", 'i', 1, 2147483647.0},
 };
+
+std::mutex g_preset_mtx;
+json g_presets = json::object();
+std::string g_presets_active;
+bool save_presets(std::string* err);  // defined in the presets section below
+
+// The built-in default preset: a normal stored preset whose only privilege
+// is that it cannot be deleted. Materialized with an empty table (every
+// field follows the client) when the presets file doesn't carry it.
+const char* kDefaultPreset = "默认";
 
 std::mutex g_ovr_mtx;
 json g_overrides = json::object();
@@ -1175,23 +1307,45 @@ void load_overrides() {
     if (!f) return;  // no file yet: every field follows the client
     try {
         g_overrides = validate_overrides(json::parse(f));
-        fprintf(stderr, "gdec-api: overrides from %s: %s\n", g_cfg.overrides_path.c_str(),
+        fprintf(stderr, "qwenox: overrides from %s: %s\n", g_cfg.overrides_path.c_str(),
                 g_overrides.dump().c_str());
     } catch (const http::Error& e) {
-        fprintf(stderr, "gdec-api: ignoring %s: %s\n", g_cfg.overrides_path.c_str(),
+        fprintf(stderr, "qwenox: ignoring %s: %s\n", g_cfg.overrides_path.c_str(),
                 e.message.c_str());
     } catch (const std::exception& e) {
-        fprintf(stderr, "gdec-api: ignoring %s: %s\n", g_cfg.overrides_path.c_str(), e.what());
+        fprintf(stderr, "qwenox: ignoring %s: %s\n", g_cfg.overrides_path.c_str(), e.what());
     }
+}
+
+// Per-request preset pinning through the model id: "<model>-<preset name>"
+// makes this request alone use that preset's override table instead of the
+// live one. Unknown suffixes are not errors: like any unknown model id they
+// fall back to the live override table.
+bool preset_for_model(const json& body, json* table) {
+    if (!body.contains("model") || !body["model"].is_string()) return false;
+    const std::string m = body["model"].get<std::string>();
+    const std::string base = g_cfg.model;
+    if (m.size() <= base.size() + 1 || m.compare(0, base.size(), base) != 0 ||
+        m[base.size()] != '-')
+        return false;
+    std::lock_guard<std::mutex> lk(g_preset_mtx);
+    auto it = g_presets.find(m.substr(base.size() + 1));
+    if (it == g_presets.end()) return false;
+    *table = it.value();
+    return true;
 }
 
 enum class Api { Completions, Chat, Responses };
 
 // Rewrites `body` per the override table and reports the fields it changed in
 // the X-Gdec-Overrides response header.
-void apply_overrides(json* body, Api api, http::Response* r) {
+void apply_overrides(json* body, Api api, http::Response* r, std::string* model_id) {
     json table;
-    {
+    // Capture the id and table together. Streaming must survive a preset edit.
+    if (preset_for_model(*body, &table)) {
+        *model_id = (*body)["model"].get<std::string>();
+    } else {
+        *model_id = g_cfg.model;
         std::lock_guard<std::mutex> lk(g_ovr_mtx);
         table = g_overrides;
     }
@@ -1249,12 +1403,27 @@ void apply_overrides(json* body, Api api, http::Response* r) {
     std::string list;
     for (const auto& c : changed) list += (list.empty() ? "" : ",") + c;
     r->set("X-Gdec-Overrides", list);
+    r->set("X-Qwenox-Overrides", list);
 }
 
 bool admin_ok(const http::Request& q) {
     if (g_cfg.admin_key.empty()) return true;
     return q.header("authorization") == "Bearer " + g_cfg.admin_key ||
            q.header("x-admin-key") == g_cfg.admin_key;
+}
+
+void require_api_key(const http::Request& q, http::Response* r, http::Stream*) {
+    // A public shell and health probe contain no credential. All data, model,
+    // inference and admin routes (including future routes) pass this filter.
+    if (g_cfg.api_key.empty() || (q.method == "GET" &&
+        (q.path == "/" || q.path == "/dashboard" || q.path == "/health"))) return;
+    const std::string auth = q.header("authorization");
+    if ((auth.size() >= 7 && http::to_lower(auth.substr(0,7)) == "bearer " &&
+         api_key::equal(auth.substr(7), g_cfg.api_key)) ||
+        api_key::equal(q.header("x-api-key"), g_cfg.api_key)) return;
+    r->set("WWW-Authenticate", "Bearer realm=\"Qwenox\"");
+    r->set("Cache-Control", "no-store");
+    http::fail(401, "A valid API key is required", "authentication_error", "invalid_api_key");
 }
 
 json overrides_state() {
@@ -1286,11 +1455,238 @@ void handle_overrides_post(const http::Request& q, http::Response* r, http::Stre
         g_overrides = table;
     }
     const bool saved = save_overrides(table, &err);
-    fprintf(stderr, "gdec-api: overrides set by %s: %s%s\n", q.remote.c_str(),
+    // Manual edits that diverge from the active preset drop its marker, so
+    // the UI never claims a preset is live when the table no longer matches.
+    bool clear_active = false;
+    {
+        std::lock_guard<std::mutex> lk(g_preset_mtx);
+        if (!g_presets_active.empty()) {
+            const json cur = g_presets.value(g_presets_active, json());
+            if (cur.is_null() || cur != table) {
+                g_presets_active.clear();
+                clear_active = true;
+            }
+        }
+    }
+    if (clear_active) {
+        std::string perr;
+        save_presets(&perr);  // best-effort; failure only loses the marker
+    }
+
+    fprintf(stderr, "qwenox: overrides set by %s: %s%s\n", q.remote.c_str(),
             table.dump().c_str(), saved ? "" : (" (NOT persisted: " + err + ")").c_str());
     json j = overrides_state();
     j["saved"] = saved;
     if (!saved) j["save_error"] = err;
+    r->body = json_py::dumps(j, /*spaced=*/false);
+}
+
+// Named override tables persisted to g_cfg.presets_path so the operator can
+// switch scenarios (model / task) without re-editing every field. Applying a
+// preset copies its table into g_overrides (persisted via save_overrides), so
+// the request path is untouched; "active" is bookkeeping for the dashboard.
+// File format: {"active": <name|null>, "presets": {<name>: <override table>}}.
+
+// Preset names are labels inside the JSON file (never a path), so they only
+// need to be non-empty and reasonably short.
+std::string check_preset_name(const json& body) {
+    if (!body.contains("name") || !body["name"].is_string())
+        http::fail(400, "name must be a string");
+    const std::string name = body["name"].get<std::string>();
+    if (name.empty() || name.size() > 64)
+        http::fail(400, "name must be 1..64 characters");
+    return name;
+}
+
+bool save_presets(std::string* err) {
+    if (g_cfg.presets_path.empty()) return true;
+    json j;
+    {
+        std::lock_guard<std::mutex> lk(g_preset_mtx);
+        j["active"] = g_presets_active.empty() ? json(nullptr) : json(g_presets_active);
+        j["presets"] = g_presets;
+    }
+    const std::string tmp = g_cfg.presets_path + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        f << j.dump(2) << "\n";
+        if (!f.good()) {
+            *err = "cannot write " + tmp;
+            return false;
+        }
+    }
+#ifdef _WIN32
+    std::remove(g_cfg.presets_path.c_str());  // rename() does not replace on Windows
+#endif
+    if (std::rename(tmp.c_str(), g_cfg.presets_path.c_str()) != 0) {
+        *err = "cannot rename " + tmp + " -> " + g_cfg.presets_path;
+        return false;
+    }
+    return true;
+}
+
+void load_presets() {
+    json presets = json::object();
+    std::string active;
+    if (!g_cfg.presets_path.empty()) {
+        std::ifstream f(g_cfg.presets_path, std::ios::binary);
+        if (f) {  // no file yet: presets stays empty, the default is added below
+            try {
+                const json j = json::parse(f);
+                if (!j.is_object() || !j.contains("presets") || !j["presets"].is_object())
+                    http::fail(400, "expected {\"presets\": {...}}");
+                for (auto it = j["presets"].begin(); it != j["presets"].end(); ++it)
+                    presets[it.key()] = validate_overrides(it.value());
+                if (j.contains("active") && j["active"].is_string())
+                    active = j["active"].get<std::string>();
+                fprintf(stderr, "qwenox-api: presets from %s: %zu preset(s), active=%s\n",
+                        g_cfg.presets_path.c_str(), presets.size(),
+                        active.empty() ? "(none)" : active.c_str());
+            } catch (const http::Error& e) {
+                fprintf(stderr, "qwenox-api: ignoring %s: %s\n", g_cfg.presets_path.c_str(),
+                        e.message.c_str());
+                presets.clear();
+                active.clear();
+            } catch (const std::exception& e) {
+                fprintf(stderr, "qwenox-api: ignoring %s: %s\n", g_cfg.presets_path.c_str(),
+                        e.what());
+                presets.clear();
+                active.clear();
+            }
+        }
+    }
+    // The default preset is a normal stored preset (only undeletable). When
+    // the file doesn't carry it yet, seed it from the live override table —
+    // "默认" starts as whatever is in effect, never a surprising empty table.
+    // Must precede the active check so an active marker naming it stays valid.
+    if (!presets.contains(kDefaultPreset)) {
+        std::lock_guard<std::mutex> lk(g_ovr_mtx);
+        presets[kDefaultPreset] = g_overrides;
+    }
+    if (!active.empty() && !presets.contains(active)) active.clear();  // dangling marker
+    {
+        std::lock_guard<std::mutex> lk(g_preset_mtx);
+        g_presets = presets;
+        g_presets_active = active;
+    }
+}
+
+json presets_state() {
+    json j;
+    {
+        std::lock_guard<std::mutex> lk(g_preset_mtx);
+        j["presets"] = g_presets;
+        j["active"] = g_presets_active.empty() ? json(nullptr) : json(g_presets_active);
+    }
+    j["persist_path"] = g_cfg.presets_path;
+    j["admin_key_required"] = !g_cfg.admin_key.empty();
+    return j;
+}
+
+// Shared tail of the preset write endpoints: persist, log, state response.
+json presets_finish(const http::Request& q, const char* what, const std::string& name) {
+    std::string err;
+    const bool saved = save_presets(&err);
+    fprintf(stderr, "qwenox-api: preset %s '%s' by %s%s\n", what, name.c_str(),
+            q.remote.c_str(), saved ? "" : (" (NOT persisted: " + err + ")").c_str());
+    json j = presets_state();
+    j["saved"] = saved;
+    if (!saved) j["save_error"] = err;
+    return j;
+}
+
+// GET /admin/presets
+void handle_presets_get(const http::Request&, http::Response* r, http::Stream*) {
+    r->set("Cache-Control", "no-store");
+    r->body = json_py::dumps(presets_state(), /*spaced=*/false);
+}
+
+// POST /admin/presets {name, table} — creates or replaces one preset. The
+// table goes through the same validation as a live overrides POST.
+void handle_presets_post(const http::Request& q, http::Response* r, http::Stream*) {
+    if (!admin_ok(q))
+        http::fail(401, "admin key required (Authorization: Bearer <key> or X-Admin-Key)");
+    const json body = parse_body(q);
+    const std::string name = check_preset_name(body);
+    if (!body.contains("table")) http::fail(400, "table is required");
+    const json table = validate_overrides(body["table"]);
+    {
+        std::lock_guard<std::mutex> lk(g_preset_mtx);
+        g_presets[name] = table;
+        // Overwriting the active preset with different content diverges it
+        // from the live table: drop the marker rather than claim the preset
+        // is live with content it no longer has.
+        if (g_presets_active == name) {
+            std::lock_guard<std::mutex> lk2(g_ovr_mtx);
+            if (g_overrides != table) g_presets_active.clear();
+        }
+    }
+    r->body = json_py::dumps(presets_finish(q, "saved", name), /*spaced=*/false);
+}
+
+// POST /admin/presets/delete {name} — removes the preset; the live override
+// table is NOT touched (deleting a preset does not un-apply it).
+void handle_presets_delete(const http::Request& q, http::Response* r, http::Stream*) {
+    if (!admin_ok(q))
+        http::fail(401, "admin key required (Authorization: Bearer <key> or X-Admin-Key)");
+    const json body = parse_body(q);
+    const std::string name = check_preset_name(body);
+    if (name == kDefaultPreset)
+        http::fail(400, "the built-in default preset cannot be deleted");
+    {
+        std::lock_guard<std::mutex> lk(g_preset_mtx);
+        if (!g_presets.erase(name)) http::fail(404, "no such preset: " + name);
+        if (g_presets_active == name) g_presets_active.clear();
+    }
+    r->body = json_py::dumps(presets_finish(q, "deleted", name), /*spaced=*/false);
+}
+
+// POST /admin/presets/apply {name, table?, save?} — without `table` the
+// stored preset becomes the live override table; with `table` the posted
+// (validated) table becomes live instead, so the dashboard can apply what
+// the user sees (a preview, possibly tweaked). With "save": true the posted
+// table is also stored as the preset's content: the dashboard treats the
+// form as the selected preset's editor, so the preset tracks what the user
+// saved. The preset is marked active only when the live table matches its
+// stored content. Persisted like a manual POST /admin/overrides.
+void handle_presets_apply(const http::Request& q, http::Response* r, http::Stream*) {
+    if (!admin_ok(q))
+        http::fail(401, "admin key required (Authorization: Bearer <key> or X-Admin-Key)");
+    const json body = parse_body(q);
+    const std::string name = check_preset_name(body);
+    const bool save_preset = body.contains("save") && body["save"].is_boolean() &&
+                             body["save"].get<bool>();
+    json table;
+    {
+        std::lock_guard<std::mutex> lk(g_preset_mtx);
+        const auto it = g_presets.find(name);
+        if (it == g_presets.end()) http::fail(404, "no such preset: " + name);
+        if (!body.contains("table")) table = it.value();
+    }
+    if (body.contains("table"))
+        table = validate_overrides(body["table"]);
+    {
+        std::lock_guard<std::mutex> lk(g_ovr_mtx);
+        g_overrides = table;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_preset_mtx);
+        if (save_preset) g_presets[name] = table;
+        const json stored = g_presets.value(name, json());
+        g_presets_active = (!stored.is_null() && stored == table) ? name : "";
+    }
+    std::string oerr, perr;
+    const bool osaved = save_overrides(table, &oerr);
+    const bool psaved = save_presets(&perr);
+    fprintf(stderr, "qwenox-api: preset '%s' applied%s by %s: %s%s%s\n", name.c_str(),
+            save_preset ? " (preset updated)" : "", q.remote.c_str(), table.dump().c_str(),
+            osaved ? "" : (" (overrides NOT persisted: " + oerr + ")").c_str(),
+            psaved ? "" : (" (presets NOT persisted: " + perr + ")").c_str());
+    json j = presets_state();
+    j["saved"] = osaved && psaved;
+    if (!osaved) j["save_error"] = oerr;
+    else if (!psaved) j["save_error"] = perr;
+    j["applied"] = overrides_state();  // lets the dashboard repaint the table
     r->body = json_py::dumps(j, /*spaced=*/false);
 }
 
@@ -1324,6 +1720,17 @@ bool responses_media_item(const json& item) {
            type == "input_video" || item.contains("image") ||
            item.contains("image_url") || item.contains("video") ||
            item.contains("video_url");
+}
+
+void check_model_modalities(const json& messages) {
+    if (!g_cfg.text_only) return;
+    for (const auto& message : messages) {
+        if (!message.is_object() || !message.contains("content")) continue;
+        const auto& content = message["content"];
+        if (content.is_array()) for (const auto& part : content)
+            if (responses_media_item(part))
+                http::fail(400, "This model deployment supports text only; image and video input is unavailable.");
+    }
 }
 
 json responses_message_content(const json& content, const char* field,
@@ -1403,17 +1810,29 @@ json normalize_responses_input(const json& body) {
             has_pending_reasoning = true;
             return;
         }
-        if (type == "function_call") {
+        if (type == "function_call" || type == "custom_tool_call") {
+            // custom_tool_call is the freeform twin (Codex replays it for
+            // gpt-5-style "custom" tools): same routing, but the payload is a
+            // raw string under "input". Wrap it as {"input": ...} because the
+            // tool_calls normalization accepts only object arguments.
+            const bool custom = type == "custom_tool_call";
             const json* call_id = nullptr;
             if (item.contains("call_id")) call_id = &item["call_id"];
             else if (item.contains("id")) call_id = &item["id"];
             if (call_id == nullptr || !call_id->is_string() ||
                 call_id->get_ref<const std::string&>().empty())
-                http::fail(400, "function_call items require a string call_id");
+                http::fail(400, type + " items require a string call_id");
             if (!item.contains("name") || !item["name"].is_string() ||
                 item["name"].get_ref<const std::string&>().empty())
-                http::fail(400, "function_call items require a string name");
-            json arguments = item.contains("arguments") ? item["arguments"] : json("{}");
+                http::fail(400, type + " items require a string name");
+            json arguments = json("{}");
+            if (custom) {
+                if (!item.contains("input") || !item["input"].is_string())
+                    http::fail(400, "custom_tool_call items require a string input");
+                arguments = json{{"input", item["input"]}};
+            } else if (item.contains("arguments")) {
+                arguments = item["arguments"];
+            }
             json call = {{"id", *call_id},
                          {"type", "function"},
                          {"function", {{"name", item["name"]}, {"arguments", arguments}}}};
@@ -1435,16 +1854,16 @@ json normalize_responses_input(const json& body) {
             }
             return;
         }
-        if (type == "function_call_output") {
+        if (type == "function_call_output" || type == "custom_tool_call_output") {
             if (!item.contains("call_id") || !item["call_id"].is_string() ||
                 item["call_id"].get_ref<const std::string&>().empty())
-                http::fail(400, "function_call_output items require a string call_id");
+                http::fail(400, type + " items require a string call_id");
             if (!item.contains("output"))
-                http::fail(400, "function_call_output items require output");
+                http::fail(400, type + " items require output");
             ordinary.push_back(
                 json{{"role", "tool"},
                      {"tool_call_id", item["call_id"]},
-                     {"content", responses_text_content(item["output"], "function output")}});
+                     {"content", responses_message_content(item["output"], "function output", true)}});
             return;
         }
         if (type == "input_text") {
@@ -1486,6 +1905,8 @@ json normalize_responses_input(const json& body) {
                                   input[0].contains("type") && input[0]["type"].is_string() &&
                                   input[0]["type"] != "function_call" &&
                                   input[0]["type"] != "function_call_output" &&
+                                  input[0]["type"] != "custom_tool_call" &&
+                                  input[0]["type"] != "custom_tool_call_output" &&
                                   input[0]["type"] != "reasoning";
         if (flat_content)
             append_user_content(responses_message_content(input, "input", true));
@@ -1508,10 +1929,31 @@ json normalize_responses_input(const json& body) {
 void handle_models(const http::Request&, http::Response* r, http::Stream*) {
     json j;
     j["object"] = "list";
-    j["data"] = json::array({json{{"id", g_cfg.model},
-                                  {"object", "model"},
-                                  {"owned_by", "local"},
-                                  {"created", 0}}});
+    // The base id followed by one "<base>-<preset>" id per sampling preset
+    // (default preset first), so clients can pin an override table by
+    // choosing the model id.
+    const std::string base = g_cfg.model;
+    std::vector<std::string> names;
+    {
+        std::lock_guard<std::mutex> lk(g_preset_mtx);
+        for (auto it = g_presets.begin(); it != g_presets.end(); ++it)
+            names.push_back(it.key());
+    }
+    std::sort(names.begin(), names.end());
+    const auto def = std::find(names.begin(), names.end(), kDefaultPreset);
+    if (def != names.end()) {
+        names.erase(def);
+        names.insert(names.begin(), kDefaultPreset);
+    }
+    j["data"] = json::array();
+    auto add = [&j](const std::string& id) {
+        j["data"].push_back(json{{"id", id},
+                                 {"object", "model"},
+                                 {"owned_by", "local"},
+                                 {"created", 0}});
+    };
+    add(base);
+    for (const auto& n : names) add(base + "-" + n);
     r->body = json_py::dumps(j, /*spaced=*/false);
 }
 
@@ -1532,6 +1974,37 @@ void handle_cache(const http::Request&, http::Response* r, http::Stream*) {
     j["engine_cstat"] = line;
     r->body = json_py::dumps(j, /*spaced=*/false);
 }
+
+// GET /kv — 共享 KV 页池与各序列槽位实时上下文占用快照。
+void handle_kv(const http::Request&, http::Response* r, http::Stream*) {
+    r->set("Cache-Control", "no-store");
+    std::string line, err;
+    {
+        std::lock_guard<std::mutex> lk(g_conn_mtx);
+        if (!g_ctl.connected()) g_ctl.connect(g_cfg.engine_addr, &err);
+    }
+    if (!g_ctl.kv_stat(&line, &err)) {
+        r->status = 502;
+        r->body = http::error_json("engine kv query failed: " + err,
+                                   "server_error", "server_error");
+        return;
+    }
+    if (line.size() < 3 || line[0] != 'K' || line[1] != 'V' || line[2] != ' ') {
+        r->status = 501;
+        r->body = http::error_json("engine does not support KVSTAT query",
+                                   "not_implemented", "unsupported_engine");
+        return;
+    }
+    json j = json::parse(line.substr(3), nullptr, false);
+    if (j.is_discarded() || !j.is_object()) {
+        r->status = 500;
+        r->body = http::error_json("invalid engine kv reply",
+                                   "server_error", "server_error");
+        return;
+    }
+    r->body = json_py::dumps(j, /*spaced=*/false);
+}
+
 
 void handle_memory(const http::Request&, http::Response* r, http::Stream*) {
     std::string line, err;
@@ -1831,11 +2304,15 @@ void handle_dashboard(const http::Request&, http::Response* r, http::Stream*) {
 void handle_health(const http::Request&, http::Response* r, http::Stream*) {
     json j;
     j["status"] = "ok";
+    const size_t colon = g_cfg.listen.rfind(':');
+    j["api_bind_wildcard"] = colon == std::string::npos || colon == 0 ||
+                             g_cfg.listen.substr(0, colon) == "0.0.0.0";
+    j["api_key_required"] = !g_cfg.api_key.empty();
     j["model"] = g_cfg.model;
     j["endpoints"] = json::array(
-        {"/v1/chat/completions", "/v1/completions", "/v1/models", "/v1/responses",
-         "/dashboard", "/reqstat/summary", "/reqstat/tail"});
-    j["context"] = g_cfg.context;
+        {"/v1/chat/completions", "/v1/completions", "/v1/models",
+         "/v1/messages", "/v1/messages/count_tokens", "/v1/tokenize", "/v1/detokenize", "/v1/responses",
+         "/dashboard", "/reqstat/summary", "/reqstat/tail", "/metrics/live"});
     if (g_cfg.rope.factor > 1.0) {
         j["rope_scaling"] = {{"type", "yarn"},
                               {"factor", g_cfg.rope.factor},
@@ -1849,6 +2326,12 @@ void handle_health(const http::Request&, http::Response* r, http::Stream*) {
     }
     {
         std::lock_guard<std::mutex> lk(g_slot_mtx);
+        j["context"] = g_engine_context;
+        j["slot_ctx"] = g_engine_context;
+        j["slots"] = g_slots;
+        j["kv_pool"] = g_kv_pool;
+        j["engine_info_ready"] = g_engine_info_ready;
+        j["queued"] = g_queued;
         j["busy"] = g_in_flight > 0;
         j["in_flight"] = g_in_flight;
         j["busy_for_s"] = g_in_flight > 0
@@ -1857,16 +2340,12 @@ void handle_health(const http::Request&, http::Response* r, http::Stream*) {
                                     .count()
                               : 0;
     }
-    j["slots"] = g_slots;
-    j["slot_ctx"] = g_cfg.context;
-    {
-        std::lock_guard<std::mutex> lk(g_slot_mtx);
-        j["queued"] = g_queued;
-    }
     j["decode"] = std::string(
         "greedy at explicit temperature 0; Qwen-default sampling (temp 1.0, top_k 20, "
         "top_p 0.95) when temperature is omitted; sampled at temperature > 0");
     j["prompt_cache"] = {{"enabled", false}, {"cap_mb", 0}};
+    j["timeouts"] = {{"first_token_s", g_cfg.first_token_timeout_s},
+                     {"between_tokens_s", 300}};
     j["tool_calls"] = {{"parsed", true},
                        {"template_injection", true},
                        {"wire_format", "qwen-xml (<function=>/<parameter=>)"},
@@ -1874,14 +2353,20 @@ void handle_health(const http::Request&, http::Response* r, http::Stream*) {
                        {"tool_choice", json::array({"auto", "none", "required", "named"})},
                        {"parallel_tool_calls", true},
                        {"constrained_decoding", false}};
-    j["vision"] = {{"accepted", true},
+    const json vision_cap = vision::capabilities();
+    j["vision"] = {{"accepted", !g_cfg.text_only},
                    {"chat_content_type", "image_url"},
                    {"responses_content_type", "input_image"},
                    {"inline_data_url", true},
                    {"bare_base64", true},
                    {"http_urls", false},
-                   {"formats", json::array({"png", "jpeg", "webp"})},
+                   {"formats", vision_cap["formats"]},
+                   {"animated_webp", vision_cap["animated_webp"]},
+                   {"webp_decoder", vision_cap["webp_decoder"]},
+                   {"webp_decoder_version", vision_cap["webp_decoder_version"]},
                    {"max_images", vision::max_images()},
+                   {"max_total_patches", gdec_vision_limits::kMaxPatches},
+                   {"max_visual_tokens", gdec_vision_limits::kMaxPatches / 4},
                    {"video", false},
                    {"runtime", "native-cpp"}};
     j["supported"] = json::array(
@@ -1889,7 +2374,9 @@ void handle_health(const http::Request&, http::Response* r, http::Stream*) {
          "max_tokens", "max_completion_tokens", "max_output_tokens", "stream",
          "seed", "temperature", "top_p", "top_k", "min_p", "presence_penalty",
          "frequency_penalty", "logit_bias", "logprobs", "tools", "tool_choice",
-         "parallel_tool_calls", "image_url", "input_image", "add_vision_id"});
+         "parallel_tool_calls"});
+    if (!g_cfg.text_only)
+        for (const char* field : {"image_url", "input_image", "add_vision_id"}) j["supported"].push_back(field);
     j["token_budget_aliases"] =
         json::array({"max_tokens", "max_completion_tokens", "max_output_tokens"});
     j["max_tokens_default"] = "unbounded (budget = context minus prompt length)";
@@ -1913,7 +2400,8 @@ void handle_health(const http::Request&, http::Response* r, http::Stream*) {
 // POST /v1/completions — raw prompt, no chat template.
 void handle_completions(const http::Request& q, http::Response* r, http::Stream* st) {
     json mutable_body = parse_body(q);
-    apply_overrides(&mutable_body, Api::Completions, r);
+    std::string model_id;
+    apply_overrides(&mutable_body, Api::Completions, r, &model_id);
     const json& body = mutable_body;
     GenSpec spec;
     if (body.contains("prompt")) {
@@ -1941,7 +2429,7 @@ void handle_completions(const http::Request& q, http::Response* r, http::Stream*
         json j;
         j["id"] = id;
         j["created"] = created;
-        j["model"] = g_cfg.model;
+        j["model"] = model_id;
         j["object"] = "text_completion";
         return j;
     };
@@ -2037,7 +2525,20 @@ class ThinkSplitter {
                 // character boundary: a byte-count cut would split a
                 // multi-byte character across two frames and make each frame
                 // individually invalid UTF-8.
-                size_t safe = buf_.size() >= kMarkerLen - 1 ? buf_.size() - (kMarkerLen - 1) : 0;
+                // Hold back only a tail that is a real partial marker ("<",
+                // "</th", ...), not a blind 7 bytes: the blind window kept
+                // the first reasoning token(s) ("We", 2 bytes) off the wire
+                // until the first speculative round landed (~65 ms TTFT).
+                size_t hold = 0;
+                for (size_t n = std::min(buf_.size(), kMarkerLen - 1); n > 0; --n)
+                    if (buf_.compare(buf_.size() - n, n, kMarker, n) == 0) {
+                        hold = n;
+                        break;
+                    }
+                // trailing newlines may precede the marker (trimmed off the
+                // reasoning once it lands): keep them too
+                while (hold < buf_.size() && buf_[buf_.size() - 1 - hold] == '\n') ++hold;
+                size_t safe = buf_.size() - hold;
                 safe = utf8_boundary_at_or_before(buf_, std::max(safe, rpos_));
                 if (safe > rpos_) {
                     *reasoning_out = buf_.substr(rpos_, safe - rpos_);
@@ -2093,68 +2594,112 @@ class ThinkSplitter {
     bool split_ = false, content_started_ = false;
 };
 
-// Semantic boundary hints (SNAPS): token positions where a future
-// re-rendered prompt is likely to share a prefix with this one — the end of
-// every earlier message and the end of the last message's content (just
-// before its closing tag). The engine keeps cheap RAM checkpoints at these
-// cuts, which is what makes edit-and-resend and multi-turn retokenization
-// wobble hit the cache instead of re-prefilling. A cut is only sent when its
-// character boundary is an exact token start in the final ids (`starts` =
-// each id's byte offset in `text`), so every hint is a real token boundary of
-// this prompt. Cuts stop at the first image: a prefix without image tokens is
-// the same KV for text and vision requests, one past it is not.
-std::vector<long long> compute_snap_cuts(const json& messages,
-                                         chat_template::Options opts,
-                                         const std::string& text,
-                                         const std::vector<int>& ids,
-                                         const std::vector<size_t>& starts) {
-    std::vector<size_t> cut_chars;
-    opts.add_generation_prompt = nullptr;  // prefix renders stop at message ends
-    for (size_t k = 1; k < messages.size(); k++) {
-        json prefix = json::array();
-        for (size_t i = 0; i < k; i++) prefix.push_back(messages[i]);
-        chat_template::RenderResult pr =
-            chat_template::render_chat_template(&prefix, opts);
-        // Only exact char prefixes of the full render are stable boundaries
-        // (tool-role rendering depends on the NEXT message, so not every
-        // message end qualifies).
-        if (pr.ok && pr.text.size() < text.size() &&
-            text.compare(0, pr.text.size(), pr.text) == 0)
-            cut_chars.push_back(pr.text.size());
+// Adapted from upstream 9597795's open-tool-call guard. Keep the maintained
+// schema/error contract: only unfinished, still-valid framing may resume;
+// unknown tools and invalid arguments remain explicit invalid_tool_call errors.
+GenOutcome run_tool_generation(GenSpec& spec, const ToolSetup& tools, bool thinking,
+                               const std::function<bool(const std::string&)>& on_delta,
+                               const std::string& log_tag,
+                               const std::function<bool()>& on_wait = {},
+                               const gdec::PrefillFn& on_prefill = {}) {
+    // Vision payloads are consumed by the first generation. Forced tool choices
+    // have an artificial parser prefix; neither is part of this narrow backport.
+    if (!tools.enabled() || tools.choice.forced() || !spec.mrope_grids.empty() ||
+        std::find(spec.stop.begin(), spec.stop.end(), "</tool_call>") != spec.stop.end())
+        return run_generation(spec, on_delta, log_tag, on_wait, nullptr, on_prefill);
+
+    SlotGuard slot(on_wait);
+    GenOutcome out = run_generation(spec, on_delta, log_tag, on_wait, &slot, on_prefill);
+    if (out.client_gone || out.hit_stop || out.reason != "stop") return out;
+    std::string reasoning, answer;
+    split_reasoning(out.text, thinking, &reasoning, &answer);
+    toolparse::StreamParser probe(tools.tools, nullptr);
+    probe.feed(answer);
+    if (!probe.can_resume_call()) return out;
+
+    // Count against the original effective budget (including any context clamp).
+    // An EOS on the very last allowed token must not buy another generation.
+    const long long remaining = static_cast<long long>(out.served_max_tokens) - out.n_gen;
+    const long long context_left = static_cast<long long>(engine_capacity().context) -
+                                  static_cast<long long>(spec.ids.size() + out.tokens.size());
+    if (remaining <= 0 || context_left <= 0 || out.tokens.empty()) return out;
+    static const int resume_cap = [] {
+        const char* env = std::getenv("QWENOX_TOOL_CALL_RESUME_MAX");
+        int value = 8192;
+        if (env && *env) {
+            int parsed = 0;
+            const char* end = env + std::strlen(env);
+            const auto r = std::from_chars(env, end, parsed);
+            if (r.ec == std::errc() && r.ptr == end && parsed > 0) value = parsed;
+        }
+        return value;
+    }();
+    GenSpec resume = spec;
+    resume.ids.insert(resume.ids.end(), out.tokens.begin(), out.tokens.end());
+    resume.snaps.clear();
+    resume.max_tokens = static_cast<int>(std::min<long long>(resume_cap,
+                                                            std::min(remaining, context_left)));
+    if (resume.sample) {
+        // Use this branch's actual engine EOS set as well as endoftext; an
+        // upstream tokenizer's named ids alone need not cover the wire set.
+        std::vector<int> eos = g_eos;
+        eos.push_back(g_tok.added_token_id("<|endoftext|>"));
+        for (int id : eos) {
+            if (id < 0) continue;
+            const auto existing = std::find_if(resume.bias.begin(), resume.bias.end(),
+                                               [id](const auto& b) { return b.first == id; });
+            if (existing == resume.bias.end()) resume.bias.emplace_back(id, -100.0f);
+        }
     }
-    // End of the last message's content = just before its closing <|im_end|>.
-    chat_template::RenderResult ng =
-        chat_template::render_chat_template(&messages, opts);
-    if (ng.ok && ng.text.size() <= text.size() &&
-        text.compare(0, ng.text.size(), ng.text) == 0) {
-        const size_t tail = ng.text.rfind("<|im_end|>");
-        if (tail != std::string::npos) cut_chars.push_back(tail);
+    resume.stop.push_back("</tool_call>");
+    fprintf(stderr, "REQ %s tool-call resume start max=%d\n", log_tag.c_str(), resume.max_tokens);
+    // Exactly one attempt: streamed bytes cannot be taken back or replayed.
+    // A greedy early EOS can fail again; the existing explicit error is retained.
+    GenOutcome rest = run_generation(resume, on_delta, log_tag, on_wait, &slot);
+    out.text += rest.text;
+    out.n_gen += rest.n_gen;
+    out.prefill_ms += rest.prefill_ms;
+    out.decode_ms += rest.decode_ms;
+    out.rounds += rest.rounds;
+    out.commit += rest.commit;
+    out.proposed += rest.proposed;
+    out.tokens.insert(out.tokens.end(), rest.tokens.begin(), rest.tokens.end());
+    out.logprobs.insert(out.logprobs.end(), rest.logprobs.begin(), rest.logprobs.end());
+    out.reason = rest.reason;
+    out.hit_stop = rest.hit_stop;
+    out.stop_hit = rest.stop_hit;
+    out.client_gone = rest.client_gone;
+    if (out.client_gone) return out;
+    const bool closed = rest.hit_stop && rest.stop_hit == "</tool_call>";
+    if (closed) {
+        // The internal stop stripped the closer. Restore it through the same
+        // streaming parser, then let normal schema validation decide success.
+        out.text += "</tool_call>";
+        if (on_delta && !on_delta("</tool_call>")) out.client_gone = true;
+        out.hit_stop = false;  // this was not a caller-supplied stop_sequence
+        out.stop_hit.clear();
+    } else if (rest.reason == "length" && resume_cap < remaining &&
+               resume_cap < context_left && rest.n_gen >= resume_cap) {
+        // Our repair ceiling is not client/context exhaustion. The unfinished
+        // call will be reported as invalid_tool_call, preserving local behavior.
+        out.reason = "stop";
     }
-    std::sort(cut_chars.begin(), cut_chars.end());
-    cut_chars.erase(std::unique(cut_chars.begin(), cut_chars.end()),
-                    cut_chars.end());
-    std::vector<long long> cuts;
-    if (cut_chars.empty()) return cuts;
-    const size_t n_text = static_cast<size_t>(
-        std::find_if(ids.begin(), ids.end(), is_pad_id) - ids.begin());
-    size_t ti = 0;
-    for (size_t cc : cut_chars) {
-        while (ti < n_text && starts[ti] < cc) ti++;
-        if (ti < n_text && starts[ti] == cc && ti > 0) cuts.push_back((long long)ti);
-    }
-    if (cuts.size() > 8) cuts.erase(cuts.begin(), cuts.end() - 8);
-    return cuts;
+    fprintf(stderr, "REQ %s tool-call resume %s generated=%lld\n", log_tag.c_str(),
+            closed ? "closed" : "unfinished", rest.n_gen);
+    return out;
 }
 
 // POST /v1/chat/completions
 void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
     json mutable_body = parse_body(q);
-    apply_overrides(&mutable_body, Api::Chat, r);
+    std::string model_id;
+    apply_overrides(&mutable_body, Api::Chat, r, &model_id);
     const json& body = mutable_body;
     if (!body.contains("messages")) http::fail(400, "No messages provided.");
     if (!body["messages"].is_array() || body["messages"].empty())
         http::fail(400, "No messages provided.");
     json messages = body["messages"];
+    check_model_modalities(messages);
     std::string normalize_error;
     if (!toolparse::normalize_messages(&messages, &normalize_error))
         http::fail(400, normalize_error);
@@ -2163,7 +2708,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
         http::fail(400, normalize_error);
 
     ToolSetup tool_setup = parse_tool_setup(body);
-    chat_template::Options opts;
+    chat_template::Options opts = model_chat_options(body);
     if (tool_setup.enabled()) opts.tools = &tool_setup.tools;
     static const json kTrue = true;
     opts.add_generation_prompt = &kTrue;
@@ -2174,7 +2719,6 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
     require_optional_boolean(body, "enable_thinking");
     require_optional_boolean(body, "preserve_thinking");
     require_optional_boolean(body, "add_vision_id");
-    const bool thinking_enabled = bool_field(body, "enable_thinking", true);
     if (body.contains("enable_thinking") && !body["enable_thinking"].is_null())
         opts.enable_thinking = &body["enable_thinking"];
     if (body.contains("preserve_thinking") && !body["preserve_thinking"].is_null())
@@ -2183,11 +2727,12 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
 
     chat_template::RenderResult rr = chat_template::render_chat_template(&messages, opts);
     if (!rr.ok) http::fail(400, rr.error);
+    const bool thinking_enabled = rr.thinking_enabled;
     rr.text += tool_setup.choice.prompt_suffix(thinking_enabled);
 
     GenSpec spec;
     std::vector<size_t> starts;
-    if (!encode_spliced(rr.text, &frames, &spec.ids, &starts, &normalize_error))
+    if (!encode_spliced(rr.text, &frames, &spec.ids, &starts, &normalize_error, &rr.literal))
         http::fail(400, normalize_error);
     for (auto& frame : frames) {
         spec.mrope_grids.push_back(frame.grid);
@@ -2207,7 +2752,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
         json j;
         j["id"] = id;
         j["created"] = created;
-        j["model"] = g_cfg.model;
+        j["model"] = model_id;
         j["object"] = "chat.completion.chunk";
         j["choices"] = json::array(
             {json{{"index", 0},
@@ -2222,8 +2767,8 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
     };
 
     if (!stream) {
-        GenOutcome o = run_generation(
-            spec, nullptr, id,
+        GenOutcome o = run_tool_generation(
+            spec, tool_setup, thinking_enabled, nullptr, id,
             [st]() { return st == nullptr || !st->disconnected(); });
         std::string reasoning, answer;
         if (tool_setup.choice.forced())
@@ -2235,6 +2780,14 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
         parser.feed(tool_setup.choice.parser_prefix());
         parser.feed(answer);
         parser.finish();
+        // A malformed call after a normal model stop is not token exhaustion.
+        // Do not send clients into a larger-budget retry for an unknown tool.
+        if (parser.has_partial_call() && o.reason != "length") {
+            fprintf(stderr, "API %s terminal=invalid_tool_call stream=0 calls=%zu diagnostic=%s\n",
+                    id.c_str(), parser.calls().size(), parser.error_details().dump().c_str());
+            http::fail(502, parser.error(),
+                       "model_output_error", "invalid_tool_call", parser.error_details());
+        }
         json msg;
         msg["role"] = "assistant";
         msg["content"] = parser.content();
@@ -2251,7 +2804,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
         json j;
         j["id"] = id;
         j["created"] = created;
-        j["model"] = g_cfg.model;
+        j["model"] = model_id;
         j["object"] = "chat.completion";
         const std::string finish = (o.reason == "length" || parser.has_partial_call())
                                        ? "length"
@@ -2297,8 +2850,8 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
         if (st->disconnected()) return false;
         return send_frame(st, text_chunk("content", ""));
     };
-    GenOutcome o = run_generation(
-        spec,
+    GenOutcome o = run_tool_generation(
+        spec, tool_setup, thinking_enabled,
         [&](const std::string& d) {
             if (st->disconnected()) return false;
             if (tool_setup.choice.forced()) return dispatch_tool_events(parser.feed(d));
@@ -2317,6 +2870,12 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
         if (!dispatch_tool_events(parser.feed(ct))) return;
     }
     if (!dispatch_tool_events(parser.finish())) return;
+    if (parser.has_partial_call() && o.reason != "length") {
+        fprintf(stderr, "API %s terminal=invalid_tool_call stream=1 calls=%zu diagnostic=%s\n",
+                id.c_str(), parser.calls().size(), parser.error_details().dump().c_str());
+        http::fail(502, parser.error(),
+                   "model_output_error", "invalid_tool_call", parser.error_details());
+    }
     const std::string finish = (o.reason == "length" || parser.has_partial_call())
                                    ? "length"
                                    : (parser.calls().empty() ? o.reason : "tool_calls");
@@ -2325,7 +2884,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
         json u;
         u["id"] = id;
         u["created"] = created;
-        u["model"] = g_cfg.model;
+        u["model"] = model_id;
         u["object"] = "chat.completion.chunk";
         u["choices"] = json::array();
         u["usage"] = usage_json(o, spec.ids);
@@ -2340,9 +2899,11 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
 // POST /v1/responses -- stateless text and function-call subset.
 void handle_responses(const http::Request& q, http::Response* r, http::Stream* st) {
     json mutable_body = parse_body(q);
-    apply_overrides(&mutable_body, Api::Responses, r);
+    std::string model_id;
+    apply_overrides(&mutable_body, Api::Responses, r, &model_id);
     const json& body = mutable_body;
     json messages = normalize_responses_input(body);
+    check_model_modalities(messages);
     std::vector<vision::Frame> frames;
     std::string vision_error;
     if (!vision::prepare_messages(messages, &frames, &vision_error))
@@ -2351,10 +2912,9 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
     const bool parallel_tool_calls = bool_field(body, "parallel_tool_calls", true);
     require_optional_boolean(body, "enable_thinking");
     require_optional_boolean(body, "preserve_thinking");
-    const bool thinking_enabled = bool_field(body, "enable_thinking", true);
 
     ToolSetup tool_setup = parse_tool_setup(body);
-    chat_template::Options opts;
+    chat_template::Options opts = model_chat_options(body);
     static const json kTrue = true;
     opts.add_generation_prompt = &kTrue;
     if (tool_setup.enabled()) opts.tools = &tool_setup.tools;
@@ -2379,11 +2939,12 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
 
     chat_template::RenderResult rr = chat_template::render_chat_template(&messages, opts);
     if (!rr.ok) http::fail(400, rr.error);
+    const bool thinking_enabled = rr.thinking_enabled;
     rr.text += tool_setup.choice.prompt_suffix(thinking_enabled);
 
     GenSpec spec;
     std::vector<size_t> starts;
-    if (!encode_spliced(rr.text, &frames, &spec.ids, &starts, &vision_error))
+    if (!encode_spliced(rr.text, &frames, &spec.ids, &starts, &vision_error, &rr.literal))
         http::fail(400, vision_error);
     for (auto& frame : frames) {
         spec.mrope_grids.push_back(frame.grid);
@@ -2395,6 +2956,8 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
 
     const std::string id = make_id("resp_");
     const long long created = now_unix();
+    // Retokenized visible reasoning, excluding the closing think marker.
+    long long reasoning_tokens = 0;
     auto output_part = [](const std::string& text) {
         return json{{"type", "output_text"},
                     {"text", text},
@@ -2419,6 +2982,16 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
                     {"name", name},
                     {"arguments", arguments}};
     };
+    auto reasoning_item = [](const std::string& item_id, const std::string& text) {
+        // "content" rides along so a store:false client that replays output
+        // items as the next input (Codex) hands the reasoning back; the chat
+        // template then decides inclusion per preserve_thinking.
+        return json{
+            {"id", item_id},
+            {"type", "reasoning"},
+            {"summary", json::array({json{{"type", "summary_text"}, {"text", text}}})},
+            {"content", json::array({json{{"type", "reasoning_text"}, {"text", text}}})}};
+    };
     auto response_object = [&](const std::string& status, const json& output,
                                const GenOutcome* outcome) {
         json response;
@@ -2426,7 +2999,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
         response["object"] = "response";
         response["created_at"] = created;
         response["status"] = status;
-        response["model"] = g_cfg.model;
+        response["model"] = model_id;
         response["output"] = output;
         response["parallel_tool_calls"] = parallel_tool_calls;
         response["max_output_tokens"] =
@@ -2439,7 +3012,10 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
                                      : static_cast<long long>(spec.ids.size());
             response["usage"] = {{"input_tokens", pt},
                                  {"output_tokens", outcome->n_gen},
-                                 {"total_tokens", pt + outcome->n_gen}};
+                                 {"total_tokens", pt + outcome->n_gen},
+                                 {"input_tokens_details", {{"cached_tokens", outcome->n_cached}}},
+                                 {"output_tokens_details", {{"reasoning_tokens",
+                                     std::min(reasoning_tokens, outcome->n_gen)}}}};
             if (status == "incomplete")
                 response["incomplete_details"] = {
                     {"reason", outcome->reason == "length" ? "max_output_tokens"
@@ -2449,8 +3025,8 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
     };
 
     if (!stream) {
-        GenOutcome o = run_generation(
-            spec, nullptr, id,
+        GenOutcome o = run_tool_generation(
+            spec, tool_setup, thinking_enabled, nullptr, id,
             [st]() { return st == nullptr || !st->disconnected(); });
         std::string reasoning, answer;
         if (tool_setup.choice.forced())
@@ -2465,6 +3041,10 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
 
         const bool incomplete = o.reason == "length" || parser.has_partial_call();
         json output = json::array();
+        if (!reasoning.empty()) {
+            reasoning_tokens = static_cast<long long>(g_tok.encode(reasoning).size());
+            output.push_back(reasoning_item(make_id("rs_"), reasoning));
+        }
         if (!parser.content().empty() || (!incomplete && parser.calls().empty())) {
             output.push_back(message_item(make_id("msg_"),
                                           incomplete ? "incomplete" : "completed",
@@ -2475,6 +3055,14 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
                                            call.name, call.arguments));
         }
         json response = response_object(incomplete ? "incomplete" : "completed", output, &o);
+        if (parser.has_partial_call() && o.reason != "length") {
+            fprintf(stderr, "API %s terminal=invalid_tool_call responses=1 stream=0 diagnostic=%s\n",
+                    id.c_str(), parser.error_details().dump().c_str());
+            response["status"] = "failed";
+            response.erase("incomplete_details");
+            response["error"] = {{"code", "invalid_tool_call"},
+                                  {"message", parser.error()}, {"details", parser.error_details()}};
+        }
         r->body = json_py::dumps(response, /*spaced=*/false);
         return;
     }
@@ -2561,6 +3149,66 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
                           {"logprobs", json::array()}});
     };
 
+    // Reasoning is a prefix item: the splitter yields reasoning deltas only
+    // until the first content byte, so the item opens on the first reasoning
+    // delta and closes when content starts; it never reopens.
+    struct ReasoningState {
+        bool open = false;
+        int output_index = -1;
+        std::string id;
+        std::string text;
+    } reasoning;
+    auto emit_reasoning = [&](const std::string& delta) {
+        if (delta.empty()) return true;
+        if (!reasoning.open) {
+            if (!ensure_created()) return false;
+            reasoning.open = true;
+            reasoning.output_index = next_output_index++;
+            reasoning.id = make_id("rs_");
+            reasoning.text.clear();
+            json item = json{{"id", reasoning.id},
+                             {"type", "reasoning"},
+                             {"summary", json::array()}};
+            if (!event("response.output_item.added",
+                       json{{"output_index", reasoning.output_index}, {"item", item}}))
+                return false;
+            if (!event("response.reasoning_summary_part.added",
+                       json{{"item_id", reasoning.id},
+                            {"output_index", reasoning.output_index},
+                            {"summary_index", 0},
+                            {"part", json{{"type", "summary_text"}, {"text", ""}}}}))
+                return false;
+        }
+        reasoning.text += delta;
+        return event("response.reasoning_summary_text.delta",
+                     json{{"item_id", reasoning.id},
+                          {"output_index", reasoning.output_index},
+                          {"summary_index", 0},
+                          {"delta", delta}});
+    };
+    auto finish_reasoning = [&]() {
+        if (!reasoning.open) return true;
+        if (!event("response.reasoning_summary_text.done",
+                   json{{"item_id", reasoning.id},
+                        {"output_index", reasoning.output_index},
+                        {"summary_index", 0},
+                        {"text", reasoning.text}}))
+            return false;
+        if (!event("response.reasoning_summary_part.done",
+                   json{{"item_id", reasoning.id},
+                        {"output_index", reasoning.output_index},
+                        {"summary_index", 0},
+                        {"part", json{{"type", "summary_text"}, {"text", reasoning.text}}}}))
+            return false;
+        json item = reasoning_item(reasoning.id, reasoning.text);
+        if (!event("response.output_item.done",
+                   json{{"output_index", reasoning.output_index}, {"item", item}}))
+            return false;
+        put_output(reasoning.output_index, std::move(item));
+        reasoning.open = false;
+        return true;
+    };
+
     struct CallState {
         bool open = false;
         int output_index = -1;
@@ -2627,84 +3275,182 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
         // SSE comment as a protocol-neutral keep-alive during queue/prefill.
         return st->send_raw(": keep-alive\n\n");
     };
-    GenOutcome o = run_generation(
-        spec,
-        [&](const std::string& delta) {
-            if (st->disconnected()) return false;
-            if (tool_setup.choice.forced()) return dispatch_tool_events(parser.feed(delta));
+    try {
+        GenOutcome o = run_tool_generation(
+            spec, tool_setup, thinking_enabled,
+            [&](const std::string& delta) {
+                if (st->disconnected()) return false;
+                if (tool_setup.choice.forced()) return dispatch_tool_events(parser.feed(delta));
+                std::string reasoning_delta, content_delta;
+                splitter.feed(delta, &reasoning_delta, &content_delta);
+                if (!emit_reasoning(reasoning_delta)) return false;
+                if (!content_delta.empty() && !finish_reasoning()) return false;
+                return dispatch_tool_events(parser.feed(content_delta));
+            },
+            id, on_wait);
+        if (o.client_gone) return;
+        if (!tool_setup.choice.forced()) {
             std::string reasoning_delta, content_delta;
-            splitter.feed(delta, &reasoning_delta, &content_delta);
-            return dispatch_tool_events(parser.feed(content_delta));
-        },
-        id, on_wait);
-    if (o.client_gone) return;
-    if (!tool_setup.choice.forced()) {
-        std::string reasoning_delta, content_delta;
-        splitter.finish(&reasoning_delta, &content_delta);
-        if (!dispatch_tool_events(parser.feed(content_delta))) return;
-    }
-    if (!dispatch_tool_events(parser.finish())) return;
-    if (!finish_message() || !ensure_created()) return;
+            splitter.finish(&reasoning_delta, &content_delta);
+            if (!emit_reasoning(reasoning_delta) || !finish_reasoning()) return;
+            if (!dispatch_tool_events(parser.feed(content_delta))) return;
+        }
+        if (!dispatch_tool_events(parser.finish())) return;
+        if (!finish_message() || !ensure_created()) return;
 
-    bool partial_call = parser.has_partial_call();
-    for (CallState& call : call_states) {
-        if (!call.open) continue;
-        partial_call = true;
-        json item = function_item(call.item_id, call.call_id, "incomplete",
-                                  call.name, call.arguments);
-        if (!event("response.output_item.done",
-                   json{{"output_index", call.output_index}, {"item", item}}))
+        bool partial_call = parser.has_partial_call();
+        for (CallState& call : call_states) {
+            if (!call.open) continue;
+            partial_call = true;
+            json item = function_item(call.item_id, call.call_id, "incomplete",
+                                      call.name, call.arguments);
+            if (!event("response.output_item.done",
+                       json{{"output_index", call.output_index}, {"item", item}}))
+                return;
+            put_output(call.output_index, std::move(item));
+            call.open = false;
+        }
+
+        const bool incomplete = o.reason == "length" || partial_call;
+        bool has_payload = false;
+        for (const auto& slot : output_slots)
+            if (slot.is_object() && slot.value("type", "") != "reasoning") has_payload = true;
+        if (!has_payload && !incomplete) {
+            if (!start_message() || !finish_message()) return;
+        }
+        if (!reasoning.text.empty())
+            reasoning_tokens = static_cast<long long>(g_tok.encode(reasoning.text).size());
+        json final_response =
+            response_object(incomplete ? "incomplete" : "completed", output_slots, &o);
+        if (partial_call && o.reason != "length") {
+            fprintf(stderr, "API %s terminal=invalid_tool_call responses=1 stream=1 diagnostic=%s\n",
+                    id.c_str(), parser.error_details().dump().c_str());
+            final_response["status"] = "failed";
+            final_response.erase("incomplete_details");
+            final_response["error"] = {{"code", "invalid_tool_call"},
+                                       {"message", parser.error()}, {"details", parser.error_details()}};
+            event("response.failed", json{{"response", std::move(final_response)}});
             return;
-        put_output(call.output_index, std::move(item));
-        call.open = false;
+        }
+        event(incomplete ? "response.incomplete" : "response.completed",
+              json{{"response", std::move(final_response)}});
+    } catch (const http::Error& e) {
+        // Mid-stream engine failures (the status line is spent by then) become
+        // a terminal response.failed with the error on the response object, in
+        // place of the chat-style error frame the server would otherwise
+        // append. Before the stream starts, the ordinary JSON error with a
+        // real status code is the better answer, so rethrow.
+        if (st->disconnected()) return;
+        if (!st->started()) throw;
+        if (!ensure_created()) return;
+        json response = response_object("failed", json::array(), nullptr);
+        response["error"] = {{"code", e.code == "null" ? json(nullptr) : json(e.code)},
+                             {"message", e.message}};
+        if (!e.details.is_null()) response["error"]["details"] = e.details;
+        event("response.failed", json{{"response", std::move(response)}});
     }
-
-    const bool incomplete = o.reason == "length" || partial_call;
-    if (output_slots.empty() && !incomplete) {
-        if (!start_message() || !finish_message()) return;
-    }
-    json final_response =
-        response_object(incomplete ? "incomplete" : "completed", output_slots, &o);
-    event(incomplete ? "response.incomplete" : "response.completed",
-          json{{"response", std::move(final_response)}});
 }
+
+// Wire-format adapters share local generation, cancellation and tool validation.
+#include "messages_api.inc"
+#include "token_api.inc"
 
 // -------------------------------------------------------------------- main --
 
-void probe_engine() {
-    std::string err, line;
-    // Startup must not stall for the generation budget: an unreachable or
-    // wedged engine falls back to the configured defaults (and one slot)
-    // instead of blocking the listen socket for minutes. The control
-    // connection keeps the short timeouts: MEM/CSTAT answer at once.
-    g_ctl.set_timeouts(5.0, 5.0);
-    if (!g_ctl.connect(g_cfg.engine_addr, &err)) {
-        fprintf(stderr, "gdec-api: engine connect failed: %s\n", err.c_str());
-    } else if (g_ctl.info(&line, &err)) {
-        // I mtp draft_head ctx spec_rows default drafter_weights dflash2
-        //   cache_mb cache_align kv_slots slot_ctx cache_mode sampling
-        std::vector<long long> f;
-        std::istringstream ss(line);
-        std::string tok;
-        ss >> tok;  // "I"
-        long long v;
-        while (ss >> v) f.push_back(v);
-        if (f.size() >= 3) {
-            g_cfg.context = (int)f[2];
-        }
-        if (f.size() >= 10 && f[9] >= 1 && f[9] <= 64) g_slots = (int)f[9];
-        fprintf(stderr, "gdec-api: engine INFO: %s\n", line.c_str());
-    } else {
-        fprintf(stderr, "gdec-api: engine INFO unavailable (%s); continuing with "
-                        "ctx=%d\n", err.c_str(), g_cfg.context);
+bool parse_engine_info(const std::string& line, EngineCapacity* capacity) {
+    // Optional trailing INFO fields keep old engines compatible. Reject bad
+    // widths/overflow rather than permanently stopping recovery on garbage.
+    std::istringstream input(line);
+    std::string word;
+    if (!(input >> word) || word != "I") return false;
+    std::vector<long long> fields;
+    while (input >> word) {
+        long long value = 0;
+        const auto parsed = std::from_chars(word.data(), word.data() + word.size(), value);
+        if (parsed.ec != std::errc() || parsed.ptr != word.data() + word.size()) return false;
+        fields.push_back(value);
     }
-    for (int i = 0; i < g_slots; ++i) {
-        g_pool.push_back(std::make_unique<gdec::EngineClient>());
-        g_pool_free.push_back(g_pool.back().get());
+    const long long max_int = std::numeric_limits<int>::max();
+    if (fields.size() < 3 || fields[2] <= 0 || fields[2] > max_int) return false;
+    EngineCapacity result{(int)fields[2], 1, 0};
+    if (fields.size() >= 10) {
+        if (fields[9] < 1 || fields[9] > 64) return false;
+        result.slots = (int)fields[9];
     }
-    fprintf(stderr, "gdec-api: %d concurrent generation slot%s (shared context %d)\n",
-            g_slots, g_slots > 1 ? "s" : "", g_cfg.context);
+    if (fields.size() >= 14) {
+        if (fields[13] < 0 || fields[13] > max_int) return false;
+        result.kv_pool = (int)fields[13];
+    }
+    *capacity = result;
+    return true;
 }
+
+void apply_engine_info(const EngineCapacity& capacity, bool ready) {
+    {
+        std::lock_guard<std::mutex> lk(g_slot_mtx);
+        g_engine_context = capacity.context;
+        g_kv_pool = capacity.kv_pool;
+        // Existing requests retain stable EngineClient pointers. Expansion is
+        // safe; changing a running engine to fewer slots requires an API restart.
+        const int target = std::max(g_slots, capacity.slots);
+        for (int i = (int)g_pool.size(); i < target; ++i) {
+            g_pool.push_back(std::make_unique<gdec::EngineClient>());
+            g_pool.back()->set_timeouts(g_cfg.first_token_timeout_s, 300.0);
+            g_pool_free.push_back(g_pool.back().get());
+        }
+        g_slots = target;
+        g_engine_info_ready = ready;
+    }
+    g_slot_cv.notify_all();
+}
+
+bool probe_engine(bool initial) {
+    // Dedicated connection: background INFO never races MEM/CSTAT or GEN.
+    gdec::EngineClient probe;
+    probe.set_timeouts(1.0, 1.0);
+    std::string err, line;
+    EngineCapacity capacity{};
+    if (probe.connect(g_cfg.engine_addr, &err, 0.3) &&
+        probe.info(&line, &err) && parse_engine_info(line, &capacity)) {
+        apply_engine_info(capacity, true);
+        fprintf(stderr, "qwenox: engine INFO%s: %s\n",
+                initial ? "" : " (recovered)", line.c_str());
+        return true;
+    }
+    if (initial)
+        fprintf(stderr, "qwenox: engine INFO unavailable (%s); using ctx=%d, "
+                        "one slot and retrying in background\n",
+                err.empty() ? "invalid INFO" : err.c_str(), g_cfg.context);
+    return false;
+}
+
+class EngineReprobe {
+  public:
+    explicit EngineReprobe(bool needed) {
+        if (!needed) return;
+        worker_ = std::thread([this] {
+            std::unique_lock<std::mutex> lock(mutex_);
+            for (int attempt = 0; ; ++attempt) {
+                if (cv_.wait_for(lock, std::chrono::seconds(attempt < 150 ? 2 : 15),
+                                 [this] { return stop_; })) return;
+                lock.unlock();
+                const bool ready = probe_engine(false);
+                lock.lock();
+                if (ready) return;
+            }
+        });
+    }
+    ~EngineReprobe() {
+        { std::lock_guard<std::mutex> lock(mutex_); stop_ = true; }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+    }
+  private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool stop_ = false;
+    std::thread worker_;
+};
 
 }  // namespace
 
@@ -2728,25 +3474,43 @@ int main(int argc, char** argv) {
             g_cfg.listen = h + ":" + g_cfg.listen.substr(g_cfg.listen.rfind(':') + 1);
         } else if (a == "--context") g_cfg.context = std::atoi(next().c_str());
         else if (a == "--model") g_cfg.model = next();
+        else if (a == "--text-only") g_cfg.text_only = true;
         else if (a == "--listen") g_cfg.listen = next();
+        else if (a == "--presets") g_cfg.presets_path = next();
         else if (a == "--overrides") g_cfg.overrides_path = next();  // "" = memory only
         else {
             fprintf(stderr,
                     "usage: %s [--tokenizer DIR] [--engine H:P] [--listen H:P] "
                     "[--port N] [--host H] [--context N] [--model NAME] "
-                    "[--overrides FILE]\n",
+                    "[--overrides FILE] [--text-only]\n",
                     argv[0]);
             return 2;
+        }
+    }
+    if (const char* timeout = std::getenv("GDEC_API_FIRST_TOKEN_TIMEOUT_S")) {
+        if (*timeout) {
+            const char* end = timeout + std::strlen(timeout);
+            const auto parsed = std::from_chars(timeout, end, g_cfg.first_token_timeout_s);
+            if (parsed.ec != std::errc() || parsed.ptr != end ||
+                g_cfg.first_token_timeout_s < 1 || g_cfg.first_token_timeout_s > 86400) {
+                fprintf(stderr, "qwenox: GDEC_API_FIRST_TOKEN_TIMEOUT_S must be an integer in [1, 86400]\n");
+                return 2;
+            }
         }
     }
     std::string rope_error;
     if (!rope_from_env(g_cfg.rope, rope_error) || !rope_config_valid(g_cfg.rope)) {
         if (rope_error.empty()) rope_error = "invalid YaRN configuration";
-        fprintf(stderr, "gdec-api: %s\n", rope_error.c_str());
+        fprintf(stderr, "qwenox: %s\n", rope_error.c_str());
         return 2;
     }
     // Environment, not argv: keeps the key out of `ps`.
     if (const char* k = std::getenv("GDEC_API_ADMIN_KEY")) g_cfg.admin_key = k;
+    if (const char* k = std::getenv("GDEC_API_KEY")) g_cfg.api_key = k;
+    if (!api_key::valid(g_cfg.api_key)) {
+        fprintf(stderr, "qwenox: invalid GDEC_API_KEY format (1-256 bearer-token characters, or empty)\n");
+        return 2;
+    }
     if (const char* t = std::getenv("GDEC_API_TOKCACHE"))
         g_tcache.set_capacity(std::strtoull(t, nullptr, 10));
     {
@@ -2757,38 +3521,71 @@ int main(int argc, char** argv) {
             g_tcache.set_save_interval(std::atoi(s));
     }
     load_overrides();
+    load_presets();
 
     std::string err;
-    if (!g_tok.load(g_cfg.tokenizer_dir, &err)) {
-        fprintf(stderr, "gdec-api: tokenizer: %s\n", err.c_str());
+    const char* tokenizer_fallback = std::getenv("TOKENIZER_DIR");
+    if (!g_tok.load_preferred(g_cfg.tokenizer_dir, tokenizer_fallback ? tokenizer_fallback : "",
+                              "data/tokenizer", &err)) {
+        fprintf(stderr, "qwenox: tokenizer: %s\n", err.c_str());
         return 1;
     }
+#ifdef QWENOX_QWEN4_API
+    if (g_tok.chat_template().empty()) {
+        fprintf(stderr, "Qwen4 API requires tokenizer.chat_template in %s\n", g_cfg.tokenizer_dir.c_str());
+        return 1;
+    }
+#endif
     g_tcache.load_file();
     g_ckpt_ids = default_ckpt_tokens();
-    probe_engine();
+    g_ctl.set_timeouts(5.0, 5.0);
+    // Pool must exist even when the engine has not started. Requests then
+    // fail normally with 502 instead of accessing an empty free list.
+    apply_engine_info({g_cfg.context, 1, 0}, false);
+    const bool engine_probed = probe_engine(true);
 
     http::Server srv;
+    srv.set_request_filter(require_api_key);
     if (!srv.listen(g_cfg.listen, &err)) {
-        fprintf(stderr, "gdec-api: listen: %s\n", err.c_str());
+        fprintf(stderr, "qwenox: listen: %s\n", err.c_str());
         return 1;
     }
-    fprintf(stderr, "gdec-api: listening on :%d model=%s ctx=%d slots=%d\n", srv.port(),
-            g_cfg.model.c_str(), g_cfg.context, g_slots);
+    fprintf(stderr, "qwenox: listening on :%d model=%s ctx=%d slots=%d\n", srv.port(),
+            g_cfg.model.c_str(), engine_capacity().context, engine_capacity().slots);
 
+    // Enable browser clients on the public model API. The launcher shares
+    // http::Server and deliberately registers no CORS-enabled routes.
+    const char* cors_setting = std::getenv("QWENOX_API_CORS");
+    const bool inference_cors = cors_setting && *cors_setting
+        ? std::string(cors_setting) == "1" : !g_cfg.api_key.empty();
     srv.on("GET", "/", handle_dashboard);
     srv.on("GET", "/dashboard", handle_dashboard);
-    srv.on("GET", "/v1/models", handle_models);
+    srv.on("GET", "/v1/models", handle_models, inference_cors);
     srv.on("GET", "/health", handle_health);
+    srv.on("GET", "/kv", handle_kv);
+    srv.on("GET", "/admin/presets", handle_presets_get);
+    srv.on("POST", "/admin/presets", handle_presets_post);
+    srv.on("POST", "/admin/presets/delete", handle_presets_delete);
+    srv.on("POST", "/admin/presets/apply", handle_presets_apply);
     srv.on("GET", "/memory", handle_memory);
     srv.on("GET", "/cache", handle_cache);
     srv.on("GET", "/reqstat/summary", handle_reqstat_summary);
     srv.on("GET", "/reqstat/tail", handle_reqstat_tail);
+    srv.on("GET", "/metrics/live", [](const http::Request&, http::Response* r, http::Stream*) {
+        r->set("Cache-Control", "no-store");
+        r->body = g_live.snapshot().dump();
+    });
     srv.on("GET", "/admin/overrides", handle_overrides_get);
     srv.on("POST", "/admin/overrides", handle_overrides_post);
-    srv.on("POST", "/v1/completions", handle_completions);
-    srv.on("POST", "/v1/chat/completions", handle_chat);
-    srv.on("POST", "/v1/responses", handle_responses);
+    srv.on("POST", "/v1/completions", handle_completions, inference_cors);
+    srv.on("POST", "/v1/chat/completions", handle_chat, inference_cors);
+    srv.on("POST", "/v1/messages", handle_messages, inference_cors);
+    srv.on("POST", "/v1/messages/count_tokens", handle_messages_count, inference_cors);
+    srv.on("POST", "/v1/tokenize", handle_tokenize, inference_cors);
+    srv.on("POST", "/v1/detokenize", handle_detokenize, inference_cors);
+    srv.on("POST", "/v1/responses", handle_responses, inference_cors);
 
+    EngineReprobe recovery(!engine_probed);
     srv.run();
     return 0;
 }

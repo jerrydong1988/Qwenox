@@ -166,7 +166,7 @@ __global__ void k_q4cp_gemv_mr(const uint8_t* __restrict__ codes,
 }
 
 // --- bf16-weight multi-row GEMV: y[P,N] = x[P,K] . W[N,K]^T (bf16 weights) ---
-template <int P>
+template <int P, bool SerialOrder = false>
 __global__ void k_bf16_gemv_mr(const uint16_t* __restrict__ w,
                                const float* __restrict__ x,
                                float* __restrict__ y, uint64_t rows,
@@ -193,20 +193,39 @@ __global__ void k_bf16_gemv_mr(const uint16_t* __restrict__ w,
     float w0[8], w1[8];
 #pragma unroll
     for (int j = 0; j < 8; j++) {
-      w0[j] = __bfloat162float(*(__hip_bfloat16*)(&h0[j]));
-      w1[j] = __bfloat162float(*(__hip_bfloat16*)(&h1[j]));
+      if constexpr (SerialOrder) {
+        // Match k_bf16_gemv's bit expansion, including raw BF16 payloads.
+        uint32_t u0 = (uint32_t)h0[j] << 16;
+        uint32_t u1 = (uint32_t)h1[j] << 16;
+        memcpy(&w0[j], &u0, 4);
+        memcpy(&w1[j], &u1, 4);
+      } else {
+        w0[j] = __bfloat162float(*(__hip_bfloat16*)(&h0[j]));
+        w1[j] = __bfloat162float(*(__hip_bfloat16*)(&h1[j]));
+      }
     }
 #pragma unroll
     for (int p = 0; p < P; p++) {
       const float* xg = x + (size_t)p * xstride + c;
       float4 xa = *(const float4*)xg;
       float4 xb = *(const float4*)(xg + 4);
-      float b0 = w0[0] * xa.x + w0[1] * xa.y + w0[2] * xa.z + w0[3] * xa.w +
-                 w0[4] * xb.x + w0[5] * xb.y + w0[6] * xb.z + w0[7] * xb.w;
-      float b1 = w1[0] * xa.x + w1[1] * xa.y + w1[2] * xa.z + w1[3] * xa.w +
-                 w1[4] * xb.x + w1[5] * xb.y + w1[6] * xb.z + w1[7] * xb.w;
-      acc0[p] += b0;
-      acc1[p] += b1;
+      if constexpr (SerialOrder) {
+        // Keep the serial lane's c-major, then j-major accumulation chain.
+        // Interleaving independent output rows does not regroup either sum.
+        const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+          acc0[p] += w0[j] * xv[j];
+          acc1[p] += w1[j] * xv[j];
+        }
+      } else {
+        float b0 = w0[0] * xa.x + w0[1] * xa.y + w0[2] * xa.z + w0[3] * xa.w +
+                   w0[4] * xb.x + w0[5] * xb.y + w0[6] * xb.z + w0[7] * xb.w;
+        float b1 = w1[0] * xa.x + w1[1] * xa.y + w1[2] * xa.z + w1[3] * xa.w +
+                   w1[4] * xb.x + w1[5] * xb.y + w1[6] * xb.z + w1[7] * xb.w;
+        acc0[p] += b0;
+        acc1[p] += b1;
+      }
     }
   }
 #pragma unroll
@@ -1390,12 +1409,19 @@ __global__ void k_sigmoid_inplace(float* __restrict__ v, int n) {
   if (i < n) v[i] = 1.f / (1.f + expf(-v[i]));
 }
 // x_out[i] = mean_b G[b*d+i] * Rhat[b*d+i]
+// kSig: apply the k_sigmoid_inplace expression to each G element before the
+// product (same expression/order -> bit-identical to the separate launch).
+template <bool kSig = false>
 __global__ void k_gr_combine(const float* __restrict__ G, const float* __restrict__ Rhat,
                              float* __restrict__ x, int d, int branches) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= d) return;
   float acc = 0.f;
-  for (int b = 0; b < branches; b++) acc += G[b * d + i] * Rhat[b * d + i];
+  for (int b = 0; b < branches; b++) {
+    float g = G[b * d + i];
+    if (kSig) g = 1.f / (1.f + expf(-g));
+    acc += g * Rhat[b * d + i];
+  }
   x[i] = acc / branches;
 }
 // GR write: s = 2*sigmoid(w/4); R[b*d+i] += s[b] * y[i]
@@ -1481,6 +1507,88 @@ __global__ void k_router_topk(const float* __restrict__ logits, int* __restrict_
   if (t == 0) {
     float sw = 0.f;
     for (int j = 0; j < k; j++) sw += raw[j];
+    for (int j = 0; j < k; j++) ws[j] = raw[j] / sw;
+  }
+}
+
+// Batched k_router_topk, one wave32 per token (aggr 10-05). n == 512, k <= 16.
+// Bit-identical to k_router_topk: lane l holds logits l + 32*j (j = 0..15);
+// the softmax sum replays the 512-wide LDS tree order exactly (off 256..32 are
+// in-lane j-pair adds, off 16..1 are shfl_down adds on lane 0's chain), max is
+// order-free. The old strict-> tree visits tied indices in BIT-REVERSED order,
+// not numeric index order (e.g. 32 wins over 3). Replay that priority with
+// __brev in both the in-lane and cross-lane reductions. The old kernel spends
+// ~100 block barriers per token (2.25 ms/layer at P=16K); this one none.
+template <int k>
+__global__ void __launch_bounds__(256) k_router_topk_w32(const float* __restrict__ logits,
+                                                         int* __restrict__ ids,
+                                                         float* __restrict__ ws, int P) {
+  const int lane = threadIdx.x & 31;
+  const int tok = blockIdx.x * 8 + (threadIdx.x >> 5);
+  if (tok >= P) return;
+  logits += (size_t)tok * 512;
+  ids += (size_t)tok * 16;
+  ws += (size_t)tok * 16;
+  float v[16], p[16];
+#pragma unroll
+  for (int j = 0; j < 16; j++) v[j] = logits[lane + 32 * j];
+  float mx = v[0];
+#pragma unroll
+  for (int j = 1; j < 16; j++) mx = fmaxf(mx, v[j]);
+#pragma unroll
+  for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor(mx, o, 32));
+#pragma unroll
+  for (int j = 0; j < 16; j++) p[j] = expf(v[j] - mx);
+  // tree sum in the LDS kernel's order: s[t] += s[t+off] for off = 256..1
+  float a[16];
+#pragma unroll
+  for (int j = 0; j < 16; j++) a[j] = p[j];
+#pragma unroll
+  for (int j = 0; j < 8; j++) a[j] += a[j + 8];   // off 256
+#pragma unroll
+  for (int j = 0; j < 4; j++) a[j] += a[j + 4];   // off 128
+#pragma unroll
+  for (int j = 0; j < 2; j++) a[j] += a[j + 2];   // off 64
+  a[0] += a[1];                                    // off 32
+  float s = a[0];
+#pragma unroll
+  for (int o = 16; o; o >>= 1) s += __shfl_down(s, o, 32);  // off 16..1 (lane 0 chain)
+  s = __shfl(s, 0, 32);
+  const float inv_se = 1.f / s;
+#pragma unroll
+  for (int j = 0; j < 16; j++) p[j] *= inv_se;
+  float raw[k];
+#pragma unroll
+  for (int r = 0; r < k; r++) {
+    float bv = p[0];
+    int bi = lane;
+#pragma unroll
+    for (int j = 1; j < 16; j++)
+      if (p[j] > bv || (p[j] == bv &&
+          __brev((unsigned)(lane + 32 * j)) < __brev((unsigned)bi))) {
+        bv = p[j]; bi = lane + 32 * j;
+      }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+      const float ov = __shfl_xor(bv, o, 32);
+      const int oi = __shfl_xor(bi, o, 32);
+      if (ov > bv || (ov == bv && __brev((unsigned)oi) < __brev((unsigned)bi))) {
+        bv = ov; bi = oi;
+      }
+    }
+    raw[r] = bv;
+    if (lane == 0) ids[r] = bi;
+    if ((bi & 31) == lane) {
+#pragma unroll
+      for (int j = 0; j < 16; j++)
+        if (j == (bi >> 5)) p[j] = -1e30f;
+    }
+  }
+  if (lane == 0) {
+    float sw = 0.f;
+#pragma unroll
+    for (int j = 0; j < k; j++) sw += raw[j];
+#pragma unroll
     for (int j = 0; j < k; j++) ws[j] = raw[j] / sw;
   }
 }

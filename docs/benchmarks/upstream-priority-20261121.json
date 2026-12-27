@@ -1,0 +1,187 @@
+{
+  "date": "2026-11-21",
+  "maintained_base": "5db93deeba589972a67147eb891784235442d4d9",
+  "upstream_range": {
+    "from": "b8a405908b1819600d70ffe056054215773db9af",
+    "to": "32e5cd7b5874077e6182c22fae0a7f1a8296a44f",
+    "commits": 34
+  },
+  "ported_from": [
+    "eb3fa318b1b3b50fd492499b9a4cc604fd491aa0",
+    "0fbd48761657d9c3c623c30b79fe285494326da5"
+  ],
+  "gpu": "gfx1151",
+  "tests": {
+    "slots": 2,
+    "tokens_per_slot": 4096,
+    "kv_pool_tokens": 8192,
+    "prefill_chunk": 512,
+    "cpu_sampler_distributions": 96,
+    "gpu_kernel_checks": 261,
+    "gpu_prefix_cases": 28,
+    "chat_completions_per_model": [
+      "non-streaming",
+      "SSE"
+    ]
+  },
+  "benchmark": {
+    "generated_tokens": 80,
+    "seed": 72829,
+    "top_k": 20,
+    "temperature": 0.75,
+    "top_p": 0.9,
+    "min_p": 0.025,
+    "prompt_token_ids": {
+      "serial": [2111, 1357, 25, 220, 15],
+      "mtp": [2112, 1357, 25, 220, 15]
+    },
+    "metric": "engine-reported decode milliseconds, excluding prefill",
+    "order": [
+      "old first pass",
+      "new first pass",
+      "new second pass",
+      "old second pass"
+    ],
+    "samples_per_model_mode_binary": 8
+  },
+  "runtimes": {
+    "bundled": {
+      "hip_dll_version": "10.0.3581.0",
+      "hip_dll_sha256": "546fb3d6e2d2194a9526fb94ec2fd3aa5b92a48a7595f04efece80162047ef69",
+      "paired_output": {
+        "hgn": {
+          "paired_requests": 21,
+          "tokens": 1029,
+          "wire_logprobs": 961,
+          "digest": "c84deb9a135e26e5fbca5c68a184ab6e64a42e17f99c17f197d0fb8c33ef1c2f"
+        },
+        "gguf": {
+          "paired_requests": 21,
+          "tokens": 1029,
+          "wire_logprobs": 961,
+          "digest": "8f38a2e9ad1114cc53dac699b5c5beaaebfb212b6257efcebd8ee71b46cf1ecb"
+        },
+        "27b": {
+          "paired_requests": 5,
+          "tokens": 196,
+          "wire_logprobs": 160,
+          "digest": "107d5cc821c11f215459796861240522e6e7355813288032226e7eb58a41aba8"
+        }
+      },
+      "overflow_and_dense_reference": "pass",
+      "timing": {
+        "hgn-serial": {
+          "old_round1": [2466.8, 2403.8, 2469.6, 2760.9],
+          "new_round1": [2297.9, 2512.2, 2266.7, 2347.5],
+          "new_round2": [2286.4, 2254.9, 2273.8, 2263.9],
+          "old_round2": [2417.6, 2397.7, 2412.6, 2398.8],
+          "old_median_ms": 2415.1,
+          "new_median_ms": 2280.1,
+          "decode_time_reduction_pct": 5.59,
+          "rate_gain_pct": 5.92
+        },
+        "hgn-mtp": {
+          "old_round1": [1989.6, 1990.1, 2008.7, 2355.2],
+          "new_round1": [1975.4, 1964.9, 1965.4, 1962.7],
+          "new_round2": [1958.0, 1961.7, 1966.2, 1947.5],
+          "old_round2": [1974.9, 1988.6, 1968.0, 2099.5],
+          "old_median_ms": 1989.85,
+          "new_median_ms": 1963.8,
+          "decode_time_reduction_pct": 1.31,
+          "rate_gain_pct": 1.33
+        },
+        "gguf-serial": {
+          "old_round1": [3489.9, 3171.1, 3034.5, 3066.8],
+          "new_round1": [2929.9, 2899.0, 2877.1, 2901.5],
+          "new_round2": [2901.0, 3186.8, 2888.0, 2896.9],
+          "old_round2": [3064.1, 3100.1, 3051.4, 3049.0],
+          "old_median_ms": 3065.45,
+          "new_median_ms": 2900.0,
+          "decode_time_reduction_pct": 5.4,
+          "rate_gain_pct": 5.71
+        },
+        "gguf-mtp": {
+          "old_round1": [6222.7, 6169.5, 6153.4, 6156.7],
+          "new_round1": [6182.4, 6122.1, 6122.0, 6108.1],
+          "new_round2": [6086.0, 6123.0, 6114.6, 6092.9],
+          "old_round2": [6161.0, 6147.3, 6156.7, 6161.5],
+          "old_median_ms": 6158.85,
+          "new_median_ms": 6118.3,
+          "decode_time_reduction_pct": 0.66,
+          "rate_gain_pct": 0.66
+        }
+      }
+    },
+    "system": {
+      "hip_dll_version": "10.0.3686.0",
+      "hip_dll_sha256": "e0681cab356b1f2cae7c180db6dd5d027c32cb83a3901d03df3533a00312f2f7",
+      "paired_output": {
+        "hgn": {
+          "paired_requests": 21,
+          "tokens": 1029,
+          "wire_logprobs": 961,
+          "digest": "c84deb9a135e26e5fbca5c68a184ab6e64a42e17f99c17f197d0fb8c33ef1c2f"
+        },
+        "gguf": {
+          "paired_requests": 21,
+          "tokens": 1029,
+          "wire_logprobs": 961,
+          "digest": "8f38a2e9ad1114cc53dac699b5c5beaaebfb212b6257efcebd8ee71b46cf1ecb"
+        },
+        "27b": {
+          "paired_requests": 5,
+          "tokens": 196,
+          "wire_logprobs": 160,
+          "digest": "107d5cc821c11f215459796861240522e6e7355813288032226e7eb58a41aba8"
+        }
+      },
+      "overflow_and_dense_reference": "pass",
+      "timing": {
+        "hgn-serial": {
+          "old_round1": [2469.4, 2487.5, 2506.2, 2408.2],
+          "new_round1": [2282.4, 2278.8, 2246.7, 2254.6],
+          "new_round2": [2261.4, 2251.7, 2258.0, 2262.6],
+          "old_round2": [2393.2, 2404.9, 2429.2, 2414.0],
+          "old_median_ms": 2421.6,
+          "new_median_ms": 2259.7,
+          "decode_time_reduction_pct": 6.69,
+          "rate_gain_pct": 7.16
+        },
+        "hgn-mtp": {
+          "old_round1": [2197.4, 2026.9, 2014.1, 1980.6],
+          "new_round1": [1977.6, 1951.0, 1964.2, 1953.9],
+          "new_round2": [1942.4, 1971.9, 1958.7, 1964.7],
+          "old_round2": [1966.1, 1996.9, 2006.1, 1978.7],
+          "old_median_ms": 2001.5,
+          "new_median_ms": 1961.45,
+          "decode_time_reduction_pct": 2.0,
+          "rate_gain_pct": 2.04
+        },
+        "gguf-serial": {
+          "old_round1": [3403.8, 3192.9, 3182.2, 3153.0],
+          "new_round1": [2940.7, 2962.4, 2946.6, 2885.5],
+          "new_round2": [2913.9, 2894.9, 2922.6, 2951.0],
+          "old_round2": [3052.8, 3038.1, 3054.9, 3267.9],
+          "old_median_ms": 3167.6,
+          "new_median_ms": 2931.65,
+          "decode_time_reduction_pct": 7.45,
+          "rate_gain_pct": 8.05
+        },
+        "gguf-mtp": {
+          "old_round1": [6362.8, 6232.3, 6258.3, 6211.5],
+          "new_round1": [6153.5, 6269.4, 6120.0, 6103.7],
+          "new_round2": [6093.1, 6112.1, 6114.5, 6099.6],
+          "old_round2": [6152.6, 6163.8, 6184.1, 6142.7],
+          "old_median_ms": 6197.8,
+          "new_median_ms": 6113.3,
+          "decode_time_reduction_pct": 1.36,
+          "rate_gain_pct": 1.38
+        }
+      }
+    }
+  },
+  "binaries_sha256": {
+    "baseline": "d30094361653e39a6db0c15b13daa64ca71d3a93ae830b9f62690b9a984a542a",
+    "candidate": "bc73f32d9c967db95e0522a9d39512f762593a375bec8f7c70fe88f9fa1a0986"
+  }
+}

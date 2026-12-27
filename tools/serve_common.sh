@@ -23,6 +23,8 @@ serve_init() {
     *) fail "$usage" ;;
   esac
   source "$ROOT/service.conf"
+  export QWENOX_PLE_IO_TIMEOUT_MS QWENOX_SEND_TIMEOUT QWENOX_API_CORS
+  export GDEC_GR_COMBINE_SIG GDEC_AXPY_SG_OUT GDEC_LT_BUCKET GDEC_QWEN27_GPU_GREEDY
   ENGINE_HOST="${ENGINE_HOST:-127.0.0.1}"
   # 旧版 service.conf 没有这几项时的缺省值（与 service.conf 相同）
   KV_PAGED="${KV_PAGED:-1}"
@@ -39,11 +41,10 @@ serve_init() {
   if [[ -f "$ROOT/build/bundled-runtime.conf" ]]; then
     # --bundle 产物优先使用随包库；kernel db 使用绝对路径，不依赖 cwd。
     [[ -d "$ROOT/build/lib" ]] || fail '缺少 build/lib，请重新运行 bash build.sh --bundle'
-    export LD_LIBRARY_PATH="$ROOT/build/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    export ROCBLAS_TENSILE_LIBPATH="$ROOT/build/lib/rocblas/library"
-    export HIPBLASLT_TENSILE_LIBPATH="$ROOT/build/lib/hipblaslt/library"
-    [[ -d "$ROCBLAS_TENSILE_LIBPATH" && -d "$HIPBLASLT_TENSILE_LIBPATH" ]] || \
-      fail '缺少 rocBLAS/hipBLASLt kernel db，请重新运行 bash build.sh --bundle'
+    local bundle_arch
+    bundle_arch=$(sed -n 's/^GPU_ARCH=//p' "$ROOT/build/bundled-runtime.conf")
+    source "$ROOT/tools/bundled_runtime.sh"
+    use_bundled_runtime "$ROOT/build/lib" "${bundle_arch%$'\r'}" || fail '请检查随包 GPU_ARCH 和 kernel db'
     local pattern
     for pattern in 'libamdhip64.so.*' 'librocblas.so.*' 'libhipblaslt.so.*' \
                    'libpng16.so.*' 'libjpeg.so.*' 'libwebp.so.*'; do
@@ -74,20 +75,36 @@ serve_init() {
   [[ "$ROPE_BETA_FAST" =~ ^[0-9]+([.][0-9]+)?$ ]] || fail 'ROPE_BETA_FAST 必须为非负小数'
   [[ "$ROPE_BETA_SLOW" =~ ^[0-9]+([.][0-9]+)?$ ]] || fail 'ROPE_BETA_SLOW 必须为非负小数'
   [[ "$ROPE_ATTN_SCALE" =~ ^[0-9]+([.][0-9]+)?$ ]] || fail 'ROPE_ATTN_SCALE 必须为非负小数'
-  awk "BEGIN { exit !($ROPE_FACTOR >= 1 && $ROPE_BETA_FAST > 0 && $ROPE_BETA_SLOW > 0 && $ROPE_ATTN_SCALE >= 0) }" || \
-    fail 'ROPE_FACTOR 必须 >=1，beta 必须 >0，ROPE_ATTN_SCALE 必须 >=0'
+  awk "BEGIN { exit !($ROPE_FACTOR >= 1 && $ROPE_BETA_FAST >= $ROPE_BETA_SLOW && $ROPE_BETA_SLOW > 0 && $ROPE_ATTN_SCALE >= 0) }" || \
+    fail 'ROPE_FACTOR 必须 >=1，beta_fast>=beta_slow>0，ROPE_ATTN_SCALE 必须 >=0'
+  # 单条上限不得超出位置编码范围（与引擎 52_main.inc 的校验一致）：YaRN 开启时
+  # MAX_CONTEXT 上限 = ROPE_FACTOR × ROPE_ORIGINAL_CTX；想给并发备更多 KV，
+  # 用 KV_POOL_TOKENS 扩大共享池，不要拉伸 MAX_CONTEXT。
+  awk "BEGIN { exit !($ROPE_FACTOR <= 1 || $MAX_CONTEXT <= $ROPE_FACTOR * $ROPE_ORIGINAL_CTX) }" || \
+    fail "MAX_CONTEXT=$MAX_CONTEXT 超出 YaRN 上限 ROPE_FACTOR×ROPE_ORIGINAL_CTX；调小 MAX_CONTEXT 或调大 ROPE_FACTOR（并发容量用 KV_POOL_TOKENS 扩）"
+  awk "BEGIN { exit !($ROPE_FACTOR > 1 || $MAX_CONTEXT <= $ROPE_ORIGINAL_CTX) }" || \
+    echo "警告：ROPE_FACTOR=1 且 MAX_CONTEXT=$MAX_CONTEXT 超过原生 $ROPE_ORIGINAL_CTX，超出部分的位置编码未验证（需要时请设 ROPE_FACTOR）" >&2
   (( PARALLEL == 1 || KV_PAGED )) || fail 'PARALLEL>1 需要 KV_PAGED=1'
   (( ENGINE_PORT <= 65535 && API_PORT <= 65535 && ENGINE_PORT != API_PORT )) || fail '端口必须为不同的 1–65535 整数'
   (( MTP_GAMMA <= 8 )) || fail 'MTP_GAMMA 范围为 0–8（0=引擎按模式自选 greedy 4 / 采样自适应）'
-  for cmd in flock ss systemctl stat awk pgrep setsid; do command -v "$cmd" >/dev/null || fail "缺少命令：$cmd"; done
+  for cmd in flock ss systemctl stat awk readlink setsid; do command -v "$cmd" >/dev/null || fail "缺少命令：$cmd"; done
   systemctl --user show-environment >/dev/null || fail 'systemd 用户会话不可用，请通过普通用户 SSH 登录运行'
-  [[ -x build/gdec && -x build/gdec-api ]] || fail '缺少编译产物，请先运行 bash build.sh'
+  ENGINE_EXE="$ROOT/build/qwenox-engine"
+  [[ -x "$ENGINE_EXE" ]] || ENGINE_EXE="$ROOT/build/gdec"
+  API_EXE="$ROOT/build/qwenox-api"
+  [[ -x "$API_EXE" ]] || API_EXE="$ROOT/build/gdec-api"
+  [[ -x "$ENGINE_EXE" && -x "$API_EXE" ]] || fail '缺少编译产物，请先运行 bash build.sh'
   # 权重格式只由启动器决定：外部残留的 GDEC_GGUF* 一律清掉，GGUF 启动器再按 service.conf 导出。
   unset GDEC_GGUF GDEC_GGUF_DENSE GDEC_GGUF_MTP GDEC_GGUF_MTP_EXPERTS GDEC_GGUF_PLE GDEC_GGUF_DENSE_FILTER
 }
 
 serve_run() {
-  need tokenizer "$TOKENIZER_DIR/tokenizer.json" '两种权重共用，取自原模型 HF 仓库'
+  local api_tokenizer="$TOKENIZER_DIR"
+  if [[ "$FORMAT" == GGUF ]]; then
+    api_tokenizer="$MAIN_MODEL"
+  else
+    need tokenizer "$TOKENIZER_DIR/tokenizer.json" '取自原模型 HF 仓库'
+  fi
   if (( ${#MISSING[@]} )); then
     {
       echo "错误：$LAUNCHER（$FORMAT 权重）缺少以下文件："
@@ -101,7 +118,8 @@ serve_run() {
   for port in "$ENGINE_PORT" "$API_PORT"; do
     [[ -z "$(ss -H -ltn "sport = :$port")" ]] || fail "端口 $port 已被占用"
   done
-  if processes="$(pgrep -af '(^|/)(gdec[^/[:space:]]*|flash_serve|serve_api\.py)([[:space:]]|$)')"; then
+  source "$ROOT/tools/service_processes.sh"
+  if processes="$(running_service_processes)"; then
     fail "已有引擎或 API 进程，请先停止：$processes"
   fi
   available="$(awk '/MemAvailable:/{print int($2/1048576)}' /proc/meminfo)"
@@ -146,6 +164,11 @@ serve_run() {
   fi
   export GDEC_PARALLEL="$PARALLEL"
   export GDEC_API_MAX_IMAGES="$MAX_IMAGES"
+  # Optional R19 policy keys, shared with the Windows launchers.
+  local key
+  for key in SPEC_PRECISION SPEC_SERIAL_ORDER_MR V2_MOE V2_NATIVE_HT V2_DENSE_BACKEND V2_EXPERT_BACKEND V2_HT_ORDERED; do
+    [[ -z "${!key:-}" ]] || export "GDEC_$key=${!key}"
+  done
   export GDEC_ROPE_FACTOR="$ROPE_FACTOR"
   export GDEC_ROPE_ORIGINAL_CTX="$ROPE_ORIGINAL_CTX"
   export GDEC_ROPE_BETA_FAST="$ROPE_BETA_FAST"
@@ -156,7 +179,7 @@ serve_run() {
   if (( MTP_GAMMA > 0 )); then export GDEC_SPEC_GAMMA="$MTP_GAMMA"; fi
   local engine_connect_host="$ENGINE_HOST"
   if [[ "$engine_connect_host" == 0.0.0.0 ]]; then engine_connect_host=127.0.0.1; fi
-  local engine=("$ROOT/build/gdec" "${MODEL_ARGS[@]}" --serve --host "$ENGINE_HOST" --port "$ENGINE_PORT" --maxctx "$MAX_CONTEXT")
+  local engine=("$ENGINE_EXE" "${MODEL_ARGS[@]}" --serve --host "$ENGINE_HOST" --port "$ENGINE_PORT" --maxctx "$MAX_CONTEXT")
   [[ -z "$VISION" ]] || engine+=(--vision-tower "$VISION")
 
   echo "项目：$ROOT"
@@ -184,7 +207,7 @@ serve_run() {
   exec 9>logs/.service.lock
   flock -n 9 || fail '本目录已有启动脚本在运行'
   exec 8>"${XDG_RUNTIME_DIR:-/run/user/$UID}/hgn-work.lock"
-  flock -n 8 || fail '另一个 gfx1151-engine 编译或启动任务正在运行'
+  flock -n 8 || fail '另一个 Qwenox 编译或启动任务正在运行'
   RUN_LOG_DIR="logs/$(date +%Y%m%d-%H%M%S)-$$"
   mkdir "$RUN_LOG_DIR"
   ENGINE_LOG="$RUN_LOG_DIR/engine.log"
@@ -212,7 +235,8 @@ serve_run() {
     sleep 1
   done
   kill -0 "$engine_pid" 2>/dev/null || fail '引擎已退出'
-  "$ROOT/build/gdec-api" --tokenizer "$TOKENIZER_DIR" \
+  export GDEC_API_KEY="${API_KEY-}"
+  TOKENIZER_DIR="$TOKENIZER_DIR" "$API_EXE" --tokenizer "$api_tokenizer" \
     --engine "$engine_connect_host:$ENGINE_PORT" --host "$API_HOST" \
     --port "$API_PORT" --context "$MAX_CONTEXT" >"$API_LOG" 2>&1 9>&- 8>&- &
   api_pid=$!

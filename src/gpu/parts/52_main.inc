@@ -12,11 +12,31 @@ static void gguf_base_setup(const std::string& base) {
 #else
   setenv("GDEC_GGUF", base.c_str(), 1);
   setenv("GDEC_GGUF_DENSE", "1", 1);
-  if (!getenv("GDEC_GGUF_MTP")) {
-    const size_t sl = base.find_last_of('/');
+#endif
+  // GDEC_GGUF_MTP=none|0: no MTP sidecar and no auto-detect (the Windows
+  // launcher uses this: an empty variable cannot be passed reliably there).
+  if (const char* m = getenv("GDEC_GGUF_MTP"); m && (!strcmp(m, "none") || !strcmp(m, "0"))) {
+#ifdef _WIN32
+    _putenv_s("GDEC_GGUF_MTP", "");  // CRT: an empty value removes the variable
+#else
+    unsetenv("GDEC_GGUF_MTP");
+#endif
+  } else if (!getenv("GDEC_GGUF_MTP")) {
+    // default: the single mtp-*.gguf next to the shards
+    const size_t sl = base.find_last_of("/\\");
     const std::string dir = sl == std::string::npos ? "." : base.substr(0, sl);
     std::string hit;
     int n = 0;
+#ifdef _WIN32
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA((dir + "\\mtp-*.gguf").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+      do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) hit = dir + "/" + fd.cFileName, n++;
+      } while (FindNextFileA(h, &fd));
+      FindClose(h);
+    }
+#else
     if (DIR* d = opendir(dir.c_str())) {
       while (dirent* e = readdir(d)) {
         const std::string nm = e->d_name;
@@ -24,11 +44,18 @@ static void gguf_base_setup(const std::string& base) {
       }
       closedir(d);
     }
-    if (n == 1) setenv("GDEC_GGUF_MTP", hit.c_str(), 1);
-    else fprintf(stderr, "gguf: %s MTP sidecar (mtp-*.gguf) in %s; set GDEC_GGUF_MTP\n",
-                 n ? "several" : "no", dir.c_str());
-  }
 #endif
+    if (n == 1) {
+#ifdef _WIN32
+      _putenv_s("GDEC_GGUF_MTP", hit.c_str());
+#else
+      setenv("GDEC_GGUF_MTP", hit.c_str(), 1);
+#endif
+    } else {
+      fprintf(stderr, "gguf: %s MTP sidecar (mtp-*.gguf) in %s; set GDEC_GGUF_MTP\n",
+              n ? "several" : "no", dir.c_str());
+    }
+  }
   fprintf(stderr, "gguf: pure GGUF start from %s (MTP %s)\n", base.c_str(),
           getenv("GDEC_GGUF_MTP") && *getenv("GDEC_GGUF_MTP") ? getenv("GDEC_GGUF_MTP") : "none");
 }
@@ -37,7 +64,6 @@ static void gguf_base_setup(const std::string& base) {
 static std::unique_ptr<Checkpoint> open_base(const std::string& base) {
   if (is_gguf_path(base)) return std::make_unique<Checkpoint>();
   auto ck = std::make_unique<Checkpoint>(base.c_str());
-  ple_uring_open(base.c_str());
   return ck;
 }
 
@@ -61,6 +87,7 @@ int main(int argc, char** argv) {
     return 1;
   }
 #endif
+  if (argc > 1 && qwen27::identifies(argv[1])) return qwen27::main(argc, argv);
   if (argc < 2) {
     fprintf(stderr,
             "usage: gdec <base.hgn> [overlay.hgn ...] --tokens 1,2,3 [--gen N] [--dump] "
@@ -111,7 +138,13 @@ int main(int argc, char** argv) {
   if (is_gguf_path(base)) gguf_base_setup(base);
   for (; argi < argc; argi++) {
     std::string a = argv[argi];
-    auto next = [&]() { return argv[++argi]; };
+    auto next = [&]() -> const char* {
+      if (argi + 1 >= argc) {
+        fprintf(stderr, "%s requires a value\n", a.c_str());
+        exit(2);
+      }
+      return argv[++argi];
+    };
     if (a == "--tokens") {
       char* s = strdup(next());
       for (char* p = strtok(s, ","); p; p = strtok(nullptr, ",")) tokens.push_back(atoi(p));
@@ -213,6 +246,24 @@ int main(int argc, char** argv) {
                     "attention_scale>=0\n");
     return 2;
   }
+  // vLLM-style consistency check: per-sequence context must stay within the
+  // position-encoding range. factor>1: hard limit factor x original_ctx;
+  // factor==1 beyond native: warn only (works, but unvalidated positions).
+  const double rope_cap =
+      g_cfg.rope.factor * g_cfg.rope.original_max_position_embeddings;
+  if (g_cfg.rope.factor > 1.0 && maxctx > rope_cap) {
+    fprintf(stderr, "maxctx %d exceeds YaRN range factor %.6g x original_ctx %d "
+                    "= %.0f; lower --maxctx or raise --rope-factor\n",
+            maxctx, g_cfg.rope.factor, g_cfg.rope.original_max_position_embeddings,
+            rope_cap);
+    return 2;
+  }
+  if (g_cfg.rope.factor == 1.0 &&
+      maxctx > g_cfg.rope.original_max_position_embeddings)
+    fprintf(stderr, "warning: maxctx %d exceeds native context %d without YaRN; "
+                    "positions beyond it are unvalidated (set --rope-factor to "
+                    "extend)\n",
+            maxctx, g_cfg.rope.original_max_position_embeddings);
   if (g_cfg.rope.factor > 1.0)
     fprintf(stderr, "RoPE: YaRN factor=%.6g original_ctx=%d beta_fast=%.6g "
                     "beta_slow=%.6g attention_scale=%.6g\n",
@@ -281,8 +332,14 @@ int main(int argc, char** argv) {
     vt.lt_ws = vws_bytes;
     auto t0 = std::chrono::steady_clock::now();
     vt.load(vision_tower.c_str());
-    int M = vt.forward((const float*)patches.data.data(), P, g[1], g[2],
-                       vision_test.c_str());
+    int M = -1;
+    try {
+      M = vt.forward((const float*)patches.data.data(), P, g[1], g[2],
+                     vision_test.c_str());
+    } catch (const std::exception& e) {
+      fprintf(stderr, "vision-test: %s\n", e.what());
+      return 1;
+    }
     CK(hipStreamSynchronize(g_str));
     double ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t0)
@@ -356,6 +413,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "loaded %zu tensors (base+%zu overlay)\n", ckpt.tensor_count(),
             overlays.size());
     gguf_dense_apply(ckpt);
+    ckpt.validate_v2();
     g_cfg.vocab = (int)ckpt.at("lm_head.weight").dims[0];
     memstats_capture_hip_baseline();
     // D1a：并发 serve 用更小的 prefill 分段，缩短 D1b 层间让出的最长停顿。
@@ -375,6 +433,7 @@ int main(int argc, char** argv) {
     }
     devarena_init(ckpt, maxctx);
     load_arena(ckpt);
+    load_v2_weights(ckpt);
     v2_init(ckpt);
     GpuModel m(ckpt, maxctx);
     m.setup_draft_lmhead(g_lmhead_base_ok ? &g_lmhead_base : nullptr);
@@ -433,6 +492,7 @@ int main(int argc, char** argv) {
   fprintf(stderr, "loaded %zu tensors (base+%zu overlay)\n", ckpt.tensor_count(),
           overlays.size());
   gguf_dense_apply(ckpt);
+  ckpt.validate_v2();
   g_cfg.vocab = (int)ckpt.at("lm_head.weight").dims[0];
   if (ppl) {
     for (size_t i = 0; i < tokens.size(); i++) {
@@ -446,6 +506,7 @@ int main(int argc, char** argv) {
   memstats_capture_hip_baseline();
   devarena_init(ckpt, maxctx);
   load_arena(ckpt);
+  load_v2_weights(ckpt);
   v2_init(ckpt);
 
   GpuModel m(ckpt, maxctx);

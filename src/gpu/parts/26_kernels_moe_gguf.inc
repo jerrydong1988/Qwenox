@@ -6,15 +6,17 @@
 // k_moe_tiles, outputs indexed by slot.
 //
 // Weights stay in their raw llama.cpp block formats (Q4_K / Q5_K for
-// gate+up, Q5_1 / Q8_0 for down; the MTP sidecar has Q8_0 gate+up too). Each stage (two 32-element K blocks) stages
+// gate+up, Q5_0 / Q5_1 / Q8_0 for down; the MTP sidecar has Q8_0 gate+up too).
+// Each stage (two 32-element K blocks) stages
 // the packed codes plus one (scale, bias) half2 per (row, K block) in LDS;
 // each wave then decodes only its own 16 rows to F16 right after the LDS read:
 //
 //   code -> half via v_perm into the mantissa of 1024.0 (0x6400 | q == 1024+q
-//   exactly for q < 32), a packed subtract of 1024 (1152 for Q8_0, whose
+//   exactly for q < 32), a packed subtract of 1024 (1040 for Q5_0, 1152 for Q8_0, whose
 //   signed bytes are carried as q+128 by flipping the sign bit), then one
 //   packed FMA  w = q * scale + bias,
-//   (scale, bias) = (d*sc, -dmin*mn) for Q4_K/Q5_K, (d, m) for Q5_1, (d, 0) Q8_0.
+//   (scale, bias) = (d*sc, -dmin*mn) for Q4_K/Q5_K, (d, m) for Q5_1,
+//   (d, 0) for centered Q5_0 and Q8_0.
 //
 // The matrix core then accumulates the whole K extent in F32
 // (wmma_f32_16x16x16_f16). Activations are F16 rows.
@@ -27,9 +29,20 @@
 //   !kPair (down): F32 out[slot][m], grid = (m / 128, tiles).
 // Rows of a tile past its count read zero activations and are not written.
 
+#include <type_traits>
+
+#include "../../gguf_iq3s_grid.h"
+#include "../../gguf_iq3xxs_iq2s_grid.h"
+
 namespace moegg {
 
-constexpr int kQ4K = 12, kQ5K = 13, kQ51 = 7, kQ80 = 8;  // gguf::Type values
+constexpr int kQ4K = 12, kQ5K = 13, kQ50 = 6, kQ51 = 7, kQ80 = 8;  // gguf::Type values
+// IQ and Q2_0 formats use the GEMV kernels here for small P and the
+// GGUF LUT kernels in 27_kernels_gguf_lut.inc for WMMA.
+// Names differ from moelut::kIQ4NL/... (k_moe_lut uses both namespaces).
+constexpr int kIq4nl = 20, kIq3s = 21, kIq4xs = 23;
+constexpr int kIq3xxs = 18, kIq2s = 22;  // gate/up only (down k = 640 is not 256-aligned)
+constexpr int kQ20 = 42;  // GGML_TYPE_Q2_0: 18 B / 64, 2.25 bpw
 constexpr uint32_t kHalfMagic = 0x64646464U;              // 1024.0 high bytes
 
 typedef _Float16 v16h __attribute__((ext_vector_type(16)));
@@ -41,10 +54,17 @@ __device__ __forceinline__ v8f wmma(v16h a, v16h b, v8f c) {
 
 template <int T>
 __host__ __device__ constexpr size_t row_bytes(size_t k) {
-  return T == kQ4K ? (k / 256) * 144
-       : T == kQ5K ? (k / 256) * 176
-       : T == kQ51 ? (k / 32) * 24
-                   : (k / 32) * 34;
+  return T == kQ4K   ? (k / 256) * 144
+       : T == kQ5K   ? (k / 256) * 176
+       : T == kQ50   ? (k / 32) * 22
+       : T == kQ51   ? (k / 32) * 24
+       : T == kIq4nl ? (k / 32) * 18
+       : T == kIq4xs ? (k / 256) * 136
+       : T == kIq3s  ? (k / 256) * 110
+       : T == kIq3xxs ? (k / 256) * 98
+       : T == kIq2s  ? (k / 256) * 82
+       : T == kQ20  ? (k / 64) * 18
+                     : (k / 32) * 34;
 }
 
 __device__ __forceinline__ uint32_t header_byte(const uint4& h, uint32_t i) {
@@ -88,7 +108,7 @@ __launch_bounds__(256) __global__
   constexpr int BM = 128, BK = 2;
   static_assert(BN % 16 == 0 && BN <= 64, "BN must match the MoeTile size (<= 64)");
   constexpr int kTokTiles = BN / 16;
-  constexpr bool kQ5 = kType == kQ51;
+  constexpr bool kQ5 = kType == kQ50 || kType == kQ51;
   constexpr bool kQ5Kt = kType == kQ5K;
   constexpr bool kQ8 = kType == kQ80;
   static_assert(!kPair || kType == kQ4K || kType == kQ5K || kType == kQ80,
@@ -164,7 +184,13 @@ __launch_bounds__(256) __global__
   };
 
   const auto fetch_stage = [&](int kb0) {
-    if constexpr (kQ5) {
+    if constexpr (kType == kQ50) {
+      const uint8_t* blk = f_ptr + (kb0 + f_c) * 22;
+      f_dm = 0;  // half2 (d, 0)
+      __builtin_memcpy(&f_dm, blk, 2);
+      __builtin_memcpy(&f_high, blk + 2, 4);
+      __builtin_memcpy(&f_codes, blk + 6, 16);
+    } else if constexpr (kQ5) {
       const int kb = kb0 + f_c;
       const auto* words = reinterpret_cast<const uint2*>(f_ptr) + kb * 3;
       const uint2 w0 = words[0], w1 = words[1], w2 = words[2];
@@ -257,7 +283,8 @@ __launch_bounds__(256) __global__
 #pragma unroll
   for (int j = 0; j < kTokTiles; ++j) acc[j] = v8f{0, 0, 0, 0, 0, 0, 0, 0};
 
-  const __half2 magic = __floats2half2_rn(kQ8 ? -1152.0f : -1024.0f, kQ8 ? -1152.0f : -1024.0f);
+  constexpr float center = kQ8 ? -1152.0f : kType == kQ50 ? -1040.0f : -1024.0f;
+  const __half2 magic = __floats2half2_rn(center, center);
   const auto compute_stage = [&]() {
     const int row = wave_id * 16 + sub_lane;
     uint4 raw[BK];
@@ -437,7 +464,9 @@ static bool moe_gg_down(int type, const uint8_t* dn, const __half* hid, const Mo
                         hipStream_t st) {
   if (m % 128 || k % 64) return false;
   dim3 grid(m / 128, max_tiles);
-  if (type == moegg::kQ51)
+  if (type == moegg::kQ50)
+    k_moe_gg<moegg::kQ50, false><<<grid, 256, 0, st>>>(dn, nullptr, hid, nullptr, tiles, ntiles, pairs, nullptr, m, k);
+  else if (type == moegg::kQ51)
     k_moe_gg<moegg::kQ51, false><<<grid, 256, 0, st>>>(dn, nullptr, hid, nullptr, tiles, ntiles, pairs, nullptr, m, k);
   else if (type == moegg::kQ80)
     k_moe_gg<moegg::kQ80, false><<<grid, 256, 0, st>>>(dn, nullptr, hid, nullptr, tiles, ntiles, pairs, nullptr, m, k);
@@ -454,7 +483,7 @@ static bool moe_gg_down(int type, const uint8_t* dn, const __half* hid, const Mo
 // activations, no F16 rounding), one "unit" per lane step:
 //   Q4_K / Q5_K: 64 elements = sub-block pair j of a 256 super-block
 //                (low nibbles -> sub-block 2j, high nibbles -> 2j+1),
-//   Q5_1 / Q8_0: one 32-element block.
+//   Q5_0 / Q5_1 / Q8_0: one 32-element block.
 // gate/up: one wave per (token, slot, row m); lanes 0-15 walk the gate row,
 //   lanes 16-31 the up row; hid[tok*kpt+s][m] = up * silu(gate) (FP32).
 // down: LPR lanes per output row, all KPT expert partials kept in registers
@@ -480,7 +509,7 @@ __device__ __forceinline__ void scale_min_k4(int j, const uint32_t* q, float& s,
 
 template <int T>
 __host__ __device__ constexpr int unit_elems() {
-  return (T == kQ4K || T == kQ5K) ? 64 : 32;
+  return (T == kQ4K || T == kQ5K || T == kQ20) ? 64 : 32;
 }
 
 // One weight "unit" of a raw GGUF row, loaded once (load) and dotted with
@@ -614,6 +643,18 @@ template <> struct UnitW<kQ51> {
     return d * dq + mn * sx;
   }
 };
+template <> struct UnitW<kQ50> : UnitW<kQ51> {
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int u) {
+    const uint8_t* blk = row + (size_t)u * 22;
+    uint16_t dh;
+    __builtin_memcpy(&dh, blk, 2);
+    d = __half2float(__ushort_as_half(dh));
+    mn = -16.0f * d;
+    __builtin_memcpy(&qh, blk + 2, 4);
+    __builtin_memcpy(qw, blk + 6, 16);
+    off = u * 32;
+  }
+};
 template <> struct UnitW<kQ80> {  // 34-byte blocks are only 2-byte aligned
   float d;
   uint32_t w[8];
@@ -635,6 +676,263 @@ template <> struct UnitW<kQ80> {  // 34-byte blocks are only 2-byte aligned
             (float)(int8_t)((w[i] >> 16) & 0xFF) * xv.z + (float)(int8_t)(w[i] >> 24) * xv.w;
     }
     return d * dq;
+  }
+};
+
+// --- IQ formats: one unit = one 32-element (sub-)block --------------------
+// kvalues_iq4nl as int8 bytes, looked up in registers: 4 nibble indices per
+// word -> v_perm from the low (0-7) / high (8-15) table halves, bit 3 picks.
+__device__ __forceinline__ uint32_t iq4_lookup4(uint32_t idx) {  // idx bytes 0..15
+  constexpr uint32_t T0 = 0xBFAD9881U, T1 = 0xF6EADDCFU;  // -127 -104 -83 -65 | -49 -35 -22 -10
+  constexpr uint32_t T2 = 0x26190D01U, T3 = 0x71594535U;  //   1   13  25  38 |  53  69  89 113
+  const uint32_t sel = idx & 0x07070707U;
+  const uint32_t lo = __builtin_amdgcn_perm(T1, T0, sel), hi = __builtin_amdgcn_perm(T3, T2, sel);
+  const uint32_t m = ((idx >> 3) & 0x01010101U) * 0xFFU;
+  return (hi & m) | (lo & ~m);
+}
+// 16 code bytes (element j = low nibble of byte j, j+16 = high nibble) . x
+// Explicit fmaf chain + __fmul_rn scale in the callers: the plain and the
+// expert-dedup GEMVs must round identically (bit-exact contract), which
+// implicit fp-contraction does not guarantee across kernels.
+__device__ __forceinline__ float iq4_dot32(const uint32_t* q, const float* __restrict__ x0) {
+  float acc = 0.f;
+#pragma unroll
+  for (int i = 0; i < 4; i++) {
+    const uint32_t vl = iq4_lookup4(q[i] & 0x0F0F0F0FU), vh = iq4_lookup4((q[i] >> 4) & 0x0F0F0F0FU);
+    const float4 xl = *(const float4*)(x0 + 4 * i);
+    const float4 xh = *(const float4*)(x0 + 16 + 4 * i);
+    acc = fmaf((float)(int8_t)(vl & 0xFF), xl.x, acc);
+    acc = fmaf((float)(int8_t)((vl >> 8) & 0xFF), xl.y, acc);
+    acc = fmaf((float)(int8_t)((vl >> 16) & 0xFF), xl.z, acc);
+    acc = fmaf((float)(int8_t)(vl >> 24), xl.w, acc);
+    acc = fmaf((float)(int8_t)(vh & 0xFF), xh.x, acc);
+    acc = fmaf((float)(int8_t)((vh >> 8) & 0xFF), xh.y, acc);
+    acc = fmaf((float)(int8_t)((vh >> 16) & 0xFF), xh.z, acc);
+    acc = fmaf((float)(int8_t)(vh >> 24), xh.w, acc);
+  }
+  return acc;
+}
+// Q2_0: four 2-bit codes per byte, values {-1,0,1,2}. v_perm selects the
+// sign-extended byte from the 4-entry pool {0xFF, 0x00, 0x01, 0x02}.
+__device__ __forceinline__ uint32_t q2_0_levels4(uint32_t q8) {
+  const uint32_t sel = (q8 & 0x03U) | ((q8 & 0x0CU) << 6) | ((q8 & 0x30U) << 12) |
+                       ((q8 & 0xC0U) << 18);
+  return __builtin_amdgcn_perm(0x020100FFU, 0x020100FFU, sel);
+}
+// 16 code bytes (64 elements, element j = 2-bit field j%4 of byte j/4) . x.
+__device__ __forceinline__ float q2_0_dot64(const uint32_t* q, const float* __restrict__ x0) {
+  float acc = 0.f;
+#pragma unroll
+  for (int i = 0; i < 4; i++) {
+    const uint32_t l0 = q2_0_levels4(q[i]);
+    const uint32_t l1 = q2_0_levels4(q[i] >> 8);
+    const uint32_t l2 = q2_0_levels4(q[i] >> 16);
+    const uint32_t l3 = q2_0_levels4(q[i] >> 24);
+    const float4 xa = *(const float4*)(x0 + 16 * i + 0);
+    const float4 xb = *(const float4*)(x0 + 16 * i + 4);
+    const float4 xc = *(const float4*)(x0 + 16 * i + 8);
+    const float4 xd = *(const float4*)(x0 + 16 * i + 12);
+    acc = fmaf((float)(int8_t)(l0 & 0xFF), xa.x, acc);
+    acc = fmaf((float)(int8_t)((l0 >> 8) & 0xFF), xa.y, acc);
+    acc = fmaf((float)(int8_t)((l0 >> 16) & 0xFF), xa.z, acc);
+    acc = fmaf((float)(int8_t)(l0 >> 24), xa.w, acc);
+    acc = fmaf((float)(int8_t)(l1 & 0xFF), xb.x, acc);
+    acc = fmaf((float)(int8_t)((l1 >> 8) & 0xFF), xb.y, acc);
+    acc = fmaf((float)(int8_t)((l1 >> 16) & 0xFF), xb.z, acc);
+    acc = fmaf((float)(int8_t)(l1 >> 24), xb.w, acc);
+    acc = fmaf((float)(int8_t)(l2 & 0xFF), xc.x, acc);
+    acc = fmaf((float)(int8_t)((l2 >> 8) & 0xFF), xc.y, acc);
+    acc = fmaf((float)(int8_t)((l2 >> 16) & 0xFF), xc.z, acc);
+    acc = fmaf((float)(int8_t)(l2 >> 24), xc.w, acc);
+    acc = fmaf((float)(int8_t)(l3 & 0xFF), xd.x, acc);
+    acc = fmaf((float)(int8_t)((l3 >> 8) & 0xFF), xd.y, acc);
+    acc = fmaf((float)(int8_t)((l3 >> 16) & 0xFF), xd.z, acc);
+    acc = fmaf((float)(int8_t)(l3 >> 24), xd.w, acc);
+  }
+  return acc;
+}
+template <> struct UnitW<kQ20> {  // 18 B / 64, 2-byte aligned
+  float d;
+  uint32_t q[4];
+  int off;
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int u) {
+    const uint16_t* blk = (const uint16_t*)(row + (size_t)u * 18);
+    d = __half2float(__ushort_as_half(blk[0]));
+    q[0] = (uint32_t)blk[1] | ((uint32_t)blk[2] << 16);
+    q[1] = (uint32_t)blk[3] | ((uint32_t)blk[4] << 16);
+    q[2] = (uint32_t)blk[5] | ((uint32_t)blk[6] << 16);
+    q[3] = (uint32_t)blk[7] | ((uint32_t)blk[8] << 16);
+    off = u * 64;
+  }
+  __device__ __forceinline__ float dot(const float* __restrict__ x) const {
+    return __fmul_rn(d, q2_0_dot64(q, x + off));
+  }
+};
+template <> struct UnitW<kIq4nl> {  // 18 B blocks: 2-byte aligned
+  float d;
+  uint32_t q[4];
+  int off;
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int u) {
+    const uint16_t* blk = (const uint16_t*)(row + (size_t)u * 18);
+    d = __half2float(__ushort_as_half(blk[0]));
+#pragma unroll
+    for (int i = 0; i < 4; i++) q[i] = (uint32_t)blk[1 + 2 * i] | ((uint32_t)blk[2 + 2 * i] << 16);
+    off = u * 32;
+  }
+  __device__ __forceinline__ float dot(const float* __restrict__ x) const {
+    return __fmul_rn(d, iq4_dot32(q, x + off));
+  }
+};
+template <> struct UnitW<kIq4xs> {  // 136 B / 256: d, scales_h, scales_l[4], qs[128]
+  float dl;
+  uint32_t q[4];
+  int off;
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int u) {
+    const int sb = u >> 3, ib = u & 7;
+    const uint8_t* blk = row + (size_t)sb * 136;
+    const uint2 hdr = *(const uint2*)blk;
+    const int ls = (int)((hdr.y >> (8 * (ib >> 1) + 4 * (ib & 1))) & 0xFU) |
+                   (int)(((hdr.x >> (16 + 2 * ib)) & 3U) << 4);
+    dl = __half2float(__ushort_as_half((unsigned short)(hdr.x & 0xFFFF))) * (float)(ls - 32);
+    const uint2* qp = (const uint2*)(blk + 8 + 16 * ib);
+    const uint2 a = qp[0], b = qp[1];
+    q[0] = a.x; q[1] = a.y; q[2] = b.x; q[3] = b.y;
+    off = u * 32;
+  }
+  __device__ __forceinline__ float dot(const float* __restrict__ x) const {
+    return __fmul_rn(dl, iq4_dot32(q, x + off));
+  }
+};
+// IQ3_S codebook (llama.cpp iq3s_grid, MIT): divergent indices are plain
+// vector loads on AMD (L1-resident 2 KiB), not serialized like a CUDA
+// constant cache.
+__constant__ uint32_t c_iq3s_grid[512] = GGUF_IQ3S_GRID_INIT;
+__constant__ uint32_t c_iq3xxs_grid[256] = GGUF_IQ3XXS_GRID_INIT;
+__constant__ uint64_t c_iq2s_grid[1024] = GGUF_IQ2S_GRID_INIT;
+__constant__ uint8_t c_iq2xs_signs[128] = GGUF_KSIGNS_IQ2XS_INIT;
+template <> struct UnitW<kIq3s> {  // 110 B / 256: d, qs[64], qh[8], signs[32], scales[4]
+  float db;
+  uint32_t g[8];  // grid words, element order (g[2l] = 8l..8l+3, g[2l+1] = 8l+4..8l+7)
+  uint32_t sg;    // sign bits, element order (bit j = element j of the 32)
+  int off;
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int u) {
+    const int sb = u >> 3, ib = u & 7;
+    const uint8_t* blk = row + (size_t)sb * 110;  // 2-byte aligned
+    const uint16_t* b16 = (const uint16_t*)blk;
+    const float d = __half2float(__ushort_as_half(b16[0]));
+    const uint32_t sc = blk[106 + (ib >> 1)];
+    db = d * (float)(1 + 2 * ((sc >> (4 * (ib & 1))) & 0xF));
+    const uint32_t h = blk[66 + ib];
+    const uint16_t* qs = b16 + 1 + 4 * ib;
+    sg = (uint32_t)b16[37 + 2 * ib] | ((uint32_t)b16[38 + 2 * ib] << 16);
+#pragma unroll
+    for (int l = 0; l < 4; l++) {
+      const uint32_t q2 = qs[l];
+      g[2 * l] = c_iq3s_grid[(q2 & 0xFF) | ((h << (8 - 2 * l)) & 256)];
+      g[2 * l + 1] = c_iq3s_grid[(q2 >> 8) | ((h << (7 - 2 * l)) & 256)];
+    }
+    off = u * 32;
+  }
+  __device__ __forceinline__ float dot(const float* __restrict__ x) const {
+    const float* x0 = x + off;
+    float acc = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+      const float4 xv = *(const float4*)(x0 + 4 * i);
+      const float xs[4] = {xv.x, xv.y, xv.z, xv.w};
+#pragma unroll
+      for (int b = 0; b < 4; b++) {
+        const uint32_t xb = __float_as_uint(xs[b]) ^ (((sg >> (4 * i + b)) & 1U) << 31);
+        acc = fmaf((float)((g[i] >> (8 * b)) & 0xFFU), __uint_as_float(xb), acc);
+      }
+    }
+    return __fmul_rn(db, acc);
+  }
+};
+
+template <> struct UnitW<kIq3xxs> {  // 98 B / 256: d, qs[64], scales_and_signs[32]
+  float db;
+  uint32_t g[8];  // grid words, element order (g[2l] = 8l..8l+3, g[2l+1] = 8l+4..8l+7)
+  uint32_t sg;    // sign bits, element order (bit j = element j of the 32)
+  int off;
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int u) {
+    const int sb = u >> 3, ib = u & 7;
+    const uint8_t* blk = row + (size_t)sb * 98;  // 2-byte aligned
+    const uint16_t* b16 = (const uint16_t*)blk;
+    const float d = __half2float(__ushort_as_half(b16[0]));
+    const uint32_t q0 = (uint32_t)b16[1 + 4 * ib] | ((uint32_t)b16[2 + 4 * ib] << 16);
+    const uint32_t q1 = (uint32_t)b16[3 + 4 * ib] | ((uint32_t)b16[4 + 4 * ib] << 16);
+    const uint32_t aux = (uint32_t)b16[33 + 2 * ib] | ((uint32_t)b16[34 + 2 * ib] << 16);
+    db = d * (0.5f + (float)(aux >> 28)) * 0.5f;
+    g[0] = c_iq3xxs_grid[q0 & 0xFF];
+    g[1] = c_iq3xxs_grid[(q0 >> 8) & 0xFF];
+    g[2] = c_iq3xxs_grid[(q0 >> 16) & 0xFF];
+    g[3] = c_iq3xxs_grid[q0 >> 24];
+    g[4] = c_iq3xxs_grid[q1 & 0xFF];
+    g[5] = c_iq3xxs_grid[(q1 >> 8) & 0xFF];
+    g[6] = c_iq3xxs_grid[(q1 >> 16) & 0xFF];
+    g[7] = c_iq3xxs_grid[q1 >> 24];
+    sg = 0;
+#pragma unroll
+    for (int l = 0; l < 4; l++)
+      sg |= (uint32_t)c_iq2xs_signs[(aux >> (7 * l)) & 127] << (8 * l);
+    off = u * 32;
+  }
+  __device__ __forceinline__ float dot(const float* __restrict__ x) const {
+    const float* x0 = x + off;
+    float acc = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+      const float4 xv = *(const float4*)(x0 + 4 * i);
+      const float xs[4] = {xv.x, xv.y, xv.z, xv.w};
+#pragma unroll
+      for (int b = 0; b < 4; b++) {
+        const uint32_t xb = __float_as_uint(xs[b]) ^ (((sg >> (4 * i + b)) & 1U) << 31);
+        acc = fmaf((float)((g[i] >> (8 * b)) & 0xFFU), __uint_as_float(xb), acc);
+      }
+    }
+    return __fmul_rn(db, acc);
+  }
+};
+template <> struct UnitW<kIq2s> {  // 82 B / 256: d, qs[64], qh[8], scales[8]
+  float db0, db1;  // first / second 16 elements of the 32
+  uint32_t g[8];
+  uint32_t sg;
+  int off;
+  __device__ __forceinline__ void load(const uint8_t* __restrict__ row, int u) {
+    const int sb = u >> 3, ib = u & 7;
+    const uint8_t* blk = row + (size_t)sb * 82;  // 2-byte aligned
+    const uint16_t* b16 = (const uint16_t*)blk;
+    const float d = __half2float(__ushort_as_half(b16[0]));
+    const uint8_t qh = blk[66 + ib], sc = blk[74 + ib];
+    const uint32_t qs = (uint32_t)b16[1 + 2 * ib] | ((uint32_t)b16[2 + 2 * ib] << 16);
+    sg = (uint32_t)b16[17 + 2 * ib] | ((uint32_t)b16[18 + 2 * ib] << 16);
+    db0 = d * (0.5f + (float)(sc & 0xF)) * 0.25f;
+    db1 = d * (0.5f + (float)(sc >> 4)) * 0.25f;
+#pragma unroll
+    for (int l = 0; l < 4; l++) {
+      const uint64_t gg = c_iq2s_grid[((qs >> (8 * l)) & 0xFF) | ((qh << (8 - 2 * l)) & 0x300)];
+      g[2 * l] = (uint32_t)gg;
+      g[2 * l + 1] = (uint32_t)(gg >> 32);
+    }
+    off = u * 32;
+  }
+  __device__ __forceinline__ float dot(const float* __restrict__ x) const {
+    const float* x0 = x + off;
+    float acc0 = 0.f, acc1 = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+      const float4 xv = *(const float4*)(x0 + 4 * i);
+      const float xs[4] = {xv.x, xv.y, xv.z, xv.w};
+#pragma unroll
+      for (int b = 0; b < 4; b++) {
+        const uint32_t xb = __float_as_uint(xs[b]) ^ (((sg >> (4 * i + b)) & 1U) << 31);
+        const float v = (float)((g[i] >> (8 * b)) & 0xFFU);
+        if (i < 4) acc0 = fmaf(v, __uint_as_float(xb), acc0);
+        else acc1 = fmaf(v, __uint_as_float(xb), acc1);
+      }
+    }
+    return __fmul_rn(db0, acc0) + __fmul_rn(db1, acc1);
   }
 };
 
@@ -852,50 +1150,72 @@ __global__ void k_moe_gg_pairs_sum(const float* __restrict__ pairs, const float*
 #endif
 // Small-P GEMV path: x F32 [P][d] -> out F32 [P][d] (overwritten), hid =
 // F32 scratch [P*10][mid]. topk must be 10. false = unsupported types.
+namespace moegg {
+// gate/up and down types with GEMV instances (type checks by the caller)
+inline bool gemv_gu_ok(int t) {
+  return t == kQ4K || t == kQ5K || t == kQ80 || t == kIq4xs || t == kIq3s || t == kQ20 ||
+         t == kIq3xxs || t == kIq2s;
+}
+inline bool gemv_dn_ok(int t) { return t == kQ50 || t == kQ51 || t == kQ80 || t == kIq4nl || t == kQ20; }
+// f(std::integral_constant<int, T>) for the runtime type t (one of the gemv_*_ok sets)
+template <class F>
+inline void with_gu_type(int t, F&& f) {
+  switch (t) {
+    case kQ4K: f(std::integral_constant<int, kQ4K>{}); break;
+    case kQ5K: f(std::integral_constant<int, kQ5K>{}); break;
+    case kQ80: f(std::integral_constant<int, kQ80>{}); break;
+    case kIq4xs: f(std::integral_constant<int, kIq4xs>{}); break;
+    case kIq3xxs: f(std::integral_constant<int, kIq3xxs>{}); break;
+    case kIq2s: f(std::integral_constant<int, kIq2s>{}); break;
+    case kQ20: f(std::integral_constant<int, kQ20>{}); break;
+    default: f(std::integral_constant<int, kIq3s>{}); break;
+  }
+}
+template <class F>
+inline void with_dn_type(int t, F&& f) {
+  switch (t) {
+    case kQ50: f(std::integral_constant<int, kQ50>{}); break;
+    case kQ51: f(std::integral_constant<int, kQ51>{}); break;
+    case kQ80: f(std::integral_constant<int, kQ80>{}); break;
+    case kQ20: f(std::integral_constant<int, kQ20>{}); break;
+    default: f(std::integral_constant<int, kIq4nl>{}); break;
+  }
+}
+}  // namespace moegg
+
 static bool moe_gg_gemv(int tgu, int tdn, const uint8_t* gate, const uint8_t* up,
                         const uint8_t* down, const float* x, const int* ids, const float* ws,
                         float* hid, float* out, int P, int d, int mid, int id_stride,
                         hipStream_t st, int* uq_meta = nullptr, float* uq_pairs = nullptr) {
   constexpr int KPT = 10;
-  if (d % 256 || mid % 32) return false;
+  if (d % 256 || mid % (tdn == moegg::kQ20 ? 64 : 32)) return false;
+  if (!moegg::gemv_gu_ok(tgu) || !moegg::gemv_dn_ok(tdn)) return false;
+  constexpr int LPR = MOE_GG_DN_LPR, RPW = 32 / LPR;
   if (uq_meta && uq_pairs && P >= 2 && P <= moegg::kUqMaxP) {
     // expert dedup (meta/pairs scratch: kUqInts ints, P*KPT*d floats)
-    if ((tgu != moegg::kQ4K && tgu != moegg::kQ5K && tgu != moegg::kQ80) ||
-        (tdn != moegg::kQ51 && tdn != moegg::kQ80))
-      return false;
     k_moe_gg_uniq<<<1, 128, 0, st>>>(ids, uq_meta, P, KPT, id_stride);
     const unsigned gb = (unsigned)(((size_t)P * KPT * mid + 7) / 8);
-    if (tgu == moegg::kQ4K)
-      k_moe_gg_gemv_gu_uq<moegg::kQ4K><<<gb, 256, 0, st>>>(gate, up, x, uq_meta, hid, mid, d, KPT);
-    else if (tgu == moegg::kQ5K)
-      k_moe_gg_gemv_gu_uq<moegg::kQ5K><<<gb, 256, 0, st>>>(gate, up, x, uq_meta, hid, mid, d, KPT);
-    else
-      k_moe_gg_gemv_gu_uq<moegg::kQ80><<<gb, 256, 0, st>>>(gate, up, x, uq_meta, hid, mid, d, KPT);
-    constexpr int LPR = MOE_GG_DN_LPR, RPW = 32 / LPR;
+    moegg::with_gu_type(tgu, [&](auto tc_) {
+      constexpr int T = decltype(tc_)::value;
+      k_moe_gg_gemv_gu_uq<T><<<gb, 256, 0, st>>>(gate, up, x, uq_meta, hid, mid, d, KPT);
+    });
     const unsigned db = (unsigned)(((size_t)P * KPT * ((d + RPW - 1) / RPW) + 7) / 8);
-    if (tdn == moegg::kQ51)
-      k_moe_gg_gemv_dn_uq<moegg::kQ51, LPR><<<db, 256, 0, st>>>(down, hid, uq_meta, uq_pairs, d, mid);
-    else
-      k_moe_gg_gemv_dn_uq<moegg::kQ80, LPR><<<db, 256, 0, st>>>(down, hid, uq_meta, uq_pairs, d, mid);
+    moegg::with_dn_type(tdn, [&](auto tc_) {
+      constexpr int T = decltype(tc_)::value;
+      k_moe_gg_gemv_dn_uq<T, LPR><<<db, 256, 0, st>>>(down, hid, uq_meta, uq_pairs, d, mid);
+    });
     k_moe_gg_pairs_sum<KPT><<<dim3((d + 255) / 256, P), 256, 0, st>>>(uq_pairs, ws, out, d, id_stride);
     return true;
   }
   const unsigned gu_blocks = (unsigned)(((size_t)P * KPT * mid + 7) / 8);
-  if (tgu == moegg::kQ4K)
-    k_moe_gg_gemv_gu<moegg::kQ4K><<<gu_blocks, 256, 0, st>>>(gate, up, x, ids, hid, mid, d, KPT, id_stride, P);
-  else if (tgu == moegg::kQ5K)
-    k_moe_gg_gemv_gu<moegg::kQ5K><<<gu_blocks, 256, 0, st>>>(gate, up, x, ids, hid, mid, d, KPT, id_stride, P);
-  else if (tgu == moegg::kQ80)
-    k_moe_gg_gemv_gu<moegg::kQ80><<<gu_blocks, 256, 0, st>>>(gate, up, x, ids, hid, mid, d, KPT, id_stride, P);
-  else
-    return false;
-  constexpr int LPR = MOE_GG_DN_LPR, RPW = 32 / LPR;
+  moegg::with_gu_type(tgu, [&](auto tc_) {
+      constexpr int T = decltype(tc_)::value;
+    k_moe_gg_gemv_gu<T><<<gu_blocks, 256, 0, st>>>(gate, up, x, ids, hid, mid, d, KPT, id_stride, P);
+  });
   const unsigned dn_blocks = (unsigned)(((size_t)P * ((d + RPW - 1) / RPW) + 7) / 8);
-  if (tdn == moegg::kQ51)
-    k_moe_gg_gemv_dn<moegg::kQ51, LPR, KPT><<<dn_blocks, 256, 0, st>>>(down, hid, ids, ws, out, d, mid, id_stride, P);
-  else if (tdn == moegg::kQ80)
-    k_moe_gg_gemv_dn<moegg::kQ80, LPR, KPT><<<dn_blocks, 256, 0, st>>>(down, hid, ids, ws, out, d, mid, id_stride, P);
-  else
-    return false;
+  moegg::with_dn_type(tdn, [&](auto tc_) {
+      constexpr int T = decltype(tc_)::value;
+    k_moe_gg_gemv_dn<T, LPR, KPT><<<dn_blocks, 256, 0, st>>>(down, hid, ids, ws, out, d, mid, id_stride, P);
+  });
   return true;
 }

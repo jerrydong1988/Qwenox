@@ -1,5 +1,10 @@
 # YaRN 512K 实机测试交接
 
+> Provenance: this document preserves upstream experiments through `c9c5aa6`.
+> It is not a new validation of this fork's Windows v2 arithmetic at 512K.
+> Local R19 coverage and limits: [integration report](docs/UPSTREAM_INTEGRATION_R19.md).
+
+
 目标：在 gfx1151 上验证分支 `codex/yarn-512k` 将原生 262144 上下文扩展到
 524288，并确认默认短文本路径不回归。
 

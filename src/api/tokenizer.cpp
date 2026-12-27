@@ -1,11 +1,16 @@
 #include "tokenizer.h"
 
+#include "gguf_kv.h"
 #include "unicode_tables.inc"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <utility>
 
 #include <nlohmann/json.hpp>
 
@@ -376,22 +381,142 @@ size_t match_pretoken(const std::vector<CP>& s, size_t i) {
     return i;  // unreachable for valid input; caller skips one codepoint
 }
 
+#ifdef QWENOX_QWEN4_API
+bool read_directory_template(const std::string& dir, std::string& text, std::string* err) {
+    const auto path = std::filesystem::u8path(dir) / "chat_template.jinja";
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        if (err) *err = "cannot open " + path.u8string();
+        return false;
+    }
+    // Match Jinja text-file loading on CRLF, LF and CR checkouts.
+    for (char ch; file.get(ch);) {
+        if (ch == '\r') {
+            if (file.peek() == '\n') file.get();
+            ch = '\n';
+        }
+        text.push_back(ch);
+    }
+    if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);
+    if (file.bad() || text.find_first_not_of(" \t\n") == std::string::npos) {
+        if (err) *err = "empty or unreadable chat template: " + path.u8string();
+        return false;
+    }
+    return true;
+}
+#endif
+
 }  // namespace
 
 namespace gdec {
 
+bool Tokenizer::load_preferred(const std::string& source, const std::string& fallback_dir,
+                               const std::string& bundled_dir, std::string* err) {
+    std::string ext = source.size() < 5 ? "" : source.substr(source.size() - 5);
+    for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (ext != ".gguf") {
+        Tokenizer candidate;
+        if (!candidate.load(source, err)) return false;
+#ifdef QWENOX_QWEN4_API
+        if (!read_directory_template(source, candidate.chat_template_, err)) return false;
+        fprintf(stderr, "qwenox: using tokenizer.json and chat_template.jinja from %s\n", source.c_str());
+#endif
+        *this = std::move(candidate);
+        return true;
+    }
+
+    std::string errors;
+    Tokenizer embedded;
+    if (embedded.load_gguf(source, &errors)) {
+        *this = std::move(embedded);
+        return true;
+    }
+    std::string last_dir;
+    for (const auto& dir : {fallback_dir, bundled_dir}) {
+        if (dir.empty() || dir == source || dir == last_dir) continue;
+        last_dir = dir;
+        std::string why;
+        Tokenizer candidate;
+        if (candidate.load(dir, &why)) {
+            fprintf(stderr, "GGUF tokenizer %s unavailable; using %s/tokenizer.json\n",
+                    source.c_str(), dir.c_str());
+            *this = std::move(candidate);
+            return true;
+        }
+        errors += "; " + why;
+    }
+    if (err) *err = errors;
+    return false;
+}
+
 bool Tokenizer::load(const std::string& dir, std::string* err) {
     init_alphabet();
-    std::ifstream f(dir + "/tokenizer.json");
+    std::ifstream f(std::filesystem::u8path(dir) / "tokenizer.json");
     if (!f) {
         if (err) *err = "cannot open " + dir + "/tokenizer.json";
         return false;
     }
     std::stringstream ss;
     ss << f.rdbuf();
+    return from_json_text(ss.str(), dir + "/tokenizer.json", err);
+}
+
+// GGUF 内嵌词表：tokenizer.ggml.{tokens,token_type,merges} 合成 tokenizer.json
+// 形态后走 from_json_text。token_type（llama.cpp 约定 1 normal / 2 unknown /
+// 3 control / 4 byte / 5 unused / 6 user-defined）：本模型词表里 byte 单字符是
+// type 1（已与 tokenizer.json 逐条对拍一致），type 3/4 恰是全部 added_tokens，
+// type 5 是 [PAD…] 填充位（tokenizer.json 不收，跳过）。缺 token_type 时全部按
+// normal 处理（特殊 token 退化为普通词表项，会告警）。
+bool Tokenizer::load_gguf(const std::string& path, std::string* err) {
+    init_alphabet();
+    std::unordered_map<std::string, gguf_kv::Value> kv;
+    if (!gguf_kv::load(path, &kv, err)) return false;
+    auto tok_it = kv.find("tokenizer.ggml.tokens");
+    auto tt_it = kv.find("tokenizer.ggml.token_type");
+    auto mg_it = kv.find("tokenizer.ggml.merges");
+    if (tok_it == kv.end() || tok_it->second.as.empty()) {
+        if (err) *err = path + ": no tokenizer.ggml.tokens in GGUF metadata";
+        return false;
+    }
+    if (mg_it == kv.end() || mg_it->second.as.empty()) {
+        if (err) *err = path + ": no tokenizer.ggml.merges in GGUF metadata";
+        return false;
+    }
+    const std::vector<std::string>& toks = tok_it->second.as;
+    const bool have_tt = tt_it != kv.end() && tt_it->second.ai.size() == toks.size();
+    if (!have_tt)
+        fprintf(stderr, "qwenox: WARNING: %s has no tokenizer.ggml.token_type; "
+                        "special tokens will not be recognized\n", path.c_str());
+    nlohmann::json j;
+    j["model"]["merges"] = mg_it->second.as;
+    auto& vocab = j["model"]["vocab"];
+    auto added = nlohmann::json::array();
+    for (size_t i = 0; i < toks.size(); ++i) {
+        const int64_t t = have_tt ? tt_it->second.ai[i] : 1;
+        if (t == 5) continue;  // unused/[PAD…] 占位
+        if (t == 3 || t == 4 || t == 6) {
+            added.push_back({{"content", toks[i]},
+                             {"id", static_cast<int64_t>(i)},
+                             {"special", true}});
+        } else {
+            vocab[toks[i]] = static_cast<int64_t>(i);
+        }
+    }
+    j["model"]["vocab"] = std::move(vocab);
+    j["added_tokens"] = std::move(added);
+#ifdef QWENOX_QWEN4_API
+    const auto tpl = kv.find("tokenizer.chat_template");
+    if (tpl != kv.end() && !tpl->second.is_array && tpl->second.type == 8)
+        chat_template_ = tpl->second.s;
+#endif
+    return from_json_text(j.dump(), path + " (GGUF metadata)", err);
+}
+
+bool Tokenizer::from_json_text(const std::string& text, const std::string& src,
+                               std::string* err) {
     nlohmann::json j;
     try {
-        j = nlohmann::json::parse(ss.str());
+        j = nlohmann::json::parse(text);
     } catch (const std::exception& e) {
         if (err) *err = std::string("json parse: ") + e.what();
         return false;
@@ -410,6 +535,7 @@ bool Tokenizer::load(const std::string& dir, std::string* err) {
             AddedToken at{t["content"].get<std::string>(), t["id"].get<int>(),
                           t.value("special", false)};
             added_.push_back(at);
+            if (!at.content.empty()) added_first_[(uint8_t)at.content[0]] = true;
             added_special_[at.id] = at.special;
             added_ids_[at.content] = at.id;
             max_id = std::max(max_id, at.id);
@@ -442,7 +568,7 @@ bool Tokenizer::load(const std::string& dir, std::string* err) {
             ++rank;
         }
     } catch (const std::exception& e) {
-        if (err) *err = std::string("tokenizer.json content: ") + e.what();
+        if (err) *err = src + " content: " + e.what();
         return false;
     }
 
@@ -507,16 +633,54 @@ void Tokenizer::bpe(const std::string& alphabet_str, std::vector<int>* out,
     *token_char_lens = std::move(lens);
 }
 
-std::vector<TokenSpan> Tokenizer::encode_with_offsets(const std::string& text,
-                                                      bool /*add_special_tokens*/) const {
+const Tokenizer::AddedToken* Tokenizer::match_added(
+    const std::string& text, size_t pos, const std::unordered_set<int>* exclude_added,
+    const std::vector<LiteralRange>* literal) const {
+    const size_t n = text.size();
+    if (pos >= n || !added_first_[(uint8_t)text[pos]]) return nullptr;
+    for (const AddedToken& at : added_) {  // sorted longest-first
+        const size_t end = pos + at.content.size();
+        if (end > n || text.compare(pos, at.content.size(), at.content) != 0 ||
+            (exclude_added && exclude_added->count(at.id)))
+            continue;
+        if (literal && !literal->empty()) {
+            // First range ending after pos; it overlaps [pos, end) iff it
+            // begins before end.
+            const auto r = std::upper_bound(
+                literal->begin(), literal->end(), pos,
+                [](size_t p, const LiteralRange& lr) { return p < lr.end; });
+            if (r != literal->end() && r->begin < end &&
+                !(r->keep_plain && !at.special && r->begin <= pos && end <= r->end))
+                continue;
+        }
+        return &at;
+    }
+    return nullptr;
+}
+
+std::vector<TokenSpan> Tokenizer::added_matches(
+    const std::string& text, const std::unordered_set<int>* exclude_added,
+    const std::vector<LiteralRange>* literal) const {
+    std::vector<TokenSpan> result;
+    for (size_t pos = 0; pos < text.size();) {
+        if (const AddedToken* at = match_added(text, pos, exclude_added, literal)) {
+            result.push_back({at->id, pos, pos + at->content.size()});
+            pos += at->content.size();
+        } else {
+            ++pos;
+        }
+    }
+    return result;
+}
+
+std::vector<TokenSpan> Tokenizer::encode_with_offsets(
+    const std::string& text, bool /*add_special_tokens*/,
+    const std::unordered_set<int>* exclude_added,
+    const std::vector<LiteralRange>* literal) const {
     std::vector<TokenSpan> result;
     const size_t n = text.size();
     auto match_added = [&](size_t pos) -> const AddedToken* {
-        for (const AddedToken& at : added_)  // sorted longest-first
-            if (pos + at.content.size() <= n &&
-                text.compare(pos, at.content.size(), at.content) == 0)
-                return &at;
-        return nullptr;
+        return this->match_added(text, pos, exclude_added, literal);
     };
 
     size_t pos = 0;
@@ -594,8 +758,10 @@ std::vector<TokenSpan> Tokenizer::encode_with_offsets(const std::string& text,
     return result;
 }
 
-std::vector<int> Tokenizer::encode(const std::string& text, bool add_special_tokens) const {
-    std::vector<TokenSpan> spans = encode_with_offsets(text, add_special_tokens);
+std::vector<int> Tokenizer::encode(const std::string& text, bool add_special_tokens,
+                                   const std::unordered_set<int>* exclude_added) const {
+    std::vector<TokenSpan> spans = encode_with_offsets(text, add_special_tokens,
+                                                       exclude_added);
     std::vector<int> ids;
     ids.reserve(spans.size());
     for (const TokenSpan& t : spans) ids.push_back(t.id);

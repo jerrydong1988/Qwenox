@@ -1,0 +1,135 @@
+{
+  "timestamp_utc": "2026-11-16T08:26:29.708900+00:00",
+  "source_commit": "9f869b8",
+  "build_commit": "8fb2c7a",
+  "backup": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\backups\\harness-key-20261116T082503Z",
+  "changes": {
+    "launcher_settings.exe": {
+      "source": "C:\\Users\\Jerry\\Projects\\qwenox-harness-key-20261116\\build\\harness-key-validation\\launcher_settings.exe",
+      "before": "d915849ff217098a373dbbc5e3663920d48a807d9eea49f96627e72d3a4e6836",
+      "after": "8f06586902164cfc5c38923d5eb81af7ddf6d64fa76ddd99d466c766bd0c86f7"
+    },
+    "build/qwenox-harness-sync.exe": {
+      "source": "C:\\Users\\Jerry\\Projects\\qwenox-harness-key-20261116\\build\\qwenox-harness-sync.exe",
+      "before": "dc2ce8dffd7afb035e61e6ed6cc7b69d2c152f7e3dd3fcd35058e49fb2c4d6ac",
+      "after": "d5fade198bbacacd04dc041eaa37002e7bac67f81db014ceced8eb69e477ae47"
+    }
+  },
+  "protected_files_verified": 272,
+  "initial_state": "idle",
+  "model": "qwen3.8-flash-next",
+  "api_key_set": true,
+  "live_verification": {
+    "source": "Observed launcher connection-verification result",
+    "model": "qwen3.8-flash-next",
+    "api_key_required": true,
+    "clients": [
+      {
+        "id": "deepseek",
+        "name": "DeepSeek Harness",
+        "models_http": 200,
+        "chat_http": 200
+      },
+      {
+        "id": "opencode",
+        "name": "OpenCode",
+        "models_http": 200,
+        "chat_http": 200
+      },
+      {
+        "id": "hermes",
+        "name": "Hermes",
+        "models_http": 200,
+        "chat_http": 200
+      },
+      {
+        "id": "zcode",
+        "name": "ZCode",
+        "models_http": 200,
+        "chat_http": 200
+      },
+      {
+        "id": "workbuddy",
+        "name": "WorkBuddy AI",
+        "models_http": 200,
+        "chat_http": 200
+      },
+      {
+        "id": "octop",
+        "name": "Octop",
+        "models_http": 200,
+        "chat_http": 200
+      },
+      {
+        "id": "copilot",
+        "name": "GitHub Copilot",
+        "models_http": 200,
+        "chat_http": 200
+      }
+    ],
+    "hermes_native": {
+      "credential_resolver": "Hermes installed runtime_provider.resolve_runtime_provider",
+      "credential_matches_saved_key": true,
+      "provider": "custom",
+      "api_mode": "chat_completions",
+      "local_sdk_generation": "PASS"
+    },
+    "final_service_state": "idle",
+    "no_long_context_test": true
+  },
+  "verified_utc": "2026-11-16T08:30:58.806391+00:00",
+  "client_backup": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\backups\\harness-sync-20261116T082701Z-840d6995",
+  "preservation": [
+    {
+      "client": "deepseek",
+      "changed_fields": [
+        "/2/config/providers/gfx1151-engine/headers/Authorization"
+      ],
+      "unrelated_provider_data_preserved": true
+    },
+    {
+      "client": "opencode",
+      "changed_fields": [
+        "/providers/gfx1151-engine/settings/apiKey"
+      ],
+      "unrelated_provider_data_preserved": true
+    },
+    {
+      "client": "hermes",
+      "changed_fields": [
+        "/providers/gfx1151-engine/api_key"
+      ],
+      "unrelated_provider_data_preserved": true
+    },
+    {
+      "client": "zcode",
+      "changed_fields": [
+        "/config/providerConfigRules/providerRules/1/config/access/apiKey"
+      ],
+      "unrelated_provider_data_preserved": true
+    },
+    {
+      "client": "workbuddy",
+      "changed_fields": [
+        "/1/apiKey",
+        "/3/apiKey",
+        "/4/apiKey"
+      ],
+      "unrelated_provider_data_preserved": true
+    },
+    {
+      "client": "octop",
+      "changed_fields": [
+        "/providers/4/api_key"
+      ],
+      "unrelated_provider_data_preserved": true
+    },
+    {
+      "client": "copilot",
+      "changed_fields": [
+        "Windows Credential Manager: Qwenox provider API key"
+      ],
+      "unrelated_provider_data_preserved": true
+    }
+  ]
+}

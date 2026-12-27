@@ -40,10 +40,12 @@ def main():
         (root / "build" / "hipblaslt" / "library").mkdir(parents=True)
         (root / "bin").mkdir()
         (root / "models" / "tokenizer").mkdir(parents=True)
-        for name in ("start_hgn.sh", "start_gguf.sh", "start_win.sh", "tools/serve_common.sh"):
+        for name in ("start_hgn.sh", "start_gguf.sh", "start_win.sh", "tools/serve_common.sh",
+                     "tools/service_processes.sh", "tools/bundled_runtime.sh"):
             (root / name).write_text((source / name).read_text(encoding="utf-8"),
                                      encoding="utf-8", newline="\n")
-        for name in ("gdec", "gdec-api", "gdec-win.exe", "gdec-api-win.exe"):
+        for name in ("gdec", "gdec-api", "gdec-win.exe", "gdec-api-win.exe",
+                     "qwenox-engine", "qwenox-api", "qwenox-engine-win.exe", "qwenox-win.exe"):
             (root / "build" / name).write_text("#!/usr/bin/env bash\nexit 0\n", newline="\n")
             (root / "build" / name).chmod(0o755)
         for name in ("qwen38-flash-next-w4b.hgn", "qwen38-flash-next-w4b.overlay.hgn",
@@ -53,7 +55,8 @@ def main():
         for shard in range(1, 5):
             (root / "models" / f"Qwen3.8-Flash-Next-UD-Q4_K_XL-{shard:05d}-of-00004.gguf").touch()
         (root / "models" / "tokenizer" / "tokenizer.json").write_text("{}")
-        for name, body in {"ss": "exit 0", "pgrep": "exit 1", "awk": "echo 2000",
+        for name, body in {"ss": "exit 0",
+                           "awk": 'if [[ "$1" == BEGIN* ]]; then exec /usr/bin/awk "$@"; fi\necho 2000',
                            "netstat": "exit 0", "flock": "exit 0", "systemctl": "exit 0",
                            "setsid": "exit 0"}.items():
             (root / "bin" / name).write_text("#!/usr/bin/env bash\n" + body + "\n", newline="\n")
@@ -87,11 +90,13 @@ def main():
             ("reject-hostname", "localhost", None, None, False),
         ]
         for case, configured, override, expected, valid in cases:
-            conf = original_conf
+            conf = original_conf + 'QWENOX_SEND_TIMEOUT="12"\nQWENOX_PLE_IO_TIMEOUT_MS="1500"\n'
             if configured is not None:
                 conf += 'ENGINE_HOST="${ENGINE_HOST:-' + configured + '}"\n'
             (root / "service.conf").write_text(conf, encoding="utf-8", newline="\n")
             case_env = dict(env)
+            for key in ("QWENOX_SEND_TIMEOUT", "QWENOX_PLE_IO_TIMEOUT_MS"):
+                case_env.pop(key, None)
             if override is not None:
                 case_env["ENGINE_HOST"] = override
             for name, command in commands:
@@ -102,12 +107,52 @@ def main():
                 output = result.stdout + result.stderr
                 if valid:
                     assert result.returncode == 0, f"{name} {case}: {output}"
+                    if name == "start_win.exe":
+                        assert "runtime QWENOX_SEND_TIMEOUT=12" in output, output
+                        assert "runtime QWENOX_PLE_IO_TIMEOUT_MS=1500" in output, output
                     assert f"engine {expected}:{engine_port}" in output, f"{name} {case}: {output}"
                     if name in ("start_hgn.sh", "start_gguf.sh"):
                         assert f"--host {expected}" in output, f"{name} {case}: {output}"
                 else:
                     assert result.returncode != 0 and "ENGINE_HOST" in output, f"{name} {case}: {output}"
                 print(f"PASS {name} {case}")
+        # Exercise the same YaRN range policy through all real entrypoints.
+        (root / "service.conf").write_text(original_conf, encoding="utf-8", newline="\n")
+        rope_cases = [
+            ("yarn-exact-cap", {"ROPE_FACTOR":"2", "ROPE_ORIGINAL_CTX":"1024", "MAX_CONTEXT":"2048"}, True),
+            ("yarn-over-cap", {"ROPE_FACTOR":"2", "ROPE_ORIGINAL_CTX":"1024", "MAX_CONTEXT":"2049"}, False),
+            ("native-over-cap-warning", {"ROPE_FACTOR":"1", "ROPE_ORIGINAL_CTX":"1024", "MAX_CONTEXT":"2048"}, True),
+            ("factor-too-small", {"ROPE_FACTOR":"0.5"}, False),
+            ("nonfinite-factor", {"ROPE_FACTOR":"nan"}, False),
+            ("nonfinite-scale", {"ROPE_ATTN_SCALE":"inf"}, False),
+            ("zero-original", {"ROPE_ORIGINAL_CTX":"0"}, False),
+            ("fractional-original", {"ROPE_ORIGINAL_CTX":"1024.5"}, False),
+            ("zero-beta", {"ROPE_BETA_SLOW":"0"}, False),
+            ("reversed-beta", {"ROPE_BETA_FAST":"1", "ROPE_BETA_SLOW":"32"}, False),
+        ]
+        for case, overrides, valid in rope_cases:
+            for name, command in commands:
+                case_env=dict(env, **overrides)
+                result=subprocess.run(command,cwd=root,env=case_env,capture_output=True,
+                    text=True,encoding="utf-8",errors="replace",timeout=15,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name=="nt" else 0)
+                output=result.stdout+result.stderr
+                assert (result.returncode==0)==valid, f"{name} {case}: {output}"
+                if case=="native-over-cap-warning":
+                    assert "警告" in output, f"{name} {case}: {output}"
+                print(f"PASS {name} {case}")
+        if args.launcher:
+            # Direct low-level settings must also be checked after conf/default
+            # application. An empty high-level key preserves the inherited one.
+            for value, valid in [("2",True),("nan",False),("0.5",False)]:
+                case_env=dict(env,ROPE_FACTOR="",GDEC_ROPE_FACTOR=value)
+                result=subprocess.run(commands[-1][1],cwd=root,env=case_env,capture_output=True,
+                    text=True,encoding="utf-8",errors="replace",timeout=15,
+                    creationflags=subprocess.CREATE_NO_WINDOW)
+                output=result.stdout+result.stderr
+                assert (result.returncode==0)==valid, output
+                if valid: assert "runtime GDEC_ROPE_FACTOR=2" in output, output
+                print(f"PASS native effective GDEC_ROPE_FACTOR={value}")
     print("RESULT PASS")
 
 

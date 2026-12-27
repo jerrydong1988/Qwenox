@@ -1,508 +1,307 @@
-// --- hgn v2 (halogen 0.15 "qwen38-flash-next-v2") native kernels ------------
-//
-// dtype 16 "ht"   dense 4-bit, hashed-trellis codes in the H128 rotated domain
-// dtype 23 "i4r"  routed experts, (nib - 8) * f16 scale per 128 cols, rotated
-// dtype 24 "q6g64" HC, 6-bit code * scale + bias per 64 cols, not rotated
-// dtype 2  f16 sidecars (.suh / .svh / experts .su), uploaded as f32 at load
-//
-// Rotated weights: W = diag(svh) . H . G . H . diag(suh) / 128 with H the
-// 128-block Sylvester Hadamard (natural order). Instead of rebuilding W the
-// rotation moves onto the activations:
-//   rot_in   x^ = H(suh . x) / sqrt(128)        (per 128 block of K)
-//   GEMV     z  = G . x^
-//   rot_out  y  = svh . H(z) / sqrt(128)       (per 128 block of O)
-// One wave32 owns one 128-vector: element i = j * 32 + lane (j = 0..3).
-// Format notes: HGN-V2.md (reverse-engineered, numpy-verified).
-
-namespace hv2 {
-
-constexpr float kRs128 = 0.0883883476483184405f;  // 1 / sqrt(128)
-
-// Unnormalized in-wave FWHT of 128 values (lo' = lo + hi, hi' = lo - hi).
-__device__ __forceinline__ void fwht128(float& v0, float& v1, float& v2, float& v3,
-                                        int lane) {
-#pragma unroll
-  for (int s = 1; s < 32; s <<= 1) {
-    const float p0 = __shfl_xor(v0, s, 32), p1 = __shfl_xor(v1, s, 32);
-    const float p2 = __shfl_xor(v2, s, 32), p3 = __shfl_xor(v3, s, 32);
-    const bool hi = (lane & s) != 0;
-    v0 = hi ? p0 - v0 : v0 + p0;
-    v1 = hi ? p1 - v1 : v1 + p1;
-    v2 = hi ? p2 - v2 : v2 + p2;
-    v3 = hi ? p3 - v3 : v3 + p3;
-  }
-  const float a = v0 + v1, b = v0 - v1, c = v2 + v3, d = v2 - v3;  // stride 32
-  v0 = a + c;  // stride 64
-  v2 = a - c;
-  v1 = b + d;
-  v3 = b - d;
+// Native v2 kernels. No requantization of the stored expert weights.
+namespace hgnv2gpu {
+__device__ float cb(uint16_t state) {
+  uint32_t x = uint32_t(state)*0x83dcd12du;
+  int s = (x&255)+((x>>8)&255)+((x>>16)&255)+(x>>24);
+  return __half2float(__float2half_rn(fmaf(float(1024+s), __half2float(__ushort_as_half(0x1eee)),
+                                        __half2float(__ushort_as_half(0xc931)))));
 }
-
-// ht code -> value: 16-bit trellis window, hash alphabet (no stored codebook).
-__device__ __forceinline__ float ht_val(uint32_t w16) {
-  const uint32_t t = w16 * 0x83dcd12du;
-  const uint32_t s = __builtin_amdgcn_sad_u8(t, 0u, 0u);  // byte sum
-  const float h = (float)(1024u + s);                      // f16(s + 0x6400) exactly
-  return __half2float(__float2half(fmaf(h, 1.732421875f / 256.f, -10.3828125f)));
+__device__ uint16_t bf(float v) {
+  uint32_t u=__float_as_uint(v); return uint16_t((u+0x7fff+((u>>16)&1))>>16);
 }
-// Two codes at once, bit-identical to ht_val: sad's accumulator adds the
-// 0x6400 exponent, h * c + d is exact in f32 (22 significant bits), so one
-// packed f16 fma rounds the same way as the f32 fma + f16 cast.
-__device__ __forceinline__ void ht_val2(uint32_t a0, uint32_t a1, float& v0, float& v1) {
-  const uint32_t s0 = __builtin_amdgcn_sad_u8(a0 * 0x83dcd12du, 0u, 0x6400u);
-  const uint32_t s1 = __builtin_amdgcn_sad_u8(a1 * 0x83dcd12du, 0u, 0x6400u);
-  const uint32_t hp = s0 | (s1 << 16);
-  const __half2 r = __hfma2(*(const __half2*)&hp,
-                            __half2half2(__float2half(1.732421875f / 256.f)),
-                            __half2half2(__float2half(-10.3828125f)));
-  v0 = __low2float(r);
-  v1 = __high2float(r);
+__global__ void q6_dense(const uint8_t* p, uint16_t* out, uint64_t n, int cols) {
+  uint64_t i=uint64_t(blockIdx.x)*blockDim.x+threadIdx.x;
+  if(i>=n)return;
+  int c=i%cols; const uint8_t* row=p+(i/cols)*((cols*13/16+15)&~15);
+  int q=((row[c/2]>>((c%2)*4))&15)|(((row[cols/2+c/4]>>((c%4)*2))&3)<<4);
+  const __half* sm=(const __half*)(row+cols*3/4+(c/64)*4);
+  out[i]=bf(q*__half2float(sm[0])+__half2float(sm[1]));
 }
-
-__device__ __forceinline__ float ldx(const float* x, size_t i) { return x[i]; }
-__device__ __forceinline__ float ldx(const uint16_t* x, size_t i) {
-  return __uint_as_float((uint32_t)x[i] << 16);
-}
-// 8 consecutive activations (16 B aligned for f32 pairs / bf16 octets).
-__device__ __forceinline__ void ldx8(const float* x, float* o) {
-  const float4 a = *(const float4*)x, b = *(const float4*)(x + 4);
-  o[0] = a.x; o[1] = a.y; o[2] = a.z; o[3] = a.w;
-  o[4] = b.x; o[5] = b.y; o[6] = b.z; o[7] = b.w;
-}
-__device__ __forceinline__ void ldx8(const uint16_t* x, float* o) {
-  const uint4 v = *(const uint4*)x;
-  const uint32_t w[4] = {v.x, v.y, v.z, v.w};
-#pragma unroll
-  for (int i = 0; i < 4; i++) {
-    o[2 * i] = __uint_as_float(w[i] << 16);
-    o[2 * i + 1] = __uint_as_float(w[i] & 0xffff0000u);
-  }
-}
-
-}  // namespace hv2
-
-// y[p*ys + i] = post[i] * H(pre . x[p*xs + ...]) / sqrt128 per 128 block;
-// pre / post optional (nullptr = 1). P rows x n (n % 128 == 0). One wave per
-// (row, block); in place is fine (x == y with equal strides).
-template <typename TX, bool OUTH>
-__global__ __launch_bounds__(256) void k_v2_rot(const TX* __restrict__ x, uint64_t xs,
-                                                void* y, uint64_t ys,
-                                                const float* __restrict__ pre,
-                                                const float* __restrict__ post, int n,
-                                                int P) {
-  const int lane = threadIdx.x & 31;
-  const int gw = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-  const int nb = n >> 7;
-  if (gw >= P * nb) return;
-  const int p = gw / nb, b = gw - p * nb;
-  const TX* xr = x + (size_t)p * xs + b * 128;
-  float v[4];
-#pragma unroll
-  for (int j = 0; j < 4; j++) {
-    const int i = j * 32 + lane;
-    v[j] = hv2::ldx(xr, i) * (pre ? pre[b * 128 + i] : 1.f);
-  }
-  hv2::fwht128(v[0], v[1], v[2], v[3], lane);
-#pragma unroll
-  for (int j = 0; j < 4; j++) {
-    const int i = b * 128 + j * 32 + lane;
-    const float o = v[j] * hv2::kRs128 * (post ? post[i] : 1.f);
-    if constexpr (OUTH)
-      ((__half*)y)[(size_t)p * ys + i] = __float2half(o);
-    else
-      ((float*)y)[(size_t)p * ys + i] = o;
-  }
-}
-
-// i4r expert middle, one block per slot, 2*mid/128 waves:
-//   g|u = svh_gu . H(z) / sqrt128   (z = rotated gate_up output, 2*mid wide,
-//                                    f32 from the GEMVs or f16 from the LUT)
-//   h   = silu(g) * u
-//   out = H(suh_dn . h) / sqrt128   (rotated input of down_proj)
-// mid % 128 == 0, 2*mid <= 2048.
-template <typename TG, bool OUTH>
-__global__ __launch_bounds__(512) void k_i4r_mid(const TG* __restrict__ guv, uint64_t gs,
-                                                 void* out, uint64_t os,
-                                                 const float* __restrict__ svh_gu,
-                                                 const float* __restrict__ suh_dn, int mid) {
-  __shared__ float s[2048];
-  const int slot = blockIdx.x;
-  const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-  {
-    const TG* z = guv + (size_t)slot * gs + w * 128;
-    float v[4];
-#pragma unroll
-    for (int j = 0; j < 4; j++) v[j] = (float)z[j * 32 + lane];
-    hv2::fwht128(v[0], v[1], v[2], v[3], lane);
-#pragma unroll
-    for (int j = 0; j < 4; j++) {
-      const int i = w * 128 + j * 32 + lane;
-      s[i] = v[j] * hv2::kRs128 * svh_gu[i];
-    }
+// 128x128 output tile. Two normalized Walsh-Hadamard transforms in FP32.
+__global__ void ht_dense(const uint32_t* packed, const __half* su, const __half* sv,
+                         uint16_t* out, int cols) {
+  __shared__ float tile[128*128];
+  int r0=blockIdx.y*128,c0=blockIdx.x*128;
+  for(int i=threadIdx.x;i<16384;i+=blockDim.x){
+    int r=r0+i/128,c=c0+i%128;
+    uint64_t ti=((uint64_t(r/128)*(cols/16)+c/16)*8+(r%128)/16)*32;
+    int lane=r%16+(c%16/8)*16;
+    uint64_t pair=(uint64_t(packed[ti+(lane+31)%32])<<32)|packed[ti+lane];
+    tile[i]=cb(uint16_t(pair>>(28-4*(c%8))));
   }
   __syncthreads();
-  if (w >= (mid >> 7)) return;
-  float v[4];
-#pragma unroll
-  for (int j = 0; j < 4; j++) {
-    const int i = w * 128 + j * 32 + lane;
-    const float g = s[i], u = s[mid + i];
-    v[j] = g / (1.f + expf(-g)) * u * suh_dn[i];
-  }
-  hv2::fwht128(v[0], v[1], v[2], v[3], lane);
-#pragma unroll
-  for (int j = 0; j < 4; j++) {
-    const int i = w * 128 + j * 32 + lane;
-    const float o = v[j] * hv2::kRs128;
-    if constexpr (OUTH)
-      ((__half*)out)[(size_t)slot * os + i] = __float2half(o);
-    else
-      ((float*)out)[(size_t)slot * os + i] = o;
-  }
-}
-
-// i4r LUT prefill tail: k_moe_reduce_pw + rot_out (post = svh_dn) + optional
-// shared-expert add (k_axpy_sg) in one pass, one wave per (row t, 128 block).
-// Same slot order and expressions as the three separate kernels, so the result
-// is bit-identical to reduce -> k_v2_rot -> k_axpy_sg.
-// out[t][i] = svh[i] * H(sum_s pw[id_s] * pairs[id_s])[i] / sqrt128
-//             (+ sigmoid(sg[t]) * ey[t][i])
-template <int K>
-__global__ __launch_bounds__(256) void k_v2_reduce_rot(const float* __restrict__ pairs,
-                                                       const int* __restrict__ pairids,
-                                                       const float* __restrict__ pw,
-                                                       const float* __restrict__ svh,
-                                                       const float* __restrict__ ey,
-                                                       const float* __restrict__ sg,
-                                                       float* __restrict__ out, int P, int d) {
-  const int lane = threadIdx.x & 31;
-  const int gw = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-  const int nb = d >> 7;
-  if (gw >= P * nb) return;
-  const int t = gw / nb, b = gw - t * nb;
-  float v[4] = {0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-  for (int s = 0; s < K; s++) {
-    const int id = pairids[t * K + s];
-    const float w = pw[id];
-    const float* pr = pairs + (size_t)id * d + b * 128;
-#pragma unroll
-    for (int j = 0; j < 4; j++) v[j] += w * pr[j * 32 + lane];
-  }
-  hv2::fwht128(v[0], v[1], v[2], v[3], lane);
-  const float sgt = ey ? 1.f / (1.f + expf(-sg[t])) : 0.f;
-#pragma unroll
-  for (int j = 0; j < 4; j++) {
-    const int i = b * 128 + j * 32 + lane;
-    float o = v[j] * hv2::kRs128 * svh[i];
-    if (ey) o += sgt * ey[(size_t)t * d + i];
-    out[(size_t)t * d + i] = o;
-  }
-}
-
-// --- ht (dtype 16) multi-row GEMV with fused rot_in / rot_out ---------------
-// Code layout: 128x128 tiles, tile (ty, tx) = 8 granules of 1 KiB at
-// (ty*(K/128)*8 + tx*8 + g) * 1024; granule g = tile cols 16g..16g+15, its
-// 128 B block q = tile rows 16q..16q+15; in a block, u32 word L belongs to
-// row L%16 / column half L/16 and carries 8 values (window over words L, L-1).
-//
-// grid = (ceil(nrows/128), KS), block 256 = 8 waves; wave w decodes granule
-// w (tile cols 16w..16w+15, all 128 rows) of tile row ty over the block's
-// tile columns [kz*tpb, ...). A lane's 8 x values per P row are read from LDS
-// once per tile and reused by its 8 row blocks (rows-per-wave layout read x
-// from LDS once per 8 weights and ran 3-5x slower at P=4). The rotated x goes
-// through LDS tpc tiles at a time; codes of tile t+1 are loaded while tile t
-// is decoded. Wave partials are summed in a fixed order (deterministic).
-// KS > 1: partial z atomically summed in zs[p*O + row] (all zero on entry and
-// left zero), the last block of tile row ty (counter cnt[ty]) does rot_out.
-// LDS: max(P * tpc, 8 * P) * 128 f32. y[p*ys + row] for row < nrows.
-template <int P, typename TX>
-__global__ __launch_bounds__(256) void k_ht_gemv(const uint8_t* __restrict__ codes,
-                                                 const float* __restrict__ suh,
-                                                 const float* __restrict__ svh,
-                                                 const TX* __restrict__ x, uint64_t xs,
-                                                 float* __restrict__ y, uint64_t ys, int O,
-                                                 int K, int nrows, int tpb, int tpc,
-                                                 float* __restrict__ zs, int* __restrict__ cnt) {
-  extern __shared__ float hv2_lds[];
-  float* xh = hv2_lds;  // rotated x chunk; after the loop wave partials, then z
-  float* zl = hv2_lds;
-  __shared__ int s_last;
-  const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
-  const int ty = blockIdx.x, kz = blockIdx.y;
-  const int ntx = K >> 7;
-  const int tx0 = kz * tpb;
-  const int nt = min(ntx, tx0 + tpb) - tx0;
-
-  float acc[8][P];
-#pragma unroll
-  for (int q = 0; q < 8; q++)
-#pragma unroll
-    for (int p = 0; p < P; p++) acc[q][p] = 0.f;
-  const int h = lane >> 4;
-  const uint8_t* base = codes + ((size_t)ty * ntx + tx0) * 8192 + w * 1024 + lane * 4;
-  uint32_t nxt[8];
-#pragma unroll
-  for (int q = 0; q < 8; q++) nxt[q] = *(const uint32_t*)(base + q * 128);
-  for (int t = 0; t < nt; t++) {
-    const int tc = t % tpc;
-    if (tc == 0) {  // rotate the next chunk of x into LDS (t is block-uniform)
-      const int nc = min(tpc, nt - t);
-      if (t) __syncthreads();
-      for (int c = w; c < P * nc; c += 8) {
-        const int p = c / nc, u = c - p * nc;
-        const int col0 = (tx0 + t + u) * 128;
-        const TX* xr = x + (size_t)p * xs;
-        float v[4];
-#pragma unroll
-        for (int j = 0; j < 4; j++) {
-          const int i = col0 + j * 32 + lane;
-          v[j] = hv2::ldx(xr, i) * suh[i];
-        }
-        hv2::fwht128(v[0], v[1], v[2], v[3], lane);
-#pragma unroll
-        for (int j = 0; j < 4; j++) xh[(p * tpc + u) * 128 + j * 32 + lane] = v[j] * hv2::kRs128;
+  for(int dim=0;dim<2;dim++) {
+    for(int h=1;h<128;h*=2) {
+      for(int p=threadIdx.x;p<8192;p+=blockDim.x){
+        int a=(p/64)*128+(p%64/h)*2*h+p%h;
+        if(dim) a=(a%128)*128+a/128;
+        int b=a+h*(dim?128:1);float x=tile[a],y=tile[b];
+        tile[a]=x+y;tile[b]=x-y;
       }
       __syncthreads();
     }
-    uint32_t cw[8];
+  }
+  for(int i=threadIdx.x;i<16384;i+=blockDim.x){
+    int r=r0+i/128,c=c0+i%128;
+    out[uint64_t(r)*cols+c]=bf((tile[i]*(1.f/128))*__half2float(su[c])*__half2float(sv[r]));
+  }
+}
+// Forward: H*diag(sign)*x. Inverse: diag(sign)*H*x. In-place safe per block.
+__global__ void rotate(const float* x,float* y,const __half* sign,int cols,int rows,bool inverse){
+  __shared__ float s[128];int j=threadIdx.x, col=blockIdx.x*128+j;
+  uint64_t i=uint64_t(blockIdx.y)*cols+col;
+  s[j]=x[i]*(inverse?1.f:__half2float(sign[col]));__syncthreads();
+  for(int h=1;h<128;h*=2){float a=s[j],b=s[j^h];__syncthreads();s[j]=(j&h)?b-a:a+b;__syncthreads();}
+  y[i]=s[j]*0.08838834764831844f*(inverse?__half2float(sign[col]):1.f);
+}
+// One wave per output row; slot selects an expert, input may be per token or slot.
+__global__ void expert_mv(const uint8_t* q,const __half* scales,const float* x,float* y,
+                          const int* ids,int cols,int erows,int topk,int slots,bool per_slot){
+  int lane=threadIdx.x&31, row=blockIdx.x*(blockDim.x/32)+threadIdx.x/32;
+  int slot=blockIdx.y;if(row>=erows||slot>=slots)return;
+  int tok=slot/topk, rank=slot%topk, expert=ids[tok*16+rank];
+  uint64_t off=(uint64_t(expert)*erows+row)*cols;
+  const float* in=x+uint64_t(per_slot?slot:tok)*cols;float sum=0;
+  for(int c=lane;c<cols;c+=32){uint64_t i=off+c;int v=((q[i/2]>>((i%2)*4))&15)-8;
+    sum=fmaf(v*__half2float(scales[i/128]),in[c],sum);}
+  for(int h=16;h;h/=2)sum+=__shfl_down(sum,h,32);
+  if(lane==0)y[uint64_t(slot)*erows+row]=sum;
+}
+__global__ void reduce(const float* pairs,const float* weights,float* y,int cols,int topk){
+  int c=blockIdx.x*blockDim.x+threadIdx.x,t=blockIdx.y;if(c>=cols)return;
+  float sum=0;for(int k=0;k<topk;k++)sum=fmaf(pairs[(uint64_t(t)*topk+k)*cols+c],weights[t*16+k],sum);
+  y[uint64_t(t)*cols+c]=sum;
+}
+
+// Five Hadamard stages stay in wave registers; only the two cross-wave
+// stages touch LDS. The final barrier permits immediate reuse of scratch.
+__device__ __forceinline__ float had128(float v,float* s,int j){
+  for(int h=1;h<32;h*=2){float b=__shfl_xor(v,h,32);v=(j&h)?b-v:v+b;}
+  s[j]=v;__syncthreads();
+  float b=s[j^32];__syncthreads();v=(j&32)?b-v:v+b;
+  s[j]=v;__syncthreads();
+  b=s[j^64];__syncthreads();v=(j&64)?b-v:v+b;
+  return v*0.08838834764831844f;
+}
+// Split stores hi and a scaled low residual in two FP16 planes per row.
+// Packing once here avoids repeating conversion for every output-row tile.
+template<class Out, bool Split=false>
+__global__ void rotate_fast(const float* x,Out* y,const __half* sign,int cols,bool inverse){
+  __shared__ float s[128];const int j=threadIdx.x,c=blockIdx.x*128+j;
+  const uint64_t i=uint64_t(blockIdx.y)*cols+c;
+  float v=x[i]*(inverse?1.f:__half2float(sign[c]));
+  v=had128(v,s,j)*(inverse?__half2float(sign[c]):1.f);
+  if constexpr(Split){
+    __half* dst=(__half*)y+uint64_t(blockIdx.y)*cols*2;
+    __half hi=__float2half(v);dst[c]=hi;dst[cols+c]=__float2half((v-__half2float(hi))*256.f);
+  }else y[i]=Out(v);
+}
+// Independent R12 candidate. Include after exact production had128 definition.
+// Host contract: Dd % 128 == 0, K valid rank entries/token, 256 threads,
+// out is disjoint from pairs/pairids/pw/sign. No change to rank or Had order.
+template<int K>
+__launch_bounds__(256) __global__
+void r12_moe_reduce_inverse_had(const float* __restrict__ pairs,
+                               const int* __restrict__ pairids,
+                               const float* __restrict__ pw,
+                               const __half* __restrict__ sign,
+                               float* __restrict__ out,int P,int Dd) {
+  __shared__ int ids[K];
+  __shared__ float scratch[256];
+  const int tid=threadIdx.x;
+  const int t=blockIdx.y, d=tid+(int)blockIdx.x*blockDim.x;
+  if(t>=P)return; // CTA-uniform; padded half-CTA below still participates.
+  if(tid<K)ids[tid]=pairids[t*K+tid];
+  __syncthreads();
+  const bool live=d<Dd;
+  float sum=0.f;
+  if(live) {
 #pragma unroll
-    for (int q = 0; q < 8; q++) cw[q] = nxt[q];
-    if (t + 1 < nt) {
-      const uint8_t* tb = base + (size_t)(t + 1) * 8192;
+    for(int s=0;s<K;s++)sum+=pw[ids[s]]*pairs[(size_t)ids[s]*Dd+d];
+  }
+  // Exactly the inverse branch of rotate_fast<float,false>: the rank sum
+  // is already FP32. Both 128-thread groups execute every block barrier.
+  const int j=tid&127;
+  float v=sum*1.f;
+  v=hgnv2gpu::had128(v,scratch+(tid>>7)*128,j);
+  if(live)out[(size_t)t*Dd+d]=v*__half2float(sign[d]);
+}
+
+// Gate/up accumulators are still in the rotated basis. Invert both, apply
+// SiLU in the original basis, then rotate for down. The only F16 rounding
+// for Out=half is the down GEMM input; transforms and activation remain FP32.
+template<class Out, bool Split=false>
+__global__ void activate_rotate(const float* gu,Out* hid,const __half* gu_sv,
+                               const __half* dn_su,int mid){
+  __shared__ float s[128];const int j=threadIdx.x,c=blockIdx.x*128+j;
+  const uint64_t off=uint64_t(blockIdx.y)*2*mid+c;
+  float g=had128(gu[off],s,j)*__half2float(gu_sv[c]);
+  float u=had128(gu[off+mid],s,j)*__half2float(gu_sv[c+mid]);
+  float v=(g/(1.f+expf(-g)))*u*__half2float(dn_su[c]);
+  v=had128(v,s,j);
+  if constexpr(Split){
+    __half* dst=(__half*)hid+uint64_t(blockIdx.y)*mid*2;
+    __half hi=__float2half(v);dst[c]=hi;dst[mid+c]=__float2half((v-__half2float(hi))*256.f);
+  }else hid[uint64_t(blockIdx.y)*mid+c]=Out(v);
+}
+
+// Decode: one lane processes 32 adjacent weights, two rows share the input
+// vector. Packed loads replace repeated byte/scale fetches of expert_mv.
+// FP32 inputs and accumulation; no additional weight quantization.
+__global__ void expert_mv_fast(const uint8_t* __restrict__ q,const __half* __restrict__ scales,
+                               const float* __restrict__ x,float* __restrict__ y,
+                               const int* __restrict__ ids,int cols,int erows,int topk,int slots,bool per_slot){
+  const int lane=threadIdx.x&31;
+  const int r=2*(blockIdx.x*(blockDim.x/32)+threadIdx.x/32),slot=blockIdx.y;
+  if(r>=erows||slot>=slots)return;
+  const int tok=slot/topk,expert=ids[tok*16+slot%topk];
+  const uint64_t row=uint64_t(expert)*erows+r;
+  const uint8_t* qa=q+row*(cols/2);const uint8_t* qb=qa+cols/2;
+  const __half* sa=scales+row*(cols/128);const __half* sb=sa+cols/128;
+  const float* in=x+uint64_t(per_slot?slot:tok)*cols;
+  float sum0=0,sum1=0;
+  for(int g=lane;g<cols/32;g+=32){
+    const uint4 pa=*(const uint4*)(qa+g*16),pb=*(const uint4*)(qb+g*16);
+    const uint32_t wa[4]={pa.x,pa.y,pa.z,pa.w},wb[4]={pb.x,pb.y,pb.z,pb.w};
+    float a=0,b=0;
 #pragma unroll
-      for (int q = 0; q < 8; q++) nxt[q] = *(const uint32_t*)(tb + q * 128);
-    }
-    float xv[P][8];
-    const float* xt = xh + tc * 128 + w * 16 + h * 8;
+    for(int z=0;z<4;z++){
+      uint32_t u=wa[z],v=wb[z];
 #pragma unroll
-    for (int p = 0; p < P; p++) {
-      const float4 a = *(const float4*)(xt + p * tpc * 128);
-      const float4 b = *(const float4*)(xt + p * tpc * 128 + 4);
-      xv[p][0] = a.x; xv[p][1] = a.y; xv[p][2] = a.z; xv[p][3] = a.w;
-      xv[p][4] = b.x; xv[p][5] = b.y; xv[p][6] = b.z; xv[p][7] = b.w;
-    }
-#pragma unroll
-    for (int q = 0; q < 8; q++) {
-      const uint32_t cur = cw[q];
-      // word of lane - 1 (lane 0 <- 31): rotate within 16-lane rows (DPP
-      // row_ror:1), each row's first lane takes the other row's value
-      const uint32_t rr = (uint32_t)__builtin_amdgcn_mov_dpp((int)cur, 0x121, 0xf, 0xf, false);
-      const uint32_t xx = (uint32_t)__builtin_amdgcn_permlanex16((int)rr, (int)rr, 0x76543210,
-                                                                 (int)0xfedcba98, false, false);
-      const uint32_t prev = (lane & 15) ? rr : xx;
-      float wv[8];
-#pragma unroll
-      for (int e = 0; e < 8; e += 2)
-        hv2::ht_val2(__builtin_amdgcn_alignbit(prev, cur, 28 - 4 * e) & 0xffffu,
-                     __builtin_amdgcn_alignbit(prev, cur, 24 - 4 * e) & 0xffffu, wv[e], wv[e + 1]);
-#pragma unroll
-      for (int p = 0; p < P; p++) {
-        float s = acc[q][p];
-#pragma unroll
-        for (int e = 0; e < 8; e++) s = fmaf(wv[e], xv[p][e], s);
-        acc[q][p] = s;
+      for(int j=0;j<8;j++){
+        float xv=in[g*32+z*8+j];a=fmaf(float(int(u&15)-8),xv,a);b=fmaf(float(int(v&15)-8),xv,b);u>>=4;v>>=4;
       }
     }
+    sum0=fmaf(a,__half2float(sa[g/4]),sum0);sum1=fmaf(b,__half2float(sb[g/4]),sum1);
   }
+  for(int h=16;h;h/=2){sum0+=__shfl_down(sum0,h,32);sum1+=__shfl_down(sum1,h,32);}
+  if(lane==0){y[uint64_t(slot)*erows+r]=sum0;y[uint64_t(slot)*erows+r+1]=sum1;}
+}
+
+// Native trellis GEMV: each wave owns 16 output rows; its two half waves
+// cover the two eight-column halves of an HT tile. Splitting K fills the
+// GPU for short matrices. Values are decoded to FP32 without a BF16 matrix.
+__global__ void ht_mv(const uint32_t* __restrict__ q,const float* __restrict__ x,
+                       float* __restrict__ parts,int rows,int cols,int split){
+  const int lane=threadIdx.x&31,group=threadIdx.x/32;
+  const int row=blockIdx.x*128+group*16+lane%16;
+  const int slice=blockIdx.y,half=lane/16;
+  float sum=0;
+  for(int kb=slice;kb<cols/16;kb+=split){
+    const uint64_t ti=((uint64_t(blockIdx.x)*(cols/16)+kb)*8+group)*32;
+    uint32_t word=q[ti+lane],prev=__shfl(word,(lane+31)%32,32);
+    const uint64_t pair=(uint64_t(prev)<<32)|word;
 #pragma unroll
-  for (int q = 0; q < 8; q++)
-#pragma unroll
-    for (int p = 0; p < P; p++) acc[q][p] += __shfl_xor(acc[q][p], 16, 32);
-  __syncthreads();  // x chunk dead, LDS becomes zw[w][p][128]
-  if (lane < 16)
-#pragma unroll
-    for (int q = 0; q < 8; q++)
-#pragma unroll
-      for (int p = 0; p < P; p++) hv2_lds[(w * P + p) * 128 + q * 16 + lane] = acc[q][p];
-  __syncthreads();
-  for (int i = tid; i < P * 128; i += 256) {
-    float s = hv2_lds[i];
-#pragma unroll
-    for (int v = 1; v < 8; v++) s += hv2_lds[v * P * 128 + i];
-    zl[i] = s;  // only thread i touches index i of wave 0's slice
+    for(int j=0;j<8;j++)sum=fmaf(cb(uint16_t(pair>>(28-4*j))),x[kb*16+half*8+j],sum);
   }
-  __syncthreads();
-  if (gridDim.y > 1) {
-    for (int i = tid; i < P * 128; i += 256)
-      atomicAdd(zs + (size_t)(i >> 7) * O + ty * 128 + (i & 127), zl[i]);
-    __threadfence();
-    __syncthreads();
-    if (tid == 0) s_last = atomicAdd(cnt + ty, 1) == (int)gridDim.y - 1;
-    __syncthreads();
-    if (!s_last) return;
-    __threadfence();
-    for (int i = tid; i < P * 128; i += 256)
-      zl[i] = atomicExch(zs + (size_t)(i >> 7) * O + ty * 128 + (i & 127), 0.f);
-    if (tid == 0) atomicExch(cnt + ty, 0);
-    __syncthreads();
-  }
-  if (w < P) {
-    float v[4];
+  sum+=__shfl_xor(sum,16,32);
+  if(lane<16)parts[(size_t)slice*rows+row]=sum;
+}
+__global__ void ht_mv_finish(const float* parts,float* y,const __half* sv,int rows,int split){
+  __shared__ float scratch[128];int j=threadIdx.x,r=blockIdx.x*128+j;float v=0;
+  parts+=(size_t)blockIdx.y*split*rows;y+=(size_t)blockIdx.y*rows;
+  for(int s=0;s<split;s++)v+=parts[(size_t)s*rows+r];
+  y[r]=had128(v,scratch,j)*__half2float(sv[r]);
+}
+__global__ void ht_rotate_input(const void* x,float* y,const __half* su,int cols,
+                                uint64_t stride,bool bf16){
+  __shared__ float scratch[128];int j=threadIdx.x,c=blockIdx.x*128+j;
+  uint64_t i=(uint64_t)blockIdx.y*stride+c;
+  float v=bf16?__uint_as_float(uint32_t(((const uint16_t*)x)[i])<<16):((const float*)x)[i];
+  y[(size_t)blockIdx.y*cols+c]=had128(v*__half2float(su[c]),scratch,j);
+}
+template<int BT>
+__global__ void ht_mv_multi(const uint32_t* q,const float* x,float* parts,
+                            int rows,int cols,int split,int P){
+  int lane=threadIdx.x&31,group=threadIdx.x/32;
+  int row=blockIdx.x*128+group*16+lane%16,slice=blockIdx.y,half=lane/16;
+  int first=blockIdx.z*BT,live=min(BT,P-first);float acc[BT]{};
+  for(int kb=slice;kb<cols/16;kb+=split){
+    uint64_t ti=((uint64_t(blockIdx.x)*(cols/16)+kb)*8+group)*32;
+    uint32_t word=q[ti+lane],prev=__shfl(word,(lane+31)%32,32);
+    uint64_t pair=(uint64_t(prev)<<32)|word;
 #pragma unroll
-    for (int j = 0; j < 4; j++) v[j] = zl[w * 128 + j * 32 + lane];
-    hv2::fwht128(v[0], v[1], v[2], v[3], lane);
+    for(int j=0;j<8;j++){
+      float w=cb(uint16_t(pair>>(28-4*j)));
 #pragma unroll
-    for (int j = 0; j < 4; j++) {
-      const int r = ty * 128 + j * 32 + lane;
-      if (r < nrows) y[(size_t)w * ys + r] = v[j] * hv2::kRs128 * svh[r];
+      for(int t=0;t<BT;t++)acc[t]=fmaf(w,x[(size_t)(first+min(t,live-1))*cols+kb*16+half*8+j],acc[t]);
     }
+  }
+#pragma unroll
+  for(int t=0;t<BT;t++){
+    acc[t]+=__shfl_xor(acc[t],16,32);
+    if(lane<16 && t<live)parts[((size_t)(first+t)*split+slice)*rows+row]=acc[t];
   }
 }
 
-// ht tile -> original-domain bf16 W[O][K] (prefill dequant into d_wbf16).
-// One block per tile; 64 KiB LDS tile, swizzled [r][c ^ (r & 31)].
-__global__ __launch_bounds__(256) void k_ht_deq_bf16(const uint8_t* __restrict__ codes,
-                                                     const float* __restrict__ suh,
-                                                     const float* __restrict__ svh,
-                                                     uint16_t* __restrict__ out, int K) {
-  __shared__ float t[128 * 128];
-  const int ntx = K >> 7;
-  const int tile = blockIdx.x, ty = tile / ntx, tx = tile - ty * ntx;
-  const uint8_t* tb = codes + (size_t)tile * 8192;
-  const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
-  const int prev_lane = (lane + 31) & 31;
-  for (int it = 0; it < 8; it++) {
-    const int blk = it * 8 + w, g = blk >> 3, q = blk & 7;
-    const uint32_t cur = *(const uint32_t*)(tb + g * 1024 + q * 128 + lane * 4);
-    const uint32_t prev = __shfl(cur, prev_lane, 32);
-    const int r = q * 16 + (lane & 15);
-    const int c0 = g * 16 + (lane >> 4) * 8;
+// FP32 batch fallback: each wave reuses one expert row for BT tokens while
+// retaining expert_mv's column order and reduction tree exactly.
+// Packed reads load four adjacent nibbles per lane, then redistribute them
+// to c=128*g+32*j+lane. Multiplication, FMA and reduction order are unchanged;
+// the 16-bit load is compressed integer storage, not an FP16 operand.
+template<int BT, bool Packed=false>
+__global__ void expert_batch_exact(const uint8_t* q,const __half* scales,
+    const float* x,float* y,const int* tokidx,const int* tiles,const int* ntiles,
+    int cols,int erows){
+  if((int)blockIdx.y>=*ntiles)return;
+  const int* tile=tiles+3*blockIdx.y;
+  int start=BT*blockIdx.z;if(start>=tile[2])return;
+  int lane=threadIdx.x&31,row=blockIdx.x*(blockDim.x/32)+threadIdx.x/32;
+  if(row>=erows)return;
+  const uint64_t off=(uint64_t(tile[0])*erows+row)*cols;
+  int slot=tile[1]+start,live=min(BT,tile[2]-start);
+  const float* in[BT];float acc[BT];
 #pragma unroll
-    for (int e = 0; e < 8; e++)
-      t[r * 128 + ((c0 + e) ^ (r & 31))] =
-          hv2::ht_val(__builtin_amdgcn_alignbit(prev, cur, 28 - 4 * e) & 0xffffu);
-  }
-  __syncthreads();
-  for (int cc = 0; cc < 16; cc++) {  // H along rows (left multiply)
-    const int c = w * 16 + cc;
-    float v[4];
+  for(int t=0;t<BT;t++){in[t]=x+(uint64_t)(tokidx?tokidx[slot+min(t,live-1)]:slot+min(t,live-1))*cols;acc[t]=0;}
+  if constexpr(Packed){
+    for(int g=0;g<cols/128;g++){
+      uint32_t packed=((const uint16_t*)(q+off/2))[g*32+lane];
+      float scale=__half2float(scales[off/128+g]);
 #pragma unroll
-    for (int j = 0; j < 4; j++) {
-      const int r = j * 32 + lane;
-      v[j] = t[r * 128 + (c ^ (r & 31))];
-    }
-    hv2::fwht128(v[0], v[1], v[2], v[3], lane);
+      for(int j=0;j<4;j++){
+        uint32_t bits=__shfl(packed,j*8+lane/4,32);
+        float w=float(int((bits>>(4*(lane%4)))&15)-8)*scale;
+        int c=g*128+j*32+lane;
 #pragma unroll
-    for (int j = 0; j < 4; j++) {
-      const int r = j * 32 + lane;
-      t[r * 128 + (c ^ (r & 31))] = v[j];
-    }
-  }
-  __syncthreads();
-  for (int rr = 0; rr < 16; rr++) {  // H along columns, scale, emit
-    const int r = w * 16 + rr;
-    float v[4];
-#pragma unroll
-    for (int j = 0; j < 4; j++) {
-      const int c = j * 32 + lane;
-      v[j] = t[r * 128 + (c ^ (r & 31))];
-    }
-    hv2::fwht128(v[0], v[1], v[2], v[3], lane);
-    const int R = ty * 128 + r;
-    const float sv = svh[R] * (1.f / 128.f);
-#pragma unroll
-    for (int j = 0; j < 4; j++) {
-      const int C = tx * 128 + j * 32 + lane;
-      out[(size_t)R * K + C] = f2bf(v[j] * sv * suh[C]);
-    }
-  }
-}
-
-// --- q6g64 (dtype 24) --------------------------------------------------------
-// Row r at r * st (st = align16(13 C / 16)): C/2 B low nibbles (even col =
-// low), C/4 B high-2-bit plane (byte k/4, bits 2(k%4)), C/64 x (f16 scale,
-// f16 bias). W = code * scale + bias.
-__host__ __device__ constexpr uint64_t q6g64_stride(uint64_t C) {
-  return ((13 * C / 16) + 15) & ~15ull;
-}
-
-// LPR lanes per row, groups strided by LPR; y[p*ys + r].
-template <int P, typename TX, int LPR>
-__global__ __launch_bounds__(256) void k_q6g64_gemv(const uint8_t* __restrict__ wq,
-                                                    const TX* __restrict__ x, uint64_t xs,
-                                                    float* __restrict__ y, uint64_t ys, int R,
-                                                    int C, int st) {
-  const int tid = threadIdx.x;
-  const int r = blockIdx.x * (256 / LPR) + tid / LPR;
-  const int li = tid % LPR;
-  if (r >= R) return;  // whole LPR groups exit together
-  const uint8_t* row = wq + (size_t)r * st;
-  const int ng = C >> 6;
-  float acc[P];
-#pragma unroll
-  for (int p = 0; p < P; p++) acc[p] = 0.f;
-  for (int g = li; g < ng; g += LPR) {
-    const uint4 l0 = *(const uint4*)(row + g * 32), l1 = *(const uint4*)(row + g * 32 + 16);
-    const uint4 hp = *(const uint4*)(row + C / 2 + g * 16);
-    const uint32_t sb = *(const uint32_t*)(row + 3 * C / 4 + g * 4);
-    const float sc = __half2float(__ushort_as_half((unsigned short)(sb & 0xffffu)));
-    const float bi = __half2float(__ushort_as_half((unsigned short)(sb >> 16)));
-    const uint32_t lw[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
-    const uint32_t hw[4] = {hp.x, hp.y, hp.z, hp.w};
-    float dx[P], sx[P];
-#pragma unroll
-    for (int p = 0; p < P; p++) dx[p] = sx[p] = 0.f;
-#pragma unroll
-    for (int i8 = 0; i8 < 8; i8++) {
-      float cf[8];
-#pragma unroll
-      for (int e = 0; e < 8; e++) {
-        const uint32_t lo = (lw[i8] >> (4 * e)) & 15u;
-        const uint32_t hi = (hw[i8 >> 1] >> (2 * ((i8 & 1) * 8 + e))) & 3u;
-        cf[e] = (float)(lo | (hi << 4));
-      }
-#pragma unroll
-      for (int p = 0; p < P; p++) {
-        float xv[8];
-        hv2::ldx8(x + (size_t)p * xs + g * 64 + i8 * 8, xv);
-#pragma unroll
-        for (int e = 0; e < 8; e++) {
-          dx[p] = fmaf(cf[e], xv[e], dx[p]);
-          sx[p] += xv[e];
-        }
+        for(int t=0;t<BT;t++)acc[t]=fmaf(w,in[t][c],acc[t]);
       }
     }
+  }else{
+#pragma unroll 4
+    for(int c=lane;c<cols;c+=32){
+      uint64_t i=off+c;float w=float(int((q[i/2]>>((i%2)*4))&15)-8)*__half2float(scales[i/128]);
 #pragma unroll
-    for (int p = 0; p < P; p++) acc[p] += sc * dx[p] + bi * sx[p];
-  }
-#pragma unroll
-  for (int p = 0; p < P; p++)
-#pragma unroll
-    for (int off = LPR / 2; off > 0; off >>= 1) acc[p] += __shfl_xor(acc[p], off, LPR);
-  if (li == 0)
-#pragma unroll
-    for (int p = 0; p < P; p++) y[(size_t)p * ys + r] = acc[p];
-}
-
-// One thread per 64-col group -> bf16 W[R][C].
-__global__ void k_q6g64_deq_bf16(const uint8_t* __restrict__ wq, uint16_t* __restrict__ out,
-                                 int R, int C, int st) {
-  const int ng = C >> 6;
-  const size_t gi = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (gi >= (size_t)R * ng) return;
-  const int r = (int)(gi / ng), g = (int)(gi % ng);
-  const uint8_t* row = wq + (size_t)r * st;
-  const uint4 l0 = *(const uint4*)(row + g * 32), l1 = *(const uint4*)(row + g * 32 + 16);
-  const uint4 hp = *(const uint4*)(row + C / 2 + g * 16);
-  const uint32_t sb = *(const uint32_t*)(row + 3 * C / 4 + g * 4);
-  const float sc = __half2float(__ushort_as_half((unsigned short)(sb & 0xffffu)));
-  const float bi = __half2float(__ushort_as_half((unsigned short)(sb >> 16)));
-  const uint32_t lw[8] = {l0.x, l0.y, l0.z, l0.w, l1.x, l1.y, l1.z, l1.w};
-  const uint32_t hw[4] = {hp.x, hp.y, hp.z, hp.w};
-  uint16_t* o = out + (size_t)r * C + g * 64;
-#pragma unroll
-  for (int i8 = 0; i8 < 8; i8++) {
-    uint32_t pk[4];
-#pragma unroll
-    for (int e = 0; e < 8; e += 2) {
-      uint32_t c0 = ((lw[i8] >> (4 * e)) & 15u) |
-                    (((hw[i8 >> 1] >> (2 * ((i8 & 1) * 8 + e))) & 3u) << 4);
-      uint32_t c1 = ((lw[i8] >> (4 * (e + 1))) & 15u) |
-                    (((hw[i8 >> 1] >> (2 * ((i8 & 1) * 8 + e + 1))) & 3u) << 4);
-      pk[e / 2] = (uint32_t)f2bf(fmaf((float)c0, sc, bi)) |
-                  ((uint32_t)f2bf(fmaf((float)c1, sc, bi)) << 16);
+      for(int t=0;t<BT;t++)acc[t]=fmaf(w,in[t][c],acc[t]);
     }
-    *(uint4*)(o + i8 * 8) = make_uint4(pk[0], pk[1], pk[2], pk[3]);
+  }
+#pragma unroll
+  for(int t=0;t<BT;t++){
+    for(int h=16;h;h/=2)acc[t]+=__shfl_down(acc[t],h,32);
+    if(lane==0 && t<live)y[uint64_t(slot+t)*erows+row]=acc[t];
   }
 }
+// Single/small-token counterpart with the same arithmetic as expert_mv.
+__global__ void expert_mv_exact_packed(const uint8_t* q,const __half* scales,
+    const float* x,float* y,const int* ids,int cols,int erows,int topk,int slots,bool per_slot){
+  int lane=threadIdx.x&31,row=blockIdx.x*(blockDim.x/32)+threadIdx.x/32;
+  int slot=blockIdx.y;if(row>=erows||slot>=slots)return;
+  int tok=slot/topk,expert=ids[tok*16+slot%topk];
+  uint64_t off=(uint64_t(expert)*erows+row)*cols;
+  const float* in=x+uint64_t(per_slot?slot:tok)*cols;float sum=0;
+  for(int g=0;g<cols/128;g++){
+    uint32_t packed=((const uint16_t*)(q+off/2))[g*32+lane];
+    float scale=__half2float(scales[off/128+g]);
+#pragma unroll
+    for(int j=0;j<4;j++){
+      uint32_t bits=__shfl(packed,j*8+lane/4,32);
+      float w=float(int((bits>>(4*(lane%4)))&15)-8)*scale;
+      sum=fmaf(w,in[g*128+j*32+lane],sum);
+    }
+  }
+  for(int h=16;h;h/=2)sum+=__shfl_down(sum,h,32);
+  if(lane==0)y[(size_t)slot*erows+row]=sum;
+}
+__global__ void original_pairids(const int* sorted_values,int* pairids,int count){
+  int p=blockIdx.x*blockDim.x+threadIdx.x;if(p<count)pairids[sorted_values[p]]=p;
+}
+} // namespace hgnv2gpu

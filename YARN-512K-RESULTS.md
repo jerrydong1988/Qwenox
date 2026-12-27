@@ -1,5 +1,10 @@
 # YaRN 512K 实机测试结果(2026-09-30)
 
+> Provenance: this document preserves upstream experiments through `c9c5aa6`.
+> It is not a new validation of this fork's Windows v2 arithmetic at 512K.
+> Local R19 coverage and limits: [integration report](docs/UPSTREAM_INTEGRATION_R19.md).
+
+
 机器:局域网 192.168.5.12(MarkPC),AMD Ryzen AI MAX+ 395 / Radeon 8060S
 (gfx1151,Strix Halo),122 GB 统一内存,ROCm HIP 7.14.60850 / clang 23。
 代码:`codex/yarn-512k` @ 78a41cc + 未提交 YaRN 工作区改动(12 个改动文件 +

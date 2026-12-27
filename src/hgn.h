@@ -21,6 +21,7 @@
 //   dtype 11 IQ4_NL rows (GGUF PLE n-gram table, a borrowed view of the mmap):
 //            per row cols/32 blocks of 18 B [fp16 d][16 B nibbles];
 //            w[32b+j] = d * kvalues_iq4nl[lo nibble of byte j], w[32b+16+j] = .. hi
+//   dtype 12 Q5_0 rows (GGUF PLE): five 22-byte blocks per 160-element row.
 #pragma once
 
 #include <cmath>
@@ -38,12 +39,23 @@
 #include <sys/stat.h>
 #include <unordered_map>
 #include <vector>
+#include <limits>
+#include <utility>
+#include "hgn_v2.h"
 
 #ifdef _WIN32
 #include "gpu/os_win32.h"
 #endif
 
 namespace hgn {
+
+inline constexpr uint32_t kPleIq4Nl = 11;
+inline constexpr uint32_t kPleQ5_0 = 12;
+
+// Flash keeps the n-gram table mapped and its u64 configuration on the host.
+inline bool flash_host_only_dtype(uint32_t dtype) {
+  return dtype == 4 || dtype == 10 || dtype == kPleIq4Nl || dtype == kPleQ5_0;
+}
 
 #pragma pack(push, 1)
 struct Header {
@@ -67,6 +79,7 @@ struct Tensor {
   uint64_t dims[4] = {0, 0, 0, 0};
   const uint8_t* data = nullptr;
   uint64_t data_size = 0;
+  uint32_t qparam = 0;  // upper 32 bits of Record.extra; lower bits are checksum
   uint64_t numel() const {
     uint64_t n = 1;
     for (uint32_t i = 0; i < ndims && i < 4; i++) n *= dims[i];
@@ -103,7 +116,14 @@ inline float fp8e4m3_to_f32(uint8_t v) {
 class Checkpoint {
 public:
   Checkpoint() = default;  // empty; filled via add_synthetic (pure GGUF)
-  explicit Checkpoint(const char* path) { map_file(path); }
+  explicit Checkpoint(const char* path) {
+    try { map_file(path); }
+    catch (...) { while (!maps_.empty()) unmap_last(); throw; }
+  }
+  // Explicit release for host-only inspectors. Inference callers retain the
+  // existing process-lifetime mapping contract unless they opt in to close().
+  // Any borrowed tensor pointers become invalid after this call.
+  void close() { while (!maps_.empty()) unmap_last(); }
   Checkpoint(const Checkpoint&) = delete;
   Checkpoint& operator=(const Checkpoint&) = delete;
 
@@ -164,6 +184,14 @@ public:
   // Dequant whole tensor to fp32. For big tensors prefer row-wise access.
   void dequant(const Tensor& t, float* out) const {
     uint64_t n = t.numel();
+    if (t.dtype == 16 || t.dtype == 23 || t.dtype == 24) {
+      const auto rot = rotation(t);
+      hgn_v2::dequant(t.dtype, t.qparam, t.data, n/t.dims[t.ndims-1], t.dims[t.ndims-1],
+                      t.data_size, rot.first ? rot.first->data : nullptr,
+                      rot.second ? rot.second->data : nullptr,
+                      t.dims[t.ndims-2], 0, n/t.dims[t.ndims-1], out);
+      return;
+    }
     switch (t.dtype) {
       case 0: {
         const uint16_t* p = (const uint16_t*)t.data;
@@ -172,6 +200,9 @@ public:
       }
       case 1:
         memcpy(out, t.data, n * 4);
+        break;
+      case 2:
+        for (uint64_t i = 0; i < n; i++) out[i] = fp16_to_f32(hgn_v2::u16(t.data+i*2));
         break;
       case 8: {
         if (n + n / 32 * 2 != t.data_size)
@@ -262,16 +293,51 @@ public:
 
   size_t tensor_count() const { return index_.size(); }
 
+  std::pair<const Tensor*, const Tensor*> rotation(const Tensor& t) const {
+    if (t.dtype == 24) return {nullptr, nullptr};
+    if (t.ndims < 2 || t.name.size() < 6 || t.name.substr(t.name.size()-6) != "weight")
+      throw std::runtime_error("HGN v2: invalid rotated tensor " + t.name);
+    std::string prefix = t.name.substr(0,t.name.size()-6), suname=prefix+"suh";
+    const std::string gu="gate_up_proj.";
+    if (t.dtype == 23 && prefix.size() >= gu.size() && prefix.substr(prefix.size()-gu.size()) == gu)
+      suname=prefix.substr(0,prefix.size()-gu.size())+"su";
+    const Tensor& su=at(suname); const Tensor& sv=at(prefix+"svh");
+    if (su.dtype!=2 || sv.dtype!=2 || su.numel()!=t.dims[t.ndims-1] ||
+        sv.numel()!=t.dims[t.ndims-2] || su.data_size!=su.numel()*2 || sv.data_size!=sv.numel()*2)
+      throw std::runtime_error("HGN v2: rotation shape/type mismatch on " + t.name);
+    return {&su,&sv};
+  }
+  void validate_v2() const {
+    bool v2=false;
+    for(const auto& kv:index_) {
+      const Tensor& t=kv.second;
+      if(t.dtype!=16 && t.dtype!=23 && t.dtype!=24) continue;
+      v2=true;
+      if(t.ndims<2 || (t.dtype==16 && t.ndims!=2) ||
+         (t.dtype==23 && (t.ndims!=3 || t.dims[1]%128)))
+        throw std::runtime_error("HGN v2: unsupported dimensions on "+t.name);
+      hgn_v2::validate(t.dtype,t.qparam,t.numel()/t.dims[t.ndims-1],t.dims[t.ndims-1],t.data_size);
+      rotation(t);
+    }
+    if(v2) {
+      const auto* table=find("layers.1.ple.ngram_embedding.weight");
+      if(!table) throw std::runtime_error("HGN v2 requires the separate ngram HGN as an additional model file");
+      if(table->dtype!=10 || table->ndims!=3 || table->dims[2]!=160 || table->data_size!=table->numel()+4)
+        throw std::runtime_error("HGN v2: invalid PLE sidecar geometry or encoding");
+    }
+  }
+
   struct Mapping {
     const uint8_t* base;
     size_t len;
-    void* os_handle = nullptr;  // Windows: 保持打开的句柄（OVERLAPPED|NO_BUFFERING，pload 直读用）
+    void* os_handle = nullptr;  // Windows: original buffered mapping handle
     std::string path;           // as given to the constructor / add_overlay
   };
   // mapping that holds p (tensor data pointer), or nullptr
   const Mapping* mapping_of(const uint8_t* p) const {
     for (const auto& m : maps_)
-      if (p >= m.base && p < m.base + m.len) return &m;
+      if (uintptr_t(p) >= uintptr_t(m.base) &&
+          uintptr_t(p) - uintptr_t(m.base) < m.len) return &m;
     return nullptr;
   }
   const std::vector<Mapping>& mappings() const { return maps_; }
@@ -297,47 +363,59 @@ private:
     // MapViewOfFile 等价 mmap：映射整个文件（64 位 VA，115 GiB 无压力），
     // 页按需从文件调入，不由 pagefile 支撑。os_map_ro 语义与
     // mmap(PROT_READ, MAP_PRIVATE) 一致（对只读场景逐字节相同）。
-    // 句柄保持打开并带 OVERLAPPED|NO_BUFFERING：pload 的 ReadFile 直读路径
-    // 用它绕过 page cache（映射 memcpy 缺页读在主机 RAM 紧张时退化严重）；
-    // NO_BUFFERING 只影响 ReadFile，不影响映射本身。
+    // A PLE-only sidecar needs the file cache. Arena uploads reopen only the
+    // file objects that actually supply device weights for unbuffered reads.
     HANDLE fh = CreateFileA(path, GENERIC_READ,
                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                            nullptr, OPEN_EXISTING,
-                            FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING, nullptr);
+                            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (fh == INVALID_HANDLE_VALUE)
       throw std::runtime_error(os_last_error((std::string("open ") + path).c_str()));
     LARGE_INTEGER sz;
-    if (!GetFileSizeEx(fh, &sz)) throw std::runtime_error("GetFileSizeEx");
+    if (!GetFileSizeEx(fh, &sz)) { CloseHandle(fh); throw std::runtime_error("GetFileSizeEx"); }
     size_t len = (size_t)sz.QuadPart;
     HANDLE mh =
         CreateFileMappingA(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
-    if (!mh) throw std::runtime_error("CreateFileMapping");
+    if (!mh) { CloseHandle(fh); throw std::runtime_error("CreateFileMapping"); }
     const uint8_t* p = (const uint8_t*)MapViewOfFile(mh, FILE_MAP_READ, 0, 0, len);
     CloseHandle(mh);
-    if (!p) throw std::runtime_error("MapViewOfFile");
+    if (!p) { CloseHandle(fh); throw std::runtime_error("MapViewOfFile"); }
     maps_.push_back({p, len, (void*)fh, path});
 #else
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) throw std::runtime_error(std::string("open ") + path + ": " + strerror(errno));
     struct stat st;
-    if (fstat(fd, &st) < 0) throw std::runtime_error("fstat");
+    if (fstat(fd, &st) < 0) { close(fd); throw std::runtime_error("fstat"); }
     size_t len = (size_t)st.st_size;
     const uint8_t* p =
         (const uint8_t*)mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (p == MAP_FAILED) throw std::runtime_error("mmap");
+    if (p == MAP_FAILED) { close(fd); throw std::runtime_error("mmap"); }
+    close(fd); // mmap retains the file; no descriptor is needed after mapping.
     // advise random? leave default; page cache shared with the running server
     maps_.push_back({p, len, nullptr, path});
 #endif
 
     Header h;
+    if (len < sizeof(h)) throw std::runtime_error("truncated HGN header");
     memcpy(&h, p, sizeof(h));
     if (memcmp(h.magic, "HGN1", 4) != 0) throw std::runtime_error("bad magic");
     if ((uint64_t)h.file_size != len) throw std::runtime_error("size mismatch");
+    if (h.records_offset > len || uint64_t(h.tensor_count)*sizeof(Record) > len-h.records_offset)
+      throw std::runtime_error("HGN record table outside file");
 
     std::vector<Tensor> ts(h.tensor_count);
     for (uint32_t i = 0; i < h.tensor_count; i++) {
       Record r;
       memcpy(&r, p + h.records_offset + (uint64_t)i * sizeof(Record), sizeof(r));
+      if (!r.ndims || r.ndims>4 || r.data_offset>len || r.data_size>len-r.data_offset)
+        throw std::runtime_error("HGN tensor outside file or invalid dimensions");
+      uint64_t elements=1;
+      for(uint32_t j=0;j<r.ndims;j++) {
+        if(!r.dims[j] || elements>std::numeric_limits<uint64_t>::max()/r.dims[j])
+          throw std::runtime_error("HGN tensor dimension overflow");
+        elements*=r.dims[j];
+      }
+      if(elements>std::numeric_limits<uint64_t>::max()/4)
+        throw std::runtime_error("HGN tensor byte size overflow");
       Tensor& t = ts[i];
       t.name.assign(r.name, strnlen(r.name, sizeof(r.name)));
       t.dtype = r.dtype;
@@ -345,6 +423,7 @@ private:
       for (int k = 0; k < 4; k++) t.dims[k] = r.dims[k];
       t.data = p + r.data_offset;
       t.data_size = r.data_size;
+      t.qparam = uint32_t(r.extra >> 32);
       if (is_overlay) {
         auto it = index_.find(t.name);
         if (it != index_.end() && is_v2_dtype(it->second.dtype)) {

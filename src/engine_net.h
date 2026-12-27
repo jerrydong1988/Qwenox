@@ -11,6 +11,7 @@
 #endif
 
 namespace engine_net {
+inline constexpr int kPrefillStallExit = 86;
 
 inline constexpr const char* kDefaultHost = "127.0.0.1";
 

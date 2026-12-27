@@ -1,6 +1,7 @@
 // Qwen image preprocessing derived from the public Apache-2.0 Transformers
 // Qwen2-VL processor. Pillow-compatible bicubic resize is implemented locally.
 #include "vision.h"
+#include "../vision_limits.h"
 
 #include <algorithm>
 #include <cmath>
@@ -8,12 +9,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <list>
 #include <mutex>
+#include <unordered_set>
+#include <webp/decode.h>
 
 #ifdef _WIN32
 // Windows 构建不链 libpng/libjpeg：改用 stb_image（public domain 单头文件，
-// 编译进 exe，零新增 DLL）解码 PNG/JPEG，保持产物自包含。WebP 无等价单头
-// 实现，decode_image 里对其明确报错。
+// 编译进 exe，零新增 DLL）解码 PNG/JPEG。WebP 使用静态 libwebpdecoder。
 #define STB_IMAGE_IMPLEMENTATION
 #define STBI_NO_STDIO
 #define STBI_ONLY_PNG
@@ -24,7 +27,6 @@
 
 #include <jpeglib.h>
 #include <png.h>
-#include <webp/decode.h>
 #endif
 
 namespace vision {
@@ -36,13 +38,15 @@ constexpr int kDefaultMaxImages = 8;
 // The engine's GEN protocol accepts at most this many VIMG frames per
 // request (kVimgMax in src/gpu/parts/51_host_cfg.inc); a larger API-side
 // cap only produces requests the engine always rejects.
-constexpr int kMaxImagesCap = 16;
+constexpr int kMaxImagesCap = gdec_vision_limits::kMaxImages;
 constexpr int kPatch = 16;
 constexpr int kMerge = 2;
 constexpr int kFactor = kPatch * kMerge;
 constexpr int kMinPixels = 256 * 256;
 constexpr int kMaxPixels = 2560 * 1440;
+constexpr int kMaxAspect = 200;
 constexpr int kImageToken = 248056;
+constexpr int kVideoToken = 248057;
 constexpr const char* kPadSpan =
     "<|vision_start|><|image_pad|><|vision_end|>";
 
@@ -138,12 +142,19 @@ bool decode_jpeg(const std::vector<uint8_t>& bytes, Image* out, std::string* err
     return true;
 }
 
+#endif
+
 bool decode_webp(const std::vector<uint8_t>& bytes, Image* out, std::string* error) {
-    int width = 0, height = 0;
-    if (!WebPGetInfo(bytes.data(), bytes.size(), &width, &height)) {
+    WebPBitstreamFeatures features{};
+    if (WebPGetFeatures(bytes.data(), bytes.size(), &features) != VP8_STATUS_OK) {
         *error = "invalid WebP image";
         return false;
     }
+    if (features.has_animation) {
+        *error = "animated WebP images are not supported; send a static image";
+        return false;
+    }
+    const int width = features.width, height = features.height;
     size_t size = 0;
     if (!checked_rgb_size(width, height, &size, error)) return false;
     out->width = width;
@@ -157,38 +168,56 @@ bool decode_webp(const std::vector<uint8_t>& bytes, Image* out, std::string* err
     return true;
 }
 
+#ifdef _WIN32
+// stb_image formats an unknown PNG chunk type as raw bytes read from the file
+// ("XXXX PNG chunk not known"), which need not be valid UTF-8. Error strings
+// are serialized into JSON responses, so escape anything outside printable
+// ASCII instead of passing decoder bytes through.
+std::string sanitize_failure_reason(const char* reason) {
+    if (reason == nullptr) return "unknown error";
+    static const char* kHex = "0123456789abcdef";
+    std::string out;
+    for (const char* p = reason; *p != '\0'; ++p) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if (c >= 0x20 && c <= 0x7e) {
+            out += static_cast<char>(c);
+        } else {
+            out += "\\x";
+            out += kHex[c >> 4];
+            out += kHex[c & 0xf];
+        }
+    }
+    return out;
+}
+#endif
+
 bool decode_image(const std::vector<uint8_t>& bytes, Image* out, std::string* error) {
+    if (bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0 &&
+        std::memcmp(bytes.data() + 8, "WEBP", 4) == 0)
+        return decode_webp(bytes, out, error);
+#ifndef _WIN32
     if (bytes.size() >= 8 && png_sig_cmp(bytes.data(), 0, 8) == 0)
         return decode_png(bytes, out, error);
     if (bytes.size() >= 2 && bytes[0] == 0xff && bytes[1] == 0xd8)
         return decode_jpeg(bytes, out, error);
-    if (bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0 &&
-        std::memcmp(bytes.data() + 8, "WEBP", 4) == 0)
-        return decode_webp(bytes, out, error);
     *error = "unsupported image format; expected PNG, JPEG, or WebP";
     return false;
-}
 #else
-bool decode_image(const std::vector<uint8_t>& bytes, Image* out, std::string* error) {
-    if (bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0 &&
-        std::memcmp(bytes.data() + 8, "WEBP", 4) == 0) {
-        *error = "WebP images are not supported in this Windows build; "
-                 "send PNG or JPEG instead";
+    int width = 0, height = 0;
+    if (!stbi_info_from_memory(bytes.data(), static_cast<int>(bytes.size()),
+                               &width, &height, nullptr)) {
+        *error = "invalid image; expected PNG, JPEG, or WebP";
         return false;
     }
-    int width = 0, height = 0;
+    size_t size = 0;
+    if (!checked_rgb_size(width, height, &size, error)) return false;
     unsigned char* pixels =
         stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()),
                               &width, &height, nullptr, 3);
     if (pixels == nullptr) {
         const char* reason = stbi_failure_reason();
         *error = std::string("failed to decode image (PNG/JPEG): ") +
-                 (reason ? reason : "unknown error");
-        return false;
-    }
-    size_t size = 0;
-    if (!checked_rgb_size(width, height, &size, error)) {
-        stbi_image_free(pixels);
+                 sanitize_failure_reason(reason);
         return false;
     }
     out->width = width;
@@ -196,8 +225,34 @@ bool decode_image(const std::vector<uint8_t>& bytes, Image* out, std::string* er
     out->rgb.assign(pixels, pixels + size);
     stbi_image_free(pixels);
     return true;
-}
 #endif
+}
+
+// Keep extreme-aspect content intact by padding only the short side. Ordinary
+// images take the original path, with no allocation or pixel changes.
+bool letterbox_aspect(Image* image, std::string* error) {
+    const int long_side = std::max(image->width, image->height);
+    const int short_side = std::min(image->width, image->height);
+    if (static_cast<double>(long_side) / short_side <= kMaxAspect) return true;
+    const int padded_short = long_side / kMaxAspect + (long_side % kMaxAspect != 0);
+    const int new_w = image->width < image->height ? padded_short : image->width;
+    const int new_h = image->width < image->height ? image->height : padded_short;
+    size_t bytes = 0;
+    if (!checked_rgb_size(new_w, new_h, &bytes, error)) return false;
+    std::vector<uint8_t> rgb(bytes, 127u);
+    const int offset_w = (new_w - image->width) / 2;
+    const int offset_h = (new_h - image->height) / 2;
+    for (int row = 0; row < image->height; ++row) {
+        std::memcpy(rgb.data() +
+                        (static_cast<size_t>(row + offset_h) * new_w + offset_w) * 3u,
+                    image->rgb.data() + static_cast<size_t>(row) * image->width * 3u,
+                    static_cast<size_t>(image->width) * 3u);
+    }
+    image->width = new_w;
+    image->height = new_h;
+    image->rgb = std::move(rgb);
+    return true;
+}
 
 int round_half_even(int value, int factor) {
     const int whole = value / factor;
@@ -210,8 +265,9 @@ int round_half_even(int value, int factor) {
 bool smart_resize(int height, int width, int* out_h, int* out_w, std::string* error) {
     const double ratio = static_cast<double>(std::max(height, width)) /
                          static_cast<double>(std::min(height, width));
-    if (ratio > 200.0) {
-        *error = "absolute image aspect ratio must be smaller than 200";
+    if (ratio > kMaxAspect) {
+        *error = "absolute image aspect ratio must be smaller than 200 (got " +
+                 std::to_string(width) + "x" + std::to_string(height) + ")";
         return false;
     }
     int h = std::max(kFactor, round_half_even(height, kFactor) * kFactor);
@@ -338,8 +394,13 @@ Image resize_bicubic(const Image& input, int out_w, int out_h) {
 }
 
 void patchify(const Image& image, Frame* frame) {
+#ifdef QWENOX_QWEN4_API
+    constexpr float mean[3] = {0.5f, 0.5f, 0.5f};
+    constexpr float stdev[3] = {0.5f, 0.5f, 0.5f};
+#else
     constexpr float mean[3] = {0.48145466f, 0.4578275f, 0.40821073f};
     constexpr float stdev[3] = {0.26862954f, 0.26130258f, 0.27577711f};
+#endif
     const int gh = image.height / kPatch;
     const int gw = image.width / kPatch;
     frame->grid = {1, gh, gw};
@@ -446,6 +507,15 @@ bool image_url_from_item(const json& item, std::string* url, bool* image,
 
 }  // namespace
 
+json capabilities() {
+    const int version = WebPGetDecoderVersion();
+    return {{"formats", json::array({"png", "jpeg", "webp"})},
+            {"animated_webp", false},
+            {"webp_decoder", "libwebp"},
+            {"webp_decoder_version", std::to_string(version >> 16) + "." +
+                std::to_string((version >> 8) & 255) + "." + std::to_string(version & 255)}};
+}
+
 // GDEC_API_MAX_IMAGES overrides the per-request image cap (default 8); values
 // above the engine's protocol cap clamp to it with a warning.
 int max_images() {
@@ -496,11 +566,140 @@ bool decode_image_url(const std::string& value, std::vector<uint8_t>* bytes,
     return true;
 }
 
-bool preprocess(const std::vector<uint8_t>& bytes, Frame* frame, std::string* error) {
+// Each maintained API has one fixed normalization, with its own process-local cache.
+namespace {
+
+struct ImgCacheKey {
+    uint64_t h1 = 0, h2 = 0;
+    size_t url_len = 0;
+    bool operator==(const ImgCacheKey& o) const {
+        return h1 == o.h1 && h2 == o.h2 && url_len == o.url_len;
+    }
+};
+
+ImgCacheKey make_img_cache_key(const std::string& url) {
+    ImgCacheKey k;
+    k.url_len = url.size();
+    uint64_t h1 = 14695981039346656037ULL;
+    const auto* p = reinterpret_cast<const uint8_t*>(url.data());
+    const size_t n = url.size();
+    for (size_t i = 0; i < n; ++i) {
+        h1 ^= p[i];
+        h1 *= 1099511628211ULL;
+    }
+    uint64_t h2 = 0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(n);
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        h2 ^= w;
+        h2 *= 0xbf58476d1ce4e5b9ULL;
+        h2 ^= h2 >> 31;
+    }
+    if (i < n) {
+        uint64_t tail = 0;
+        std::memcpy(&tail, p + i, n - i);
+        h2 ^= tail;
+        h2 *= 0x94d049bb133111ebULL;
+    }
+    h2 ^= h2 >> 30;
+    h2 *= 0xbf58476d1ce4e5b9ULL;
+    h2 ^= h2 >> 27;
+    h2 *= 0x94d049bb133111ebULL;
+    k.h1 = h1;
+    k.h2 = h2 ^ (h2 >> 31);
+    return k;
+}
+
+// Host-RAM LRU cache of decoded+resized+patchified frames in prepare_messages.
+// Cap: QWENOX_API_IMG_CACHE_MB (default 256 MiB, 0 = disabled).
+struct PreprocessCache {
+    struct Entry {
+        ImgCacheKey key;
+        Frame frame;
+    };
+    std::list<Entry> lru;
+    size_t total_bytes = 0;
+    size_t cap_bytes = [] {
+        const char* v = std::getenv("QWENOX_API_IMG_CACHE_MB");
+        const long mb = v ? std::max(0L, std::atol(v)) : 256L;
+        return static_cast<size_t>(mb) << 20;
+    }();
+    uint64_t hits = 0, misses = 0;
+
+    bool enabled() const { return cap_bytes > 0; }
+    static size_t frame_bytes(const Frame& f) { return f.patches.size() * sizeof(float); }
+
+    const Frame* get(const ImgCacheKey& key) {
+        if (!enabled()) return nullptr;
+        for (auto it = lru.begin(); it != lru.end(); ++it) {
+            if (it->key == key) {
+                if (it != lru.begin()) lru.splice(lru.begin(), lru, it);
+                ++hits;
+                return &it->frame;
+            }
+        }
+        ++misses;
+        return nullptr;
+    }
+
+    void put(const ImgCacheKey& key, const Frame& frame) {
+        const size_t bytes = frame_bytes(frame);
+        if (!enabled() || bytes == 0 || bytes > cap_bytes) return;
+        for (auto it = lru.begin(); it != lru.end(); ++it) {
+            if (it->key == key) {
+                total_bytes -= frame_bytes(it->frame);
+                lru.erase(it);
+                break;
+            }
+        }
+        while (total_bytes + bytes > cap_bytes && !lru.empty()) {
+            total_bytes -= frame_bytes(lru.back().frame);
+            lru.pop_back();
+        }
+        total_bytes += bytes;
+        lru.push_front(Entry{key, frame});
+    }
+
+    void clear() {
+        lru.clear();
+        total_bytes = 0;
+        hits = 0;
+        misses = 0;
+    }
+};
+
+std::mutex g_preprocess_mutex;
+PreprocessCache g_preprocess_cache;
+
+}  // namespace
+
+CacheStats preprocess_cache_stats() {
+    std::lock_guard<std::mutex> lock(g_preprocess_mutex);
+    return {g_preprocess_cache.hits, g_preprocess_cache.misses,
+            g_preprocess_cache.lru.size(), g_preprocess_cache.total_bytes};
+}
+
+void clear_preprocess_cache() {
+    std::lock_guard<std::mutex> lock(g_preprocess_mutex);
+    g_preprocess_cache.clear();
+}
+
+static bool preprocess_bounded(const std::vector<uint8_t>& bytes, Frame* frame,
+                               std::string* error, uint64_t* used_patches) {
     Image decoded;
     if (!decode_image(bytes, &decoded, error)) return false;
+    if (!letterbox_aspect(&decoded, error)) return false;
     int height = 0, width = 0;
     if (!smart_resize(decoded.height, decoded.width, &height, &width, error)) return false;
+    const uint64_t patches = static_cast<uint64_t>(height / kPatch) * (width / kPatch);
+    if (!gdec_vision_limits::admit_patches(patches, used_patches)) {
+        *error = "request images exceed the total vision budget of " +
+                 std::to_string(gdec_vision_limits::kMaxPatches) +
+                 " patches (65536 visual tokens); reduce image dimensions or "
+                 "remove unneeded images from conversation history";
+        return false;
+    }
     Image resized = (height == decoded.height && width == decoded.width)
                         ? std::move(decoded)
                         : resize_bicubic(decoded, width, height);
@@ -508,10 +707,14 @@ bool preprocess(const std::vector<uint8_t>& bytes, Frame* frame, std::string* er
     return true;
 }
 
+bool preprocess(const std::vector<uint8_t>& bytes, Frame* frame, std::string* error) {
+    uint64_t used_patches = 0;
+    return preprocess_bounded(bytes, frame, error, &used_patches);
+}
+
 bool prepare_messages(const json& messages, std::vector<Frame>* frames,
                       std::string* error) {
-    static std::mutex preprocess_mutex;
-    std::lock_guard<std::mutex> lock(preprocess_mutex);
+    std::lock_guard<std::mutex> lock(g_preprocess_mutex);
     frames->clear();
     error->clear();
     if (!messages.is_array()) return true;
@@ -528,17 +731,29 @@ bool prepare_messages(const json& messages, std::vector<Frame>* frames,
             urls.push_back(std::move(url));
             if (urls.size() > static_cast<size_t>(max_images())) {
                 *error = "a request may contain at most " + std::to_string(max_images()) +
-                         " images";
+                         " images across all messages, including conversation history";
                 return false;
             }
         }
     }
     frames->reserve(urls.size());
+    uint64_t used_patches = 0;
     for (const std::string& url : urls) {
+        const auto key = make_img_cache_key(url);
+        if (const Frame* hit = g_preprocess_cache.get(key)) {
+            const uint64_t patches = static_cast<uint64_t>(hit->grid[1]) * hit->grid[2];
+            if (!gdec_vision_limits::admit_patches(patches, &used_patches)) {
+                *error = "request images exceed the total vision budget";
+                return false;
+            }
+            frames->push_back(*hit);
+            continue;
+        }
         std::vector<uint8_t> bytes;
         if (!decode_image_url(url, &bytes, error)) return false;
         Frame frame;
-        if (!preprocess(bytes, &frame, error)) return false;
+        if (!preprocess_bounded(bytes, &frame, error, &used_patches)) return false;
+        g_preprocess_cache.put(key, frame);
         frames->push_back(std::move(frame));
     }
     return true;
@@ -546,20 +761,27 @@ bool prepare_messages(const json& messages, std::vector<Frame>* frames,
 
 bool encode_prompt(const std::string& prompt, const gdec::Tokenizer& tokenizer,
                    const std::vector<Frame>& frames, std::vector<int>* ids,
-                   std::string* error, std::vector<size_t>* starts) {
+                   std::string* error, std::vector<size_t>* starts,
+                   const std::vector<gdec::LiteralRange>* literal) {
     std::vector<size_t> pad_offsets;
     size_t at = 0;
     const size_t pad_in_span = std::string("<|vision_start|>").size();
+    const size_t span_len = std::char_traits<char>::length(kPadSpan);
     while ((at = prompt.find(kPadSpan, at)) != std::string::npos) {
-        pad_offsets.push_back(at + pad_in_span);
-        at += std::char_traits<char>::length(kPadSpan);
+        bool typed = false;
+        if (literal)
+            for (const auto& r : *literal)
+                if (r.begin < at + span_len && at < r.end) typed = true;
+        if (!typed) pad_offsets.push_back(at + pad_in_span);
+        at += span_len;
     }
     if (pad_offsets.size() != frames.size()) {
         *error = "image placeholder count does not match the number of supplied images";
         return false;
     }
 
-    const std::vector<gdec::TokenSpan> spans = tokenizer.encode_with_offsets(prompt);
+    const std::vector<gdec::TokenSpan> spans =
+        tokenizer.encode_with_offsets(prompt, false, nullptr, literal);
     ids->clear();
     if (starts) starts->clear();
     size_t image_index = 0;
@@ -570,6 +792,19 @@ bool encode_prompt(const std::string& prompt, const gdec::Tokenizer& tokenizer,
             ids->insert(ids->end(), static_cast<size_t>(count), kImageToken);
             if (starts) starts->insert(starts->end(), static_cast<size_t>(count), token.start);
             ++image_index;
+        } else if (token.id == kImageToken || token.id == kVideoToken) {
+            // A pad token the chat template did not place: the user typed the
+            // literal string. Re-encode it as ordinary text — the engine
+            // walks image-token runs against this request's grids (set_mrope)
+            // and would reject (or misplace) a placeholder it has no image
+            // for.
+            static const std::unordered_set<int> kNoPads = {kImageToken, kVideoToken};
+            const std::string piece =
+                prompt.substr(token.start, token.end - token.start);
+            for (const auto& t : tokenizer.encode_with_offsets(piece, false, &kNoPads)) {
+                ids->push_back(t.id);
+                if (starts) starts->push_back(token.start + t.start);
+            }
         } else {
             ids->push_back(token.id);
             if (starts) starts->push_back(token.start);

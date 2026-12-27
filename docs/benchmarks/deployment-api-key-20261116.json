@@ -1,0 +1,37 @@
+{
+  "timestamp_utc": "2026-11-16T07:45:25.468311+00:00",
+  "source_commit": "9793d03",
+  "source_build_commit": "c9c47c0",
+  "backup": "C:\\Users\\Jerry\\llama.cpp\\Qwenox\\backups\\api-key-20261116T074431Z",
+  "changes": {
+    "launcher_settings.exe": {
+      "source": "C:\\Users\\Jerry\\Projects\\qwenox-api-key-20261116\\build\\auth-validation\\launcher_settings.exe",
+      "before": "3e4778337740df775334097d046e05fa21093434c353a6bb473d8a7cc30ea874",
+      "after": "d915849ff217098a373dbbc5e3663920d48a807d9eea49f96627e72d3a4e6836"
+    },
+    "start_win.exe": {
+      "source": "C:\\Users\\Jerry\\Projects\\qwenox-api-key-20261116\\build\\auth-validation\\start_win.exe",
+      "before": "3f5d6fe1d68e27543438a1c4b34b40766f894b191bc694d8d081f3c414aec490",
+      "after": "b502e64baa02b2eeffe1d838051bab2b4329eb89f0a6cc503eb876aa78845381"
+    },
+    "build/gdec-api-win.exe": {
+      "source": "C:\\Users\\Jerry\\Projects\\qwenox-api-key-20261116\\build\\auth-validation\\gdec-api-win.exe",
+      "before": "c62978fe282ec33488d28cf7b1a4a5f7a8dd079e8492cf701e49e762a3e886c7",
+      "after": "a4a3f068b49af22e3fa463385d7c49f6e51ea595678563e7214df729ccc9a898"
+    }
+  },
+  "protected_files_verified": 271,
+  "service_state": "idle",
+  "api_key_set": false,
+  "models_or_gpu_tests_run": false,
+  "verified_utc": "2026-11-16T07:46:19.396149+00:00",
+  "verification": {
+    "native_check": true,
+    "config_and_profiles_identical": true,
+    "engine_identical": true,
+    "api_key_unset": true,
+    "launcher_state": "idle",
+    "selected_weight_format": "gguf",
+    "ui_field_observed": true
+  }
+}

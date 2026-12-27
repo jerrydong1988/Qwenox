@@ -53,10 +53,11 @@ __global__ void k_q4cp_row_b_hc_bf16(
 
 __global__ void k_rmsnorm_zc_grouped_bf16(
     const uint16_t* __restrict__ x, const float* __restrict__ w,
-    uint16_t* __restrict__ out, int gsize, float eps, int ngroups) {
+    uint16_t* __restrict__ out, int gsize, float eps, int ngroups,
+    float* __restrict__ sc = nullptr) {
   const uint16_t* xg = x + (size_t)blockIdx.x * gsize;
   const float* wg = w + (size_t)(blockIdx.x % ngroups) * gsize;
-  uint16_t* og = out + (size_t)blockIdx.x * gsize;
+  uint16_t* og = out ? out + (size_t)blockIdx.x * gsize : nullptr;
   __shared__ float sm[1024];
   int t = threadIdx.x;
   float ss = 0.f;
@@ -71,6 +72,8 @@ __global__ void k_rmsnorm_zc_grouped_bf16(
     __syncthreads();
   }
   float inv = rsqrtf(sm[0] / gsize + eps);
+  if (sc && t == 0) sc[blockIdx.x] = inv;  // B2-2: 归一化挪进 GEMM，Rhat 不落盘
+  if (!og) return;
   for (int i = t; i < gsize; i += blockDim.x)
     og[i] = f2bf(bf2f(xg[i]) * inv * (1.f + wg[i]));
 }
@@ -227,6 +230,47 @@ __global__ void k_f32_to_bf16_v4_bt(const float* __restrict__ x,
       if (valid & (1 << slot)) dst[slot] = v[slot];
   }
 }
+
+// Paged dual-layout V store: convert each input once, retain both cache layouts.
+__global__ void k_f32_to_bf16_v4_dual(const float* __restrict__ x,
+                                    uint16_t* __restrict__ out, uint64_t xs,
+                                    int P, int n, int base, uint16_t* __restrict__ vc, const int* __restrict__ ptab) {
+  const int dims = n / 2;
+  const int b0 = base / 4;
+  const int b1 = (base + P + 3) / 4;
+  uint64_t gid = blockIdx.x * (uint64_t)blockDim.x + threadIdx.x;
+  uint64_t work = (uint64_t)(b1 - b0) * n;
+  if (gid >= work) return;
+    int b = b0 + (int)(gid / n);
+    int hd = (int)(gid % n);
+  int kvh = hd / dims;
+  int dim = hd - kvh * dims;
+  uint16_t v[4] = {};
+  int valid = 0;
+#pragma unroll
+  for (int slot = 0; slot < 4; ++slot) {
+    int abs = b * 4 + slot;
+    if (abs >= base) {
+      if (abs < base + P) {
+        v[slot] = f2bf(x[(size_t)(abs - base) * xs + kvh * (n / 2) + dim]);
+        vc[(size_t)kv_row(ptab,abs)*n+hd]=v[slot];
+      }
+      valid |= 1 << slot;
+    }
+  }
+  uint16_t* dst = out + (((size_t)ik_blk(ptab,b) * 2 + kvh) * (n / 2) + dim) * 4;
+  if (valid == 0xf) {
+    uint2 pk;
+    pk.x = (uint32_t)v[0] | ((uint32_t)v[1] << 16);
+    pk.y = (uint32_t)v[2] | ((uint32_t)v[3] << 16);
+    *(uint2*)dst = pk;
+  } else {
+#pragma unroll
+    for (int slot = 0; slot < 4; ++slot)
+      if (valid & (1 << slot)) dst[slot] = v[slot];
+  }
+}
+
 
 // Rebuild block-transposed V for absolute rows [r0, r1) from the row-major
 // BF16 cache (kvsnap restore: the snapshot stores only the row-major cache).
@@ -397,6 +441,32 @@ __global__ void k_gr_write_b_hc_bf16(const float* __restrict__ w4,
 }
 
 // [gr-injfuse-begin]  (sed-extracted by tools/injfuse_proto.cu — needs f2bf/bf2f)
+// Exact replacement for the existing 256-thread LDS reduction tree. Only
+// wave 0 performs the five intra-wave levels; 128/64 remain cross-wave LDS,
+// then lane c computes the old 32-level pair c+(c+32) before shuffling.
+// All 256 threads still meet the entry, cross-wave and publication barriers.
+__device__ __forceinline__ float hc_norm_sum_256_wave(
+    float ss, float* sm, int lane) {
+  sm[lane] = ss;
+  __syncthreads();
+#pragma unroll
+  for (int off = 128; off >= 64; off >>= 1) {
+    if (lane < off) sm[lane] += sm[lane + off];
+    __syncthreads();
+  }
+  if (lane < 32) {
+    float sum = sm[lane] + sm[lane + 32];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      const float rhs = __shfl_down(sum, off, 32);
+      if (lane < off) sum += rhs;
+    }
+    if (lane == 0) sm[0] = sum;
+  }
+  __syncthreads();
+  return sm[0];
+}
+
 // BF16 residual state and BF16 normalized output. The rounded residual is
 // accumulated into the norm (scatter/store-before-norm order), halving HC
 // state traffic.
@@ -475,20 +545,23 @@ __global__ void k_inj_psum(const float* __restrict__ pin, float* __restrict__ w4
 // the same inject scalar; only w4 changes (summation order vs the GEMM).
 // The scalar comes from the GEMM's w4 (pfull [P][4]) or from the previous
 // call's partials (pin [P][4][4]); pin != pout (other blocks still read pin).
-template <int T>
+// Write == false (B2-1, GDEC_HC_FUSE_WRITE, default off): the write was
+// already applied to R by the moe reduce (k_*_hc, same expression), so only
+// the norm / Rhat / pout work remains; y/pfull/pin are unused, pass null.
+template <int T, bool WaveReduce = false, bool Write = true>
 __global__ void __launch_bounds__(256) k_gr_scatter_norm_inj_bf16(
     const float* __restrict__ pfull, const float* __restrict__ pin,
     uint16_t* __restrict__ R, const float* __restrict__ y,
     const float* __restrict__ w, uint16_t* __restrict__ Rhat,
     const uint16_t* __restrict__ winj, float* __restrict__ pout, int d, int P,
-    float eps) {
+    float eps, float* __restrict__ sc = nullptr) {
   const int b = blockIdx.x & 3;
   const int t0 = (blockIdx.x >> 2) * T;
   const int lane = threadIdx.x;
   __shared__ float sm[256];
   __shared__ float red[8][4];
   __shared__ float s_inj[T];
-  if (lane < T) {
+  if (Write && lane < T) {
     const int t = t0 + lane;
     float v = 0.f;
     if (t < P) {
@@ -512,9 +585,9 @@ __global__ void __launch_bounds__(256) k_gr_scatter_norm_inj_bf16(
     const int t = t0 + i;
     if (t >= P) break;  // block-uniform
     uint16_t* Rg = R + ((size_t)t * 4 + b) * d;
-    const float* yg = y + (size_t)t * d;
-    uint16_t* og = Rhat + ((size_t)t * 4 + b) * d;
-    const float inject = s_inj[i];
+    const float* yg = Write ? y + (size_t)t * d : nullptr;
+    uint16_t* og = Rhat ? Rhat + ((size_t)t * 4 + b) * d : nullptr;
+    const float inject = Write ? s_inj[i] : 0.f;
     float values[10];
     float ss = 0.f;
 #pragma unroll
@@ -522,27 +595,37 @@ __global__ void __launch_bounds__(256) k_gr_scatter_norm_inj_bf16(
       int c = lane + j * 256;
       float rounded = 0.f;
       if (c < d) {
-        uint16_t r16 = f2bf(bf2f(Rg[c]) + inject * yg[c]);
-        Rg[c] = r16;
+        uint16_t r16 = Rg[c];
+        if constexpr (Write) {
+          r16 = f2bf(bf2f(r16) + inject * yg[c]);
+          Rg[c] = r16;
+        }
         rounded = bf2f(r16);
         ss += rounded * rounded;
       }
       values[j] = rounded;
     }
-    sm[lane] = ss;
-    __syncthreads();
-    for (int off = 128; off > 0; off >>= 1) {
-      if (lane < off) sm[lane] += sm[lane + off];
+    float norm_sum;
+    if constexpr (WaveReduce) {
+      norm_sum = hc_norm_sum_256_wave(ss, sm, lane);
+    } else {
+      sm[lane] = ss;
       __syncthreads();
+      for (int off = 128; off > 0; off >>= 1) {
+        if (lane < off) sm[lane] += sm[lane + off];
+        __syncthreads();
+      }
+      norm_sum = sm[0];
     }
-    float inv = rsqrtf(sm[0] / d + eps);
+    float inv = rsqrtf(norm_sum / d + eps);
+    if (sc && lane == 0) sc[(size_t)t * 4 + b] = inv;  // B2-2: Rhat 不落盘
     float a[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int j = 0; j < 10; j++) {
       int c = lane + j * 256;
       if (c < d) {
         const uint16_t o = f2bf(values[j] * inv * wn[j]);
-        og[c] = o;
+        if (og) og[c] = o;
         const float of = bf2f(o);
 #pragma unroll
         for (int k = 0; k < 4; k++) a[k] += of * wr[k][j];
@@ -792,7 +875,7 @@ static int mrope_slot_row(int i) {
 #define QSA_LP 260  // LDS row pitch (floats, float4-aligned, bank-spread)
 #define QSA_DEC_NSPLIT 32  // decode flash-decoding splits (grid.x = splits, y = kvh)
 template <bool Sparse = false, bool SharedV = false, typename KVT = float,
-          bool Split = false>
+          bool Split = false, bool BatchRows = false>
 __global__ void k_qsa_flash(const float* __restrict__ q, const KVT* __restrict__ kc,
                             const KVT* __restrict__ vc, float* __restrict__ out, int P,
                             int dh, int hkv, int hq, const int* selected = nullptr,
@@ -801,6 +884,19 @@ __global__ void k_qsa_flash(const float* __restrict__ q, const KVT* __restrict__
                             int kbase = 0,
                             const int* __restrict__ ptab = nullptr) {
   static_assert(!SharedV || Sparse, "shared V is a sparse-attention specialization");
+  static_assert(!BatchRows || (Sparse && Split), "row batching requires decode split attention");
+  if constexpr (BatchRows) {
+    // Only independent row addressing changes. Keep x=splits, y=KV heads,
+    // block size, local softmax order, and split boundaries exactly as decode.
+    // pos is a contiguous array of absolute positions (one entry per row).
+    const size_t batch_row = blockIdx.z;
+    q += batch_row * hq * dh;
+    out += batch_row * hq * dh;
+    if (selected) selected += batch_row * 512;
+    pos += batch_row;
+    pacc += batch_row * hq * QSA_DEC_NSPLIT * dh;
+    pml += batch_row * hq * QSA_DEC_NSPLIT * 2;
+  }
   const int h = blockIdx.y;
   const int kvh = Sparse ? h : h / (hq / hkv);
   const int token = pos ? *pos : first + (int)blockIdx.x;
@@ -1008,10 +1104,18 @@ __global__ void k_qsa_flash(const float* __restrict__ q, const KVT* __restrict__
 // --- k_qsa_flash_combine: merge QSA_DEC_NSPLIT split partials (decode) ------
 // Standard flash-decoding merge: out = sum_s exp(m_s - M) * acc_s / L with
 // L = sum_s exp(m_s - M) * l_s. One block per (q row, kv head).
+template <bool BatchRows = false>
 __global__ void k_qsa_flash_combine(const float* __restrict__ pml,
                                     const float* __restrict__ pacc,
                                     float* __restrict__ out, int qpg, int dh,
                                     const int* __restrict__ d_pos) {
+  if constexpr (BatchRows) {
+    // grid.y remains the KV-head dimension; each z row owns disjoint scratch.
+    const size_t batch_row = blockIdx.z;
+    pml += batch_row * gridDim.y * QSA_DEC_NSPLIT * qpg * 2;
+    pacc += batch_row * gridDim.y * QSA_DEC_NSPLIT * qpg * dh;
+    out += batch_row * gridDim.y * qpg * dh;
+  }
   (void)d_pos;  // dense tokens now take this path too (no <2051 early-out)
   const int h = blockIdx.y, row = blockIdx.x;
   const float* pm = pml + ((size_t)h * QSA_DEC_NSPLIT * qpg + row) * 2;
@@ -1277,7 +1381,13 @@ __device__ __forceinline__ void tr16x16_bf16(unsigned a[8]) {
 // Paged (A1c): KV rows / vct blocks go through the page table ptab
 // (kv_row / ik_blk). Compile-time switch so the unpaged production
 // instantiations keep their exact codegen (this kernel is VGPR-sensitive).
-template <bool TransposedV = false, bool Paged = false>
+// Dense (F1, §11.1): the dense prefix [0, 2051) reuses this kernel instead of
+// the fp32 scalar k_qsa_flash<false>. Keys are logically contiguous:
+// ntok = token + 1, src = gkey / vs = vk (identity, no blocks[]/tail0), and the
+// iteration count is the runtime ceil(ntok / QW_KITER) (<= 17 here). Q/KV
+// layouts, softmax and the output write are identical to the sparse tail; the
+// launcher uses grid = (dense_P, 2), first = kbase = base, selected = nullptr.
+template <bool TransposedV = false, bool Paged = false, bool InterleaveHeads = false, bool Dense = false>
 __global__ void __launch_bounds__(256)
     k_qsa_wmma(const float* __restrict__ q, const uint16_t* __restrict__ kc,
                const uint16_t* __restrict__ vc, const uint16_t* __restrict__ vct,
@@ -1286,7 +1396,9 @@ __global__ void __launch_bounds__(256)
                int first, int kbase = 0, const int* __restrict__ ptab = nullptr) {
   (void)P;
   (void)ptab;
-  const int token = first + (int)blockIdx.x, kvh = blockIdx.y;
+  const int query_index = InterleaveHeads ? blockIdx.x / 2 : blockIdx.x;
+  const int token = first + query_index;
+  const int kvh = InterleaveHeads ? blockIdx.x % 2 : blockIdx.y;
   const int qrow = token - kbase;  // batch-local q/out row; token stays absolute
   const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
   __shared__ uint16_t Qs[16][QW_DH + 8];   // 8704B
@@ -1311,9 +1423,10 @@ __global__ void __launch_bounds__(256)
     }
   }
   __syncthreads();
-  const int* blocks = selected + (size_t)blockIdx.x * 512;
-  const int ntok = 2048 + (token + 1) % 4;
-  const long tail0 = ((token + 1) / 4) * 4L;   // dense tail (visible = token+1)
+  const int* blocks = Dense ? nullptr : selected + (size_t)query_index * 512;
+  const int ntok = Dense ? token + 1 : 2048 + (token + 1) % 4;
+  const long tail0 = Dense ? 0 : ((token + 1) / 4) * 4L;  // dense tail (visible = token+1)
+  const int qw_niter = Dense ? (ntok + QW_KITER - 1) / QW_KITER : QW_NITER;
   float m_run[8], l_run[8];   // per-elem qrow state (row = lane<16 ? e : 8+e)
 #pragma unroll
   for (int e = 0; e < 8; ++e) { m_run[e] = -1e30f; l_run[e] = 0.f; }
@@ -1329,14 +1442,17 @@ __global__ void __launch_bounds__(256)
   else if (lane >= 17 && (lane & 1)) qrowA = 8 + (lane - 17) / 2;
   const int keylane = lane & 15;
 #pragma unroll 1
-  for (int it = 0; it < QW_NITER; ++it) {
+  for (int it = 0; it < qw_niter; ++it) {
     const int kbase = it * QW_KITER + w * QW_KTILE;
     // ---------------- QK: S = Q·Kᵀ ----------------
     qw_floatx8 s0 = {0, 0, 0, 0, 0, 0, 0, 0}, s1 = s0;
     int gkey = kbase + keylane;
-    long src = gkey < ntok ? (gkey < 2048 ? 4L * blocks[gkey / 4] + gkey % 4
-                                          : tail0 + gkey - 2048)
-                           : 0;
+    long src = 0;
+    if (gkey < ntok) {
+      if constexpr (Dense) src = gkey;
+      else src = gkey < 2048 ? 4L * blocks[gkey / 4] + gkey % 4
+                             : tail0 + gkey - 2048;
+    }
     if constexpr (Paged) src = kv_row(ptab, (int)src);
     const uint16_t* kp = kc + ((size_t)src * hkv + kvh) * dh;
 #pragma unroll
@@ -1431,9 +1547,12 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
         for (int blk = 0; blk < 4; ++blk) {
           int vk = it * QW_KITER + ks * QW_KTILE + blk * 4;
-          long vs = vk < ntok ? (vk < 2048 ? 4L * blocks[vk / 4] + vk % 4
-                                           : tail0 + vk - 2048)
-                              : 0;
+          long vs = 0;
+          if (vk < ntok) {
+            if constexpr (Dense) vs = vk;
+            else vs = vk < 2048 ? 4L * blocks[vk / 4] + vk % 4
+                                : tail0 + vk - 2048;
+          }
           // vs is 4-aligned here (blk*4 steps, 4-aligned tail0)
           if constexpr (Paged) vs = (long)ik_blk(ptab, (int)(vs / 4)) * 4;
           vb[blk] = vct + ((((size_t)vs / 4) * hkv + kvh) * dh + w * 32) * 4;
@@ -1466,9 +1585,12 @@ __global__ void __launch_bounds__(256)
       } else {
         // lane&15 = key, lane>>4 = d-tile: 2 x uint4 = 16 dims per lane.
         int vk = it * QW_KITER + ks * QW_KTILE + (lane & 15);
-        long vs = vk < ntok ? (vk < 2048 ? 4L * blocks[vk / 4] + vk % 4
-                                         : tail0 + vk - 2048)
-                            : 0;
+        long vs = 0;
+        if (vk < ntok) {
+          if constexpr (Dense) vs = vk;
+          else vs = vk < 2048 ? 4L * blocks[vk / 4] + vk % 4
+                              : tail0 + vk - 2048;
+        }
         if constexpr (Paged) vs = kv_row(ptab, (int)vs);
         const uint16_t* vp =
             vc + ((size_t)vs * hkv + kvh) * dh + w * 32 + (lane >> 4) * 16;
@@ -1731,10 +1853,10 @@ __global__ void __launch_bounds__(128)
 
 // 4 条升序 top-512 块号列表 -> 并集 + 每 query 有效性掩码（整块 0xF）。
 // 128 lanes：lane 负责块号子区间（row0 分位数划分，真实负载均衡）；两遍归并
-// （pass1 计数 + Hillis-Steele 前缀和，pass2 写出），pad 0xFFFF。
+// （pass1 计数 + Hillis-Steele 前缀和，pass2 写出），pad 用掩码为零的有效块号。
 __global__ void __launch_bounds__(128)
     k_qsa_union_merge(const int* __restrict__ sel, int g0,
-                      uint16_t* __restrict__ ublk, uint16_t* __restrict__ umask,
+                      uint32_t* __restrict__ ublk, uint16_t* __restrict__ umask,
                       int* __restrict__ ucount, int cap, int sbase = 0) {
   __shared__ int rows_s[4][512];
   __shared__ int scan_s[128];
@@ -1804,7 +1926,7 @@ __global__ void __launch_bounds__(128)
   }
   const int total = scan_s[127];
   int o = scan_s[lane] - n;
-  uint16_t* ob = ublk + (size_t)g * cap;
+  uint32_t* ob = ublk + (size_t)g * cap;
   uint16_t* om = umask + (size_t)g * cap;
   // pass 2：写出（整块 -> 该 query 4 slot 全置）
   {
@@ -1825,7 +1947,7 @@ __global__ void __launch_bounds__(128)
           ++p[qi];
           head[qi] = p[qi] < pe[qi] ? rows_s[qi][p[qi]] : 0x7FFFFFFF;
         }
-      ob[o] = (uint16_t)bmin;
+      ob[o] = (uint32_t)bmin;
       om[o] = (uint16_t)mk;
       ++o;
     }
@@ -1836,12 +1958,13 @@ __global__ void __launch_bounds__(128)
     // 正常总被 token g+3 选中（row3 末位即 own）；万一缺失则补登，
     // mask=0：qi=3 不可见它（与逐 token 路径一致），qi<3 靠因果覆盖。
     if (rows_s[3][511] != own) {
-      ob[t] = (uint16_t)own;
+      ob[t] = (uint32_t)own;
       om[t] = 0;
       ++t;
     }
     while (t & 3) {
-      ob[t] = 0xFFFFu;
+      // Padding must be a readable block distinct from the causal override.
+      ob[t] = (uint32_t)(own - 1);
       om[t] = 0;
       ++t;
     }
@@ -1856,13 +1979,15 @@ __global__ void __launch_bounds__(128)
 // ptile LDS 回转成 PV 的 B 操作数；PV 的 A = V（vct 转置 cache，4 slot 一次
 // 64-bit 读），C 的行是 perm 后的维度、列是 Q 行。每 chunk 恰 2 次
 // __syncthreads()，K 描述符与 fragment 软件流水预取。
+template <bool Paged = false>
 __global__ void __launch_bounds__(256)
     k_qsa_wmma_u(const float* __restrict__ q, const uint16_t* __restrict__ kc,
                  const uint16_t* __restrict__ vct, float* __restrict__ out,
                  int dh, int hkv, int hq,
-                 const uint16_t* __restrict__ ublk,
+                 const uint32_t* __restrict__ ublk,
                  const uint16_t* __restrict__ umask,
-                 const int* __restrict__ ucount, int cap, int g0, int kbase) {
+                 const int* __restrict__ ucount, int cap, int g0, int kbase,
+                 const int* __restrict__ ptab = nullptr) {
   const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, r = lane & 15,
             hi = lane >> 4;
   const int g = blockIdx.x, kvh = blockIdx.y;
@@ -1870,7 +1995,7 @@ __global__ void __launch_bounds__(256)
   __shared__ uint4 ptile[3][32];
   __shared__ float alpha_s[48];
   __shared__ float l_s[48];
-  const uint16_t* gblk = ublk + (size_t)g * cap;
+  const uint32_t* gblk = ublk + (size_t)g * cap;
   const uint16_t* gmsk = umask + (size_t)g * cap;
   const int nchunks = ucount[g] >> 2;
   const int own_blk = (g0 >> 2) + g;
@@ -1909,31 +2034,32 @@ __global__ void __launch_bounds__(256)
   float m = -1e30f, l = 0.f;  // owner 状态（w<3）：行 16w+r
   const int own_qi = (16 * w + r) / 12;
 
-  auto load_desc = [&](const int c, uint32_t& b01, uint32_t& b23, uint32_t& m01,
+  auto load_desc = [&](const int c, uint4& blocks, uint32_t& m01,
                        uint32_t& m23) {
-    const uint2 bb = *(const uint2*)(gblk + 4 * c);
+    blocks = *(const uint4*)(gblk + 4 * c);
     const uint2 mm = *(const uint2*)(gmsk + 4 * c);
-    b01 = bb.x; b23 = bb.y; m01 = mm.x; m23 = mm.y;
+    m01 = mm.x; m23 = mm.y;
   };
-  auto blk_of = [&](const uint32_t b01, const uint32_t b23, const int j) -> int {
-    const uint32_t v = (j < 2 ? b01 : b23) >> (16 * (j & 1)) & 0xFFFFu;
-    return v == 0xFFFFu ? 0 : (int)v;
+  auto blk_of = [](const uint4& blocks, int j) -> int {
+    return (int)(j == 0 ? blocks.x : j == 1 ? blocks.y : j == 2 ? blocks.z : blocks.w);
   };
   // K：行主序 bf16 cache 按键 gather；lane r 持有 chunk 内第 r 个 key 的
   // [32w,+32) 维（硬件 A 布局实际取 lane 2r/17+2(r-8) -> key 交错
   // 0,2,4,...,14,1,3,...,15，掩码侧按同一 perm 映射）。
-  auto load_k = [&](const uint32_t b01, const uint32_t b23, qw_shortx16* kf) {
-    const int src = 4 * blk_of(b01, b23, r >> 2) + (r & 3);
+  auto load_k = [&](const uint4& blocks, qw_shortx16* kf) {
+    int src = 4 * blk_of(blocks, r >> 2) + (r & 3);
+    if constexpr (Paged) src = kv_row(ptab, src);
     const uint16_t* krow = kc + ((size_t)src * hkv + kvh) * dh + w * 32;
 #pragma unroll
     for (int t = 0; t < 2; ++t) kf[t] = qw_ld16(krow + 16 * t);
   };
 
-  uint32_t b01 = 0, b23 = 0, m01 = 0, m23 = 0;
+  uint4 blocks{};
+  uint32_t m01 = 0, m23 = 0;
   qw_shortx16 kf[2];
   if (nchunks > 0) {
-    load_desc(0, b01, b23, m01, m23);
-    load_k(b01, b23, kf);
+    load_desc(0, blocks, m01, m23);
+    load_k(blocks, kf);
   }
 
 #pragma unroll 1
@@ -1952,8 +2078,11 @@ __global__ void __launch_bounds__(256)
     {
       const uint16_t* vb[4];
 #pragma unroll
-      for (int j = 0; j < 4; ++j)
-        vb[j] = vct + (((size_t)blk_of(b01, b23, j) * hkv + kvh) * dh) * 4;
+      for (int j = 0; j < 4; ++j) {
+        int block = blk_of(blocks, j);
+        if constexpr (Paged) block = ik_blk(ptab, block);
+        vb[j] = vct + (((size_t)block * hkv + kvh) * dh) * 4;
+      }
 #pragma unroll
       for (int t = 0; t < 2; ++t) {
         const int d = 32 * w + 16 * t + r;
@@ -1972,11 +2101,12 @@ __global__ void __launch_bounds__(256)
       }
     }
     // 预取下一 chunk 的描述符与 K fragment
-    uint32_t nb01 = 0, nb23 = 0, nm01 = 0, nm23 = 0;
+    uint4 next_blocks{};
+    uint32_t nm01 = 0, nm23 = 0;
     qw_shortx16 kfn[2];
     if (c + 1 < nchunks) {
-      load_desc(c + 1, nb01, nb23, nm01, nm23);
-      load_k(nb01, nb23, kfn);
+      load_desc(c + 1, next_blocks, nm01, nm23);
+      load_k(next_blocks, kfn);
     } else {
       kfn[0] = kf[0];
       kfn[1] = kf[1];
@@ -2015,7 +2145,7 @@ __global__ void __launch_bounds__(256)
         bool kv = (mk >> (own_qi * 4 + cc)) & 1u;
         // 自身块因果覆盖：qi<3 的 dense 尾部 = 自身块 slot 0..qi（恒可见）；
         // qi=3 无尾部，自身块仅在真被选中（mask 0xF000）时可见
-        if (own_qi < 3 && blk_of(b01, b23, j) == own_blk && cc <= own_qi)
+        if (own_qi < 3 && blk_of(blocks, j) == own_blk && cc <= own_qi)
           kv = true;
         if (!kv) scf[e] = -1e30f;
       }
@@ -2086,7 +2216,7 @@ __global__ void __launch_bounds__(256)
     }
     kf[0] = kfn[0];
     kf[1] = kfn[1];
-    b01 = nb01; b23 = nb23; m01 = nm01; m23 = nm23;
+    blocks = next_blocks; m01 = nm01; m23 = nm23;
   }
 
   if (w < 3 && hi == 0) l_s[16 * w + r] = l;
@@ -2120,13 +2250,17 @@ __global__ void k_qsa_qsplit(const float* __restrict__ qg, const float* __restri
                              float* __restrict__ qs, float* __restrict__ gs, int dh,
                              float eps, int rope_base = 0,
                              const float2* __restrict__ ropecs = nullptr);
-template <bool Bf16 = false>
+template <bool Bf16 = false, bool Paged = false>
 __global__ void k_qsa_kprep(const float* __restrict__ kb, const float* __restrict__ knw,
                             float* __restrict__ kout, uint16_t* __restrict__ kc,
                             float eps, int rope_base,
-                            const float2* __restrict__ ropecs);
+                            const float2* __restrict__ ropecs,
+                            const int* __restrict__ ptab = nullptr);
 __global__ void k_axpy_sg(float* __restrict__ acc, const float* __restrict__ y,
                           const float* __restrict__ sg, int n, int total);
+__global__ void k_axpy_sg_out(const float* __restrict__ acc, const float* __restrict__ y,
+                              const float* __restrict__ sg, float* __restrict__ out,
+                              int n, int total);
 
 // [gemm-wmma-begin]
 // --- k_gemm_wmma: self-written bf16 WMMA dense GEMM (Phase 3g) --------------
@@ -2184,6 +2318,26 @@ __device__ __forceinline__ float gw_bf2f(uint16_t b) {
   return f;
 }
 
+// Epi == 2 (B2-2 免 Rhat 落盘): A 是未归一化的 R bf16 [P][4d]，staging 时用
+// 与 k_rmsnorm_zc_grouped_bf16 / k_gr_scatter_norm_inj_bf16 逐字相同的表达式
+// ((R*inv)*wn 再舍 bf16) 现场归一化，inv 取 Sc[p*4+b]、wn = 1+Hw[k] —— A tile
+// 与被取代的 Rhat 逐 bit 一致。
+__device__ __forceinline__ uint4 gw_stage_normA(const uint16_t* p, int arow,
+                                                int k0, int d,
+                                                const float* __restrict__ Sc,
+                                                const float* __restrict__ Hw) {
+  uint4 raw = *(const uint4*)p;
+  const float s = __ldg(Sc + (size_t)arow * 4 + k0 / d);
+  const uint16_t* r16 = (const uint16_t*)&raw;
+  uint16_t o[8];
+#pragma unroll
+  for (int i = 0; i < 8; i++)
+    o[i] = gw_f2bf((gw_bf2f(r16[i]) * s) * (1.f + __ldg(Hw + k0 + i)));
+  uint4 r;
+  memcpy(&r, o, 16);
+  return r;
+}
+
 // Epi == 1: HC mix-up + combine fusion (replaces the (10240,320) G GEMM plus
 // k_gr_combine_b_hc_bf16). W is the [4*d, K] input_mix_weight_up, logically
 // permuted at staging time so logical column r maps to W row
@@ -2201,8 +2355,13 @@ __global__ void __launch_bounds__(NT)
     k_gemm_wmma(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W,
                 float* __restrict__ Y, int P, int K, int N, int gm,
                 const uint16_t* __restrict__ Rh = nullptr,
-                uint16_t* __restrict__ Yb = nullptr) {
-  static_assert(Epi == 0 || (WP == 4 && PW * WP * 16 == BP), "hc epi layout");
+                uint16_t* __restrict__ Yb = nullptr,
+                const float* __restrict__ Sc = nullptr,
+                const float* __restrict__ Hw = nullptr,
+                // B3 split-K: A/B 的行距（元素），0 = K（原布局）。非 0 时
+                // X/W 可指向大 K 张量的列切片（X + s*ks, ldA=全 K），免重排。
+                unsigned ldA = 0, unsigned ldB = 0) {
+  static_assert(Epi != 1 || (WP == 4 && PW * WP * 16 == BP), "hc epi layout");
   constexpr int LSA = KST + 8;        // LDS row stride (elems)
   constexpr int BREG = 8 * LSA + 8;   // W 8-row region stride (elems)
   constexpr int NW = NT / 32;         // warps per block
@@ -2269,12 +2428,15 @@ __global__ void __launch_bounds__(NT)
   const uint16_t* ga[AN];
   const uint16_t* gb[BN];
   uint32_t saoff[AN], sboff[BN];
+  int arow[AN], aq[AN];  // Epi==2 staging 的行/列基（其余模式 DCE）
 #pragma unroll
   for (int j = 0; j < AN; ++j) {
     const int idx = tid + j * NT;
     const int q = idx % Q8, b = (idx / Q8) % RPW;
     const int row = (idx / (Q8 * RPW)) * RPW + (b & 1) * (RPW / 2) + (b / 2);
-    ga[j] = X + (size_t)min(m0 + row, P - 1) * K + q * 8;
+    arow[j] = min(m0 + row, P - 1);
+    aq[j] = q;
+    ga[j] = X + (size_t)arow[j] * (ldA ? ldA : (unsigned)K) + q * 8;
     saoff[j] = (row * LSA + q * 8) * 2;
   }
 #pragma unroll
@@ -2285,16 +2447,21 @@ __global__ void __launch_bounds__(NT)
     int wrow = min(n0 + row, N - 1);
     if constexpr (Epi == 1)
       wrow = ((wrow >> 4) & 3) * (N >> 2) + (wrow >> 6) * 16 + (wrow & 15);
-    gb[j] = W + (size_t)wrow * K + q * 8;
+    gb[j] = W + (size_t)wrow * (ldB ? ldB : (unsigned)K) + q * 8;
     sboff[j] = ((row >> 3) * BREG + (row & 7) * LSA + q * 8) * 2;
   }
 
-#define GWMMA_STAGE_LOAD(RA, RB, KS)                    \
-  do {                                                  \
-    _Pragma("unroll") for (int j = 0; j < AN; ++j)      \
-        RA[j] = *(const uint4*)(ga[j] + (KS)*KST);      \
-    _Pragma("unroll") for (int j = 0; j < BN; ++j)      \
-        RB[j] = *(const uint4*)(gb[j] + (KS)*KST);      \
+#define GWMMA_STAGE_LOAD(RA, RB, KS)                                       \
+  do {                                                                     \
+    _Pragma("unroll") for (int j = 0; j < AN; ++j) {                      \
+      if constexpr (Epi == 2)                                              \
+        RA[j] = gw_stage_normA(ga[j] + (KS)*KST, arow[j],                 \
+                               aq[j] * 8 + (KS)*KST, K / 4, Sc, Hw);      \
+      else                                                                 \
+        RA[j] = *(const uint4*)(ga[j] + (KS)*KST);                        \
+    }                                                                      \
+    _Pragma("unroll") for (int j = 0; j < BN; ++j)                        \
+        RB[j] = *(const uint4*)(gb[j] + (KS)*KST);                        \
   } while (0)
 #define GWMMA_STAGE_STORE(BUF, RA, RB)                          \
   do {                                                          \
@@ -2341,6 +2508,8 @@ __global__ void __launch_bounds__(NT)
   if constexpr (Epi == 1) {
     const int d = N >> 2;
     const int c = (n0 >> 2) + (wp0 >> 2) + cl;
+    // B2-2: Sc 非空时 Rh 指向未归一化的 R，现场乘 (R*sc)*wn（wn=1+Hw[b*d+c]），
+    // 比旧路径少一次 Rhat bf16 中间舍入（非逐 bit，KLD 门槛）。
 #pragma unroll
     for (int i = 0; i < WM; ++i) {
       const int p0 = m0 + wm0 + i * 16 + rh;
@@ -2353,7 +2522,10 @@ __global__ void __launch_bounds__(NT)
 #pragma unroll
           for (int b = 0; b < 4; ++b) {
             float gate = 1.f / (1.f + expf(-acc[i][b][e]));
-            a += gate * gw_bf2f(Rt[b * d]);
+            const float rv = gw_bf2f(Rt[b * d]);
+            a += gate * (Sc ? (rv * __ldg(Sc + (size_t)p * 4 + b)) *
+                                  (1.f + __ldg(Hw + (size_t)b * d + c))
+                            : rv);
           }
           const float value = a / 4;
           Y[(size_t)p * d + c] = value;
@@ -2372,8 +2544,101 @@ __global__ void __launch_bounds__(NT)
       if (n < N)
 #pragma unroll
         for (int e = 0; e < 8; ++e)
-          if (p0 + e < P) Y[(size_t)(p0 + e) * N + n] = acc[i][j][e];
+          if (p0 + e < P) {
+            // Epi==3（B3 split-K 第二片）：原子加进第一片已写好的 Y。每个
+            // 输出元素两次 launch 各属唯一 CTA → 恰好一次 RMW，跨 run 逐
+            // bit 确定；与全 K 顺序不同（非逐 bit，KLD 门槛）。
+            if constexpr (Epi == 3)
+              atomicAdd(&Y[(size_t)(p0 + e) * N + n], acc[i][j][e]);
+            else
+              Y[(size_t)(p0 + e) * N + n] = acc[i][j][e];
+          }
     }
 }
 // [gemm-wmma-end]
 
+
+// R13 standalone candidate. Requires production bf2f(uint16_t).
+// Same 1024-thread element ownership, sum, shared reduction, rsqrt and output
+// expression as k_rmsnorm_zc_grouped<false>, with exact BF16 expansion at load.
+// Launch grid(P * ngroups), block(1024); gsize=2560/ngroups4 or10240/ngroups1.
+// Output is FP32, not the BF16 output of k_rmsnorm_zc_grouped_bf16.
+namespace r13tap {
+__global__ void norm_bf16_to_f32(const uint16_t* __restrict__ x,
+                               const float* __restrict__ w,
+                               float* __restrict__ out, int gsize, float eps,
+                               int ngroups) {
+  const uint16_t* xg = x + (size_t)blockIdx.x * gsize;
+  const float* wg = w + (size_t)(blockIdx.x % ngroups) * gsize;
+  float* og = out + (size_t)blockIdx.x * gsize;
+  __shared__ float sm[1024];
+  int t = threadIdx.x;
+  float ss = 0.f;
+  for (int i = t; i < gsize; i += blockDim.x) {
+    float value = bf2f(xg[i]);
+    ss += value * value;
+  }
+  sm[t] = ss;
+  __syncthreads();
+  for (int off = blockDim.x / 2; off > 0; off >>= 1) {
+    if (t < off) sm[t] += sm[t + off];
+    __syncthreads();
+  }
+  float inv = rsqrtf(sm[0] / gsize + eps);
+  for (int i = t; i < gsize; i += blockDim.x) {
+    float value = bf2f(xg[i]) * inv * (1.f + wg[i]);
+    og[i] = value;
+  }
+}
+}  // namespace r13tap
+
+// R15 dual-output norm: same 1024-thread reduction and FP32 expression
+// as the extracted R13 norm; keep FP32 output and emit its existing f2bf RNE
+// conversion in the same launch. Requires the production f2bf and bf2f helpers.
+namespace r15tap {
+__global__ void norm_bf16_dual_output(const uint16_t* __restrict__ x,
+                                    const float* __restrict__ w,
+                                    float* __restrict__ out,
+                                    uint16_t* __restrict__ out_bf16,
+                                    int gsize, float eps, int ngroups) {
+  const uint16_t* xg = x + (size_t)blockIdx.x * gsize;
+  const float* wg = w + (size_t)(blockIdx.x % ngroups) * gsize;
+  float* og = out + (size_t)blockIdx.x * gsize;
+  uint16_t* bg = out_bf16 + (size_t)blockIdx.x * gsize;
+  __shared__ float sm[1024];
+  int t = threadIdx.x;
+  float ss = 0.f;
+  for (int i = t; i < gsize; i += blockDim.x) {
+    float value = bf2f(xg[i]);
+    ss += value * value;
+  }
+  sm[t] = ss;
+  __syncthreads();
+  for (int off = blockDim.x / 2; off > 0; off >>= 1) {
+    if (t < off) sm[t] += sm[t + off];
+    __syncthreads();
+  }
+  float inv = rsqrtf(sm[0] / gsize + eps);
+  for (int i = t; i < gsize; i += blockDim.x) {
+    float value = bf2f(xg[i]) * inv * (1.f + wg[i]);
+    og[i] = value;
+    bg[i] = f2bf(value);
+  }
+}
+}  // namespace r15tap
+
+// B3 split-K：X[P,K] bf16 重排成 2 个连续列切片 Xs = [P,K/2][P,K/2]
+//（k1 (2560,6144) 专用；proto 证明加速来自 X 连续化，W 维持 strided 原布局）。
+__global__ void k_splitk_repack2(const uint16_t* __restrict__ X,
+                                 uint16_t* __restrict__ Xs, int P, int K) {
+  const int rpw = K / 8, hpw = K / 16;  // uint4 数：每行 / 每半行
+  const size_t tot = (size_t)P * rpw;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < tot;
+       i += (size_t)gridDim.x * blockDim.x) {
+    const size_t p = i / rpw;
+    const int r = (int)(i % rpw);
+    const int s = r >= hpw;
+    ((uint4*)Xs)[s * ((size_t)P * hpw) + p * hpw + (r - s * hpw)] =
+        ((const uint4*)X)[i];
+  }
+}

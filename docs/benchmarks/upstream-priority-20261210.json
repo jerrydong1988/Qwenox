@@ -1,0 +1,352 @@
+{
+  "date": "2026-12-10",
+  "baseline": "f1c404f55e5dc57664f6592544aafa0e23852b44",
+  "branch": "codex/qwen38-27b",
+  "upstream_base": "75ad85f3e35826f6f582a57cbe88d5d080ab7582",
+  "upstream_head": "90c4100c23905d2116c3a37971c172ca23209e8b",
+  "release": {
+    "tag": "v0.1.8",
+    "commit": "1b08e02ebe85a217599e4405bf3a7afca2e8884b",
+    "post_release_commits": 1
+  },
+  "commits_in_range": 120,
+  "merge_commits": 1,
+  "other_branch_tips_in_main": true,
+  "commits_by_interval": {
+    "v0.1.5..v0.1.6": 44,
+    "v0.1.6..v0.1.6-fix": 3,
+    "v0.1.6-fix..v0.1.7": 64,
+    "v0.1.7..v0.1.8": 8,
+    "v0.1.8..origin/main": 1
+  },
+  "review_groups": {
+    "backported": [
+      "69bc322",
+      "d0f780a",
+      "3aeff62",
+      "f955e77",
+      "8b5e61a",
+      "56b0642",
+      "185fbc9"
+    ],
+    "Qwen4-35B geometry, templates and model-specific dependents": [
+      "297e6e4",
+      "1d34dbe",
+      "08bb5b1",
+      "eb6514d",
+      "8b98de9",
+      "5781701",
+      "32b6120",
+      "d1f0c64",
+      "4604130",
+      "c6154cb",
+      "69b23aa",
+      "826b953",
+      "c60c3c7",
+      "2a58d7f",
+      "1f92c97",
+      "0329f22",
+      "aac5c86",
+      "4e33c95",
+      "5903a6d",
+      "fdf9e25",
+      "ffba19f",
+      "11bef5e",
+      "2c1353a",
+      "952e836",
+      "f7cc183",
+      "3c603c7",
+      "ec87633",
+      "90c4100"
+    ],
+    "GGUF/HGN packing, compressed weights, calibration and optional precision modes": [
+      "71e7e6e",
+      "ba723ad",
+      "cffd181",
+      "bd8423b",
+      "391e287",
+      "0d09670",
+      "238537d",
+      "46c9957",
+      "5e1b105",
+      "9e07055",
+      "6d9218d",
+      "3753b88",
+      "e6f894b",
+      "ce92e73",
+      "7226fb0",
+      "ba3f84e",
+      "f770c97",
+      "8e507ee",
+      "01c5bc4",
+      "a055f58",
+      "66bc50b",
+      "5a57e67",
+      "ebaf95b",
+      "bedce73"
+    ],
+    "GPU execution, scheduling and power tuning requiring matched workload validation": [
+      "fef639d",
+      "0e77804",
+      "c99fe30",
+      "3cd1289",
+      "bbf42ec",
+      "e34f710",
+      "4ef36b1",
+      "4a76492",
+      "3730965",
+      "b0edcda",
+      "76a5b4d",
+      "41f6c06",
+      "818d8d2",
+      "3f7adb2",
+      "741967e",
+      "7dc5014",
+      "05886b5",
+      "2c6df54",
+      "5c84950",
+      "c3e7e57"
+    ],
+    "Cache encoding and persistent state compatibility": [
+      "dfc0b2a",
+      "9a6fca6",
+      "549c4ba"
+    ],
+    "Full template renderer, sampler or operator override contracts": [
+      "5119d9a",
+      "6d6fd5b",
+      "e7dc36b",
+      "f76a7d4",
+      "108d62d",
+      "1a6f63c"
+    ],
+    "UI, logging, or telemetry with separate local interfaces": [
+      "b283837",
+      "f8ce957",
+      "3c5c029",
+      "f241699",
+      "7c717e4",
+      "7f11922",
+      "7ded58c",
+      "b8b4821",
+      "d81d406",
+      "896333f",
+      "ffcc5de",
+      "93c07db"
+    ],
+    "Equivalent local capability, different contract, or absent upstream-only path": [
+      "fee0274",
+      "ba10dc7",
+      "f3deb98",
+      "e333edf",
+      "27b7c9e",
+      "d759d34",
+      "3e1f896",
+      "fc9e507"
+    ],
+    "Release, documentation and merged history": [
+      "6ab825c",
+      "b29a855",
+      "f2309c2",
+      "3d7482f",
+      "e861c1f",
+      "3048922",
+      "02bc641",
+      "50a0ff8",
+      "f019a79",
+      "2e16469",
+      "586d9ce",
+      "1b08e02"
+    ]
+  },
+  "local_geometry_headers": [
+    {
+      "file": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+      "architecture": "qwen4exp",
+      "embedding_length": 2048,
+      "block_count": 41,
+      "expert_count": 256,
+      "expert_used_count": 8,
+      "expert_feed_forward_length": 512,
+      "context_length": 1048576
+    },
+    {
+      "file": "Qwen3.8-Flash-Next-Uncensored-Q4_K_M-00001-of-00003.gguf",
+      "architecture": "qwen4exp",
+      "embedding_length": 2560,
+      "block_count": 48,
+      "expert_count": 512,
+      "expert_used_count": 10,
+      "expert_feed_forward_length": 640,
+      "context_length": 262144
+    }
+  ],
+  "tested_binary_sha256": {
+    "engine.exe": "20c3508b21d6020275c076efc154263b628dcf8eea81ddb0a0c47266380a8a0b",
+    "ktest.exe": "5fe34f0705e151fca46e518c4c9b3ad9c3a86444e942e7a2672373fd8bc76124",
+    "api.exe": "ab8ba83b5a2da517dd37be7115430058d2e76667a34f86a08bc24fb424cc8c9a",
+    "start_win.exe": "0abeef1d446a1985b7de0091e62be136503a4cd782f246b03e81178b3d25dfd3",
+    "memory-probe.exe": "3a3ef6d1a8150118ca344599dc2d9e70e293b1b76df265baa77864b997c66a85",
+    "bench.exe": "b81895f551c5d8eec20e8f76b6c673455417ee563c36f7067cb010705d969845"
+  },
+  "gpu": {
+    "platform": "Windows gfx1151",
+    "passed_checks": 267,
+    "boundary_blocks": [
+      65535,
+      65536
+    ],
+    "shifted_nonpaged_and_reordered_paged_bit_identical": true
+  },
+  "gguf": {
+    "weights": "Qwen3.8-Flash-Next-Uncensored-Q4_K_M-00001-of-00003.gguf",
+    "mtp": "Qwen3.8-Flash-Next-Uncensored-MTP-draft.gguf",
+    "slots": 2,
+    "context": 4096,
+    "quantized_paged_attention": "baseline ordinary, candidate union enabled",
+    "prompt_sizes": [
+      320,
+      2053
+    ],
+    "evicted_turn": {
+      "baseline": {
+        "prompt": 320,
+        "generated": 6,
+        "cache_hit": 320,
+        "answer": [
+          248046
+        ]
+      },
+      "candidate": {
+        "prompt": 320,
+        "generated": 6,
+        "cache_hit": 325,
+        "answer": [
+          248046
+        ]
+      }
+    },
+    "sparse_and_continuation_tokens_identical": true,
+    "tokenizer_conflict_ids_for_Q": [
+      [
+        1105
+      ],
+      [
+        48
+      ]
+    ],
+    "short_chat": {
+      "answer": "42",
+      "finish": "stop",
+      "usage": {
+        "prompt_tokens": 28,
+        "completion_tokens": 2,
+        "total_tokens": 30
+      }
+    }
+  },
+  "ngram_speculative_counters": {
+    "old": [
+      {
+        "rounds": 2,
+        "accepted": 6,
+        "proposed": 6,
+        "serial_fallback": 1,
+        "reported_accepted": 7
+      },
+      {
+        "rounds": 2,
+        "accepted": 6,
+        "proposed": 6,
+        "serial_fallback": 1,
+        "reported_accepted": 7
+      },
+      {
+        "rounds": 2,
+        "accepted": 6,
+        "proposed": 6,
+        "serial_fallback": 1,
+        "reported_accepted": 7
+      },
+      {
+        "rounds": 2,
+        "accepted": 3,
+        "proposed": 6,
+        "serial_fallback": 4,
+        "reported_accepted": 7
+      }
+    ],
+    "new": [
+      {
+        "rounds": 2,
+        "accepted": 6,
+        "proposed": 6,
+        "serial_fallback": 1,
+        "reported_accepted": 6
+      },
+      {
+        "rounds": 2,
+        "accepted": 6,
+        "proposed": 6,
+        "serial_fallback": 1,
+        "reported_accepted": 6
+      },
+      {
+        "rounds": 2,
+        "accepted": 6,
+        "proposed": 6,
+        "serial_fallback": 1,
+        "reported_accepted": 6
+      },
+      {
+        "rounds": 2,
+        "accepted": 3,
+        "proposed": 6,
+        "serial_fallback": 4,
+        "reported_accepted": 3
+      }
+    ]
+  },
+  "mtp_drivers_checked": [
+    "greedy MTP",
+    "sampled MTP",
+    "greedy chain",
+    "sampled chain"
+  ],
+  "host_checks": [
+    "tokenizer-sources",
+    "memory-parity",
+    "api-disconnect",
+    "api-auth",
+    "api-capacity",
+    "api-token-cache",
+    "build-native-memory",
+    "plan-0",
+    "plan-1",
+    "native-memory",
+    "host-contracts"
+  ],
+  "validation_scope": {
+    "Windows": [
+      "native engine, HTTP API, supervisor, memory probe and bench",
+      "real Flash GGUF service, paged and contiguous GPU kernel checks",
+      "Flash HGN and Flash GGUF host admission"
+    ],
+    "Linux": "WSL Bash launch arguments and checks with stub processes",
+    "target": "local maintained source branch",
+    "deployment_performed": false,
+    "long_context_performance_measured": false
+  },
+  "real_bench_smoke": {
+    "prefill_tokens": 32,
+    "requested_tokens_per_decode_case": 8,
+    "decode_cases": [
+      "python-code",
+      "creative-writing",
+      "common-sense-qa"
+    ],
+    "hgn_and_gguf_both_present": true,
+    "format_marker": "gguf",
+    "external_tokenizer_dir_present": false
+  }
+}

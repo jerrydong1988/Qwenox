@@ -6,5 +6,18 @@ start_win.exe
 __pycache__/
 data/kvsnap
 data/ppbench/
+data/kld/
 data/*.bin
 .rocprofv3
+
+# Local speculative-validation outputs can contain prompts and raw model state.
+/spec-validation-results/
+
+# Generated web launcher assets and local profile state.
+/src/launcher_static_gen.inc
+/launcher_settings.exe
+/data/launcher-profiles.json
+/service.conf.bak
+
+# Local visual verification captures; durable design records stay tracked.
+/.impeccable/review/

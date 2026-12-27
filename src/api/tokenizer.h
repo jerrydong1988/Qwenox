@@ -27,6 +27,17 @@
 //  - Added (special) tokens are extracted longest-match-first from the raw
 //    text before normalization/BPE, even when add_special_tokens=false
 //    (that flag is a no-op here: the post-processor adds nothing).
+//    encode*/exclude_added skips matching the listed added-token ids, so
+//    their literal text goes through plain BPE instead (used to keep
+//    user-typed <|image_pad|>/<|video_pad|> from becoming real vision
+//    placeholder ids; the vision path inserts those programmatically).
+//  - encode_with_offsets(..., literal) takes the client-content byte ranges
+//    of a rendered chat prompt (chat_template RenderResult::literal): an
+//    added token whose text overlaps such a range BPEs as ordinary text,
+//    except inside a keep_plain range, where non-special added tokens
+//    (<think>, <tool_call>) are still recognized. Pieces are not split at
+//    range boundaries, so text without literal control strings encodes
+//    exactly as without the ranges.
 //  - decode(skip_special_tokens=true) drops only added tokens flagged
 //    special=true; non-special added tokens like `<tool_call>` survive as
 //    literal text.
@@ -45,6 +56,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace gdec {
@@ -55,23 +67,57 @@ struct TokenSpan {
     size_t end;    // byte offset in the input text (exclusive)
 };
 
+// A byte range of client-supplied text inside a rendered prompt. keep_plain:
+// non-special added tokens stay recognized (assistant history, which holds
+// the model's own <think>/<tool_call> ids decoded back to text).
+struct LiteralRange {
+    size_t begin;
+    size_t end;
+    bool keep_plain;
+};
+
 class Tokenizer {
   public:
     // Loads <dir>/tokenizer.json. Returns false on error (message in `err`).
     bool load(const std::string& dir, std::string* err = nullptr);
 
+    // Loads the tokenizer embedded in a GGUF file's metadata
+    // (tokenizer.ggml.tokens / token_type / merges). The metadata is
+    // synthesized into the tokenizer.json shape and goes through the exact
+    // same construction path as load(), so encode/decode behavior is
+    // identical for the same model. Only the first shard is read.
+    bool load_gguf(const std::string& path, std::string* err = nullptr);
+
+    // A GGUF supplies its own vocabulary. Older GGUFs may need the configured
+    // HF directory or the bundled one. A directory source is itself authoritative.
+    // The 35B API also reads chat_template.jinja from an explicit directory.
+    bool load_preferred(const std::string& source, const std::string& fallback_dir,
+                        const std::string& bundled_dir, std::string* err = nullptr);
+
     // Encode text to token ids. `add_special_tokens` is accepted for API
     // parity with HF; this model's post-processor never adds tokens, and
-    // added tokens appearing literally in the text are always recognized.
-    std::vector<int> encode(const std::string& text,
-                            bool add_special_tokens = false) const;
+    // added tokens appearing literally in the text are always recognized
+    // (except the ids in `exclude_added`, which BPE as ordinary text).
+    std::vector<int> encode(
+        const std::string& text, bool add_special_tokens = false,
+        const std::unordered_set<int>* exclude_added = nullptr) const;
 
     // Like encode(), but also reports the byte span of each token in the
     // original input text. When NFC normalization rewrites a span, the
     // reported offsets are interpolated from the surrounding codepoints
     // (exact whenever normalization is the identity on that span).
+    // `literal` (sorted, disjoint) limits where added tokens are recognized;
+    // see the header notes.
     std::vector<TokenSpan> encode_with_offsets(
-        const std::string& text, bool add_special_tokens = false) const;
+        const std::string& text, bool add_special_tokens = false,
+        const std::unordered_set<int>* exclude_added = nullptr,
+        const std::vector<LiteralRange>* literal = nullptr) const;
+
+    // The added tokens encode_with_offsets(text, false, exclude_added,
+    // literal) would produce, in order, without running BPE.
+    std::vector<TokenSpan> added_matches(
+        const std::string& text, const std::unordered_set<int>* exclude_added = nullptr,
+        const std::vector<LiteralRange>* literal = nullptr) const;
 
     // Decode token ids back to text. skip_special_tokens drops added tokens
     // flagged special=true. Ill-formed UTF-8 byte runs become U+FFFD
@@ -93,6 +139,9 @@ class Tokenizer {
     // so the text after one encodes independently of the text before it.
     bool is_added_token(int id) const { return added_special_.count(id) != 0; }
     int vocab_size() const { return static_cast<int>(id_to_token_.size()); }
+#ifdef QWENOX_QWEN4_API
+    const std::string& chat_template() const { return chat_template_; }
+#endif
     int eos_token_id() const { return eos_id_; }   // <|im_end|>
     int pad_token_id() const { return pad_id_; }   // <|endoftext|>
 
@@ -103,11 +152,19 @@ class Tokenizer {
         bool special;
     };
 
+    // load()/load_gguf() 共用的构造路径：解析 tokenizer.json 形态的 JSON 文本。
+    bool from_json_text(const std::string& text, const std::string& src,
+                        std::string* err);
+
     std::unordered_map<std::string, int> vocab_;      // token str -> id
+#ifdef QWENOX_QWEN4_API
+    std::string chat_template_;
+#endif
     std::vector<std::string> id_to_token_;            // id -> token str
     // Merge table: (left_id, right_id) -> (rank << 32) | merged_id.
     std::unordered_map<uint64_t, uint64_t> merges_;
     std::vector<AddedToken> added_;                   // sorted longest-first
+    bool added_first_[256] = {};                      // first bytes of added_
     std::unordered_map<int, bool> added_special_;     // id -> special flag
     std::unordered_map<std::string, int> added_ids_;  // content -> id
     int eos_id_ = -1;
@@ -115,6 +172,10 @@ class Tokenizer {
 
     void bpe(const std::string& pretoken_alphabet, std::vector<int>* out,
              std::vector<uint32_t>* token_char_lens) const;
+    // The added token encode recognizes at text[pos], or nullptr.
+    const AddedToken* match_added(const std::string& text, size_t pos,
+                                  const std::unordered_set<int>* exclude_added,
+                                  const std::vector<LiteralRange>* literal) const;
 };
 
 }  // namespace gdec

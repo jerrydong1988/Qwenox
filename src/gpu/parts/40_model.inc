@@ -1,3 +1,33 @@
+// Preserve previously encoded images when the request outgrows its buffer.
+static void grow_image_embeddings(uint16_t*& d_img_emb, size_t& img_emb_cap,
+                                  size_t emb_off, size_t M, int P) {
+  if (emb_off + (size_t)M > img_emb_cap) {
+    // Previous images are consumed only at prefill, after all images are encoded.
+    size_t ncap = std::max<size_t>(emb_off + M, 4096);
+    uint16_t* nbuf = nullptr;
+    const size_t bytes = ncap * 2560 * 2;
+    static std::atomic<bool> test_fired{false};
+    const char* test = getenv("QWENOX_VISION_EMBED_OOM");
+    const bool inject = test && atoi(test) != 0 && !test_fired.exchange(true);
+    hipError_t error = hipSuccess;
+    if (inject) {
+      fprintf(stderr, "vision: injected allocation failure at d_img_emb (P=%d)\n", P);
+      error = hipErrorMemoryAllocation;
+    } else {
+      error = hipMalloc(&nbuf, bytes);
+    }
+    if (error != hipSuccess)
+      vision_alloc_fail("d_img_emb", bytes, P, error, memstats_snapshot());
+    if (d_img_emb && emb_off)
+      CK(hipMemcpy(nbuf, d_img_emb, emb_off * 2560 * 2, hipMemcpyDeviceToDevice));
+    if (d_img_emb) (void)hipFree(d_img_emb);
+    d_img_emb = nbuf;
+    img_emb_cap = ncap;
+  }
+}
+
+#include "../iproj_policy.h"
+
 // Concurrent serve (GDEC_PARALLEL > 1): thrown by kv_reserve / kv_cow when the
 // shared KV pool cannot back this sequence's rows (the later request loses),
 // and by the serve yield hook when another request aborted this one. Always
@@ -6,7 +36,222 @@ struct KvOverflow : std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// Prompt-only cancellation at a completed chunk boundary. Speculative verify
+// calls leave the per-call flag null and keep their existing rollback boundary.
+struct ReqCancelled : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
 struct GpuModel {
+
+  // Diagnostic-only, serve prompt / one slot. Timings are same-stream intervals,
+  // not pure kernel busy time: host submission gaps and pre-existing waits may
+  // be included. Child stages overlap their parent and must not be summed twice.
+  // Allocate timing events before the chunk's first marker, never per operator.
+  struct PrefillGpuProfile {
+    enum Stage {
+      Chunk, Embed, Ple, PleWait, PleDevice, Gr, Gdn, Qsa, QsaIndexPrep, QsaGather,
+      QsaScoreSelect, QsaFlash, Moe, RouterTopk, RouterGroup, V2Compute,
+      SharedExpert, Head, Tap, Handoff,
+      GdnInput, GdnPrep, GdnCore, GdnNorm, GdnOut,
+      GrScatterNormInject, GrMixDown, GrActCast, GrMixUp,
+      ExpertRotateIn, ExpertGu, ExpertActivation, ExpertDown, ExpertReduce, ExpertRotateOut, ExpertReduceRotate, ExpertGuActivation, Count
+    };
+    struct Record {
+      hipEvent_t start = nullptr, stop = nullptr;
+      Stage stage = Chunk;
+      std::chrono::steady_clock::time_point host_start;
+      double host_ms = 0;
+      bool closed = false;
+    };
+    std::vector<Record> records;
+    size_t used = 0;
+    hipStream_t stream = nullptr;
+    void init(size_t capacity, hipStream_t st) {
+      stream = st;
+      records.resize(capacity);
+      for (auto& r : records) {
+        CK(hipEventCreate(&r.start));
+        CK(hipEventCreate(&r.stop));
+      }
+    }
+    ~PrefillGpuProfile() noexcept {
+      for (auto& r : records) {
+        if (r.start) (void)hipEventDestroy(r.start);
+        if (r.stop) (void)hipEventDestroy(r.stop);
+      }
+    }
+    size_t begin(Stage stage) {
+      if (used == records.size())
+        throw std::runtime_error("prefill profile event capacity exceeded");
+      const size_t id = used++;
+      Record& r = records[id];
+      r.stage = stage;
+      r.host_start = std::chrono::steady_clock::now();
+      CK(hipEventRecord(r.start, stream));
+      return id;
+    }
+    void end(size_t id) noexcept {
+      Record& r = records[id];
+      if (r.closed) return;
+      CK(hipEventRecord(r.stop, stream));
+      r.host_ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - r.host_start).count();
+      r.closed = true;
+    }
+    PrefillGpuProfile() = default;
+    PrefillGpuProfile(const PrefillGpuProfile&) = delete;
+    PrefillGpuProfile& operator=(const PrefillGpuProfile&) = delete;
+  };
+  PrefillGpuProfile* prefill_profile_ = nullptr;  // valid only inside one chunk
+  struct PrefillProfileSpan {
+    PrefillGpuProfile* owner;
+    size_t id = 0;
+    PrefillProfileSpan(PrefillGpuProfile* p, PrefillGpuProfile::Stage stage)
+        : owner(p) { if (owner) id = owner->begin(stage); }
+    void stop() noexcept { if (owner) { owner->end(id); owner = nullptr; } }
+    ~PrefillProfileSpan() noexcept { stop(); }
+    PrefillProfileSpan(const PrefillProfileSpan&) = delete;
+    PrefillProfileSpan& operator=(const PrefillProfileSpan&) = delete;
+  };
+  static bool prefill_profile_enabled() {
+    static const bool enabled = [] {
+      const char* e = getenv("GDEC_PREFILL_PROFILE");
+      return e && !strcmp(e, "1");
+    }();
+    return enabled;
+  }
+  // Low-overhead production diagnostics. These are host elapsed intervals,
+  // NOT kernel busy time; no event allocation or additional GPU sync is added.
+  // Keep the detailed event profiler opt-in for a targeted replay.
+  static bool request_timing_enabled() {
+    static const bool on = !env_zero("GDEC_REQUEST_TIMING");
+    return on;
+  }
+  // Requires the parent prompt profiler; no events when either flag is off.
+  static bool prefill_gdn_profile_enabled() {
+    static const bool enabled = [] {
+      const char* e = getenv("GDEC_GDN_PROFILE");
+      return e && !strcmp(e, "1");
+    }();
+    return enabled;
+  }
+  static bool prefill_gr_profile_enabled() {
+    static const bool enabled = [] {
+      const char* e = getenv("GDEC_GR_PROFILE");
+      return e && !strcmp(e, "1");
+    }();
+    return enabled;
+  }
+  static bool prefill_expert_profile_enabled() {
+    static const bool enabled = [] {
+      const char* e = getenv("GDEC_EXPERT_PROFILE");
+      return e && !strcmp(e, "1");
+    }();
+    return enabled;
+  }
+  struct PrefillChunkProfile {
+    GpuModel& m;
+    PrefillGpuProfile owner;
+    PrefillGpuProfile* previous = nullptr;
+    bool active = false, reported = false;
+    int base, rows;
+    size_t total = 0;
+    double setup_ms = 0;
+    double ple_prepare_ms = -1, ple_join_ms = -1;
+    PrefillChunkProfile(GpuModel& model, int b, int p, bool final)
+        : m(model), base(b), rows(p) {
+      if (!prefill_profile_enabled() || !final || m.prog_total <= 0 ||
+          m.nslots != 1 || m.spec_snap || m.spec_fp32_active ||
+          m.ngram_verify_active || m.prefill_profile_) return;
+      const auto setup = std::chrono::steady_clock::now();
+      // A fixed number of scopes per layer, never one per token/expert/block.
+      // Worst-case extra scopes per layer; allocate before all timing.
+      const size_t per_layer = 12 + (prefill_gdn_profile_enabled() ? 5 : 0) +
+          (prefill_gr_profile_enabled() ? 12 : 0) +
+          (prefill_expert_profile_enabled() ? 6 : 0);
+      // Two extra PLE intervals in addition to the parent fixed slack.
+      owner.init((size_t)g_cfg.layers * per_layer + 34, g_str);
+      setup_ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - setup).count();
+      previous = m.prefill_profile_;
+      m.prefill_profile_ = &owner;
+      active = true;
+      total = owner.begin(PrefillGpuProfile::Chunk);
+    }
+    void close_gpu_span() noexcept { if (active) owner.end(total); }
+    // Must run after the existing chunk readback OR equivalent completion
+    // barrier (e.g. an intermediate-head omission). Never adds a synchronization.
+    void report_after_existing_sync() {
+      if (!active) return;
+      const double wall_ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - owner.records[total].host_start).count();
+      double gpu[PrefillGpuProfile::Count] = {}, host[PrefillGpuProfile::Count] = {};
+      unsigned calls[PrefillGpuProfile::Count] = {};
+      unsigned invalid = 0;
+      for (size_t i = 0; i < owner.used; ++i) {
+        const auto& r = owner.records[i];
+        // A changed caller must not accidentally turn this into an extra wait.
+        if (!r.closed || hipEventQuery(r.stop) != hipSuccess) { ++invalid; continue; }
+        float ms = 0;
+        if (hipEventElapsedTime(&ms, r.start, r.stop) != hipSuccess ||
+            !iproj_policy::valid_duration(ms, true)) { ++invalid; continue; }
+        gpu[r.stage] += ms;
+        host[r.stage] += r.host_ms;
+        ++calls[r.stage];
+      }
+      static const char* names[PrefillGpuProfile::Count] = {
+        "chunk", "embed", "ple", "ple_wait", "ple_device", "gr", "attention_gdn", "attention_qsa",
+        "qsa_index_prep", "qsa_gather", "qsa_score_select", "qsa_flash",
+        "moe_inclusive", "router_logits_topk", "v2_router_group", "v2_wmma_compute",
+        "shared_expert", "lm_head", "mtp_tap", "state_handoff",
+        "gdn_input_proj", "gdn_conv_norm_gates", "gdn_recurrence",
+        "gdn_gatednorm", "gdn_output_proj",
+        "gr_scatter_norm_inject", "gr_mix_down", "gr_activation_cast", "gr_mix_up",
+        "expert_rotate_in", "expert_gu", "expert_activation_rotate",
+        "expert_down", "expert_reduce", "expert_rotate_out", "expert_reduce_rotate", "expert_gu_activation"
+      };
+      fprintf(stderr, "[prefill-prof] req=%lld base=%d P=%d tail_begin=%d "
+              "tap=%d bf16=%d slots=%d cpu_wall_ms=%.6f event_setup_ms=%.6f "
+              "spans=%zu invalid=%u ple_prepare_ms=%.6f ple_join_ms=%.6f diagnostics_only=1\n",
+              (long long)m.prog_req, base, rows, m.mtp_tail_begin,
+              (int)(m.mtp_tap_capture && base >= m.mtp_tail_begin),
+              (int)m.batch_bf16(), m.nslots, wall_ms, setup_ms, owner.used, invalid,
+              ple_prepare_ms, ple_join_ms);
+      if (prefill_gdn_profile_enabled()) {
+        const char* core = m.gdn_loop ? "loop" : m.gdn_nosplit ? "chunk_fp32" :
+                           m.gdn_fused ? "fused" : m.gdn_pipe2 ? "split_pipe2" : "split_fp32";
+        fprintf(stderr, "[gdn-prof-config] req=%lld base=%d P=%d core=%s "
+                "fused=%d nosplit=%d stream=%d pipe=%d pipe2=%d wave=%d window_chunks=%d "
+                "diagnostics_only=1\n",
+                (long long)m.prog_req, base, rows, core, (int)m.gdn_fused,
+                (int)m.gdn_nosplit, (int)m.gdn_stream, (int)m.gdn_pipe,
+                (int)m.gdn_pipe2, (int)m.gdn_wave, m.gdn_window_chunks);
+      }
+      for (int s = 0; s < PrefillGpuProfile::Count; ++s)
+        if (calls[s])
+          fprintf(stderr, "[%s] req=%lld base=%d P=%d stage=%s "
+                  "calls=%u gpu_interval_ms=%.6f host_scope_ms=%.6f\n",
+                  s >= PrefillGpuProfile::ExpertRotateIn ? "expert-prof-stage" :
+                  s >= PrefillGpuProfile::GrScatterNormInject ? "gr-prof-stage" :
+                  s >= PrefillGpuProfile::GdnInput ? "gdn-prof-stage" : "prefill-prof-stage",
+                  (long long)m.prog_req, base, rows, names[s], calls[s], gpu[s], host[s]);
+      reported = true;
+    }
+    ~PrefillChunkProfile() noexcept {
+      if (!active) return;
+      m.prefill_profile_ = previous;
+      if (!reported)
+        fprintf(stderr, "[prefill-prof] req=%lld base=%d P=%d aborted=1 "
+                        "spans=%zu diagnostics_only=1\n",
+                (long long)m.prog_req, base, rows, owner.used);
+      // owner destroys all successfully created events on normal and C++
+      // exception exits. No forced stream/device synchronization is added.
+    }
+    PrefillChunkProfile(const PrefillChunkProfile&) = delete;
+    PrefillChunkProfile& operator=(const PrefillChunkProfile&) = delete;
+  };
+
   const Checkpoint& ckpt;
   bool ple_on = true;
   int maxctx;
@@ -32,6 +277,7 @@ struct GpuModel {
 
   // device state
   float *d_R, *d_Rhat, *d_x, *d_y, *d_emb;
+  float *d_v2_x=nullptr,*d_v2_pairs=nullptr,*d_v2_gu=nullptr,*d_v2_hid=nullptr;
   float *d_t320, *d_G, *d_w4;
   float *d_qkv, *d_g48, *d_beta48, *d_z;  // GDN scratch (z also used by QSA gate)
   float* d_S = nullptr;                   // (gdn_layers, 48, 128, 128)
@@ -44,9 +290,19 @@ struct GpuModel {
   uint16_t *d_vcbt = nullptr;  // optional BF16 V cache: [block][kvh][dim][slot]
   float *d_qg, *d_qs, *d_gs, *d_kb, *d_vb, *d_attn;
   float *d_pacc = nullptr, *d_pml = nullptr;  // QSA decode flash-decoding partials
+  int qsa_split_rows = 1;  // partial scratch rows; legacy decode uses row zero
   float *d_iproj = nullptr, *d_iq = nullptr, *d_ik = nullptr;
   float *d_iraw = nullptr, *d_inorm = nullptr, *d_iscores = nullptr;
   float* d_iw = nullptr;
+  // C1 f16 indexer: f16 twins of d_iq / d_ik / d_ikg（RNE 自同一份 fp32 值），
+  // 打分走 k_index_scores_wmma16<false>，score 复用 d_iscores 内存按 f16 存，
+  // select 走 ST=__half 变体。原型（logs/c1_f16_proto1.log）：重合率
+  // 0.99886-0.99992 ≥ 0.995 门，x1.93-2.00 vs t64。GDEC_INDEX_F16=0 退出；
+  // 其余 index 旧开关（OLDSEL/SCORE64=0/SEL2P=0）任一出现即整路回 fp32。
+  uint16_t *d_iqh = nullptr, *d_ikh = nullptr, *d_ikgh = nullptr;
+  bool index_f16() const {
+    return d_iqh != nullptr;
+  }
   // Block ranking is sensitive to projection rounding; retain FP32 here.
   bool index_f32 = getenv("GDEC_INDEX_BF16") == nullptr;
   bool index_fused2 = getenv("GDEC_INDEX_FUSED2") != nullptr;
@@ -55,10 +311,29 @@ struct GpuModel {
   // GDEC_INDEX_SCORE64=0 -> old k_index_scores_tiled; GDEC_INDEX_SEL2P=0 ->
   // old selector for n > 8192 (stream / rocPRIM per GDEC_INDEX_STREAM_SELECT).
   bool index_score64 = !env_zero("GDEC_INDEX_SCORE64");
+  // Opt-in only: regular big-prefill score64 reads physical keys directly.
+  bool index_score_paged = getenv("GDEC_INDEX_SCORE_PAGED") &&
+                           !strcmp(getenv("GDEC_INDEX_SCORE_PAGED"), "1");
   bool index_sel2p = !env_zero("GDEC_INDEX_SEL2P");
+  static bool env_one(const char* key) {
+    const char* value = getenv(key);
+    return value && !strcmp(value, "1");
+  }
   static bool env_zero(const char* k) {
     const char* v = getenv(k);
     return v && v[0] == '0' && v[1] == 0;
+  }
+  // B3 split-K 门控（d_skx 分配与 gemm() dispatch 共用）：k1 (2560,6144)
+  // 在 P>=8192 时把 X 重排成 2 个连续 K=3072 切片跑两次 + slice1 原子加。
+  // proto（tools/b3_splitk_proto.cu，logs/b3_splitk3.log）：16K 下
+  // 14.5+0.5 ms vs 16.4 ms（x1.13）；收益来自 X 连续切片，strided 版 x0.84
+  // 已否决。默认开，GDEC_GEMM_SPLITK=0 退出。
+  static bool gemm_splitk_on() {
+    static const bool on = getenv("GDEC_GEMM_WMMA") != nullptr &&
+                           getenv("GDEC_GEMM_NO_K64") == nullptr &&
+                           getenv("GDEC_GEMM_RB") == nullptr &&
+                           !env_zero("GDEC_GEMM_SPLITK");
+    return on;
   }
   int* d_iselected = nullptr;
   int index_blocks = 0;
@@ -104,6 +379,18 @@ struct GpuModel {
   void yield_point() {
     if (yield_fn) yield_fn(*this);
   }
+  void spec_round_yield(int max_rows) {
+    yield_point();
+    // A large verifier cannot borrow the small workspace. Requeue before
+    // saving any shared checkpoint, not later inside prefill_batch().
+    while (spec_fp32_active && g_borrow_light && max_rows > conc_rmax_) {
+      if (!borrow_skip_fn) throw std::runtime_error("aligned verify cannot borrow this workspace");
+      if (getenv("GDEC_SPEC_TRACE") && !env_zero("GDEC_SPEC_TRACE"))
+        fprintf(stderr, "[spec-early-yield] slot=%d rows=%d rmax=%d\n",
+                bound_, max_rows, conc_rmax_);
+      borrow_skip_fn(*this);
+    }
+  }
   // D1b mid-chunk GPU lending (serve mode, nslots > 1): while a long prompt
   // chunk is enqueued layer by layer, queued decode workers may borrow the
   // GPU for light rounds (chunks of at most conc_rmax_ rows) running on a
@@ -137,8 +424,8 @@ struct GpuModel {
   bool qsa_wmma6 = qsa_wmma_btv && getenv("GDEC_QSA_WMMA6") != nullptr;
   // GDEC_QSA_UNION=1: 4-query 块并集 WMMA prefill（k_qsa_union_merge +
   // k_qsa_wmma_u），叠加在转置 V 路径上；组边缘回退 k_qsa_wmma<true>。
-  bool qsa_union = qsa_wmma_btv && getenv("GDEC_QSA_UNION") != nullptr;
-  uint16_t* d_ublk = nullptr;  // [ngroups][QSA_UCAP] 并集块号
+  bool qsa_union = qsa_wmma_btv && getenv("GDEC_QSA_UNION") && !env_zero("GDEC_QSA_UNION");
+  uint32_t* d_ublk = nullptr;  // [ngroups][QSA_UCAP] absolute block numbers
   uint16_t* d_umask = nullptr; // [ngroups][QSA_UCAP] 4 query x 4 slot 掩码
   int* d_ucount = nullptr;     // [ngroups] 并集块数（含 pad，4 的倍数）
   size_t qsa_vt_blocks = 0;
@@ -149,6 +436,28 @@ struct GpuModel {
   bool prefill_fused = getenv("GDEC_PREFILL_UNFUSED") == nullptr;
   bool gr_bf16 = getenv("GDEC_GR_BF16") != nullptr && prefill_fused;
   bool gr_scatter_norm = getenv("GDEC_GR_SCATTER_NORM") != nullptr || gr_bf16;
+  // Immutable policy plus a slot-local execution override. A yielding request
+  // must never change the configured layout seen by another sequence.
+  bool spec_precision_aligned = [] {
+    const char* mode = getenv("GDEC_SPEC_PRECISION");
+    if (!mode || !*mode || strcmp(mode, "legacy") == 0) return false;
+    if (strcmp(mode, "aligned") == 0) return true;
+    throw std::runtime_error("GDEC_SPEC_PRECISION must be legacy or aligned");
+  }();
+  // Opt-in numerical repair: generic BF16 MR retains the serial per-lane
+  // accumulator chain. Legacy policy and ordinary prefill keep their kernels.
+  bool spec_serial_order_mr = [] {
+    const char* e = getenv("GDEC_SPEC_SERIAL_ORDER_MR");
+    return e && strcmp(e, "1") == 0;
+  }();
+  bool spec_fp32_active = false;
+  bool spec_qsa_batch = getenv("GDEC_SPEC_QSA_BATCH") &&
+                        !env_zero("GDEC_SPEC_QSA_BATCH");
+  bool batch_bf16() const { return gr_bf16 && !spec_fp32_active; }
+  bool aligned_spec_active() const { return spec_precision_aligned && spec_fp32_active; }
+  bool serial_order_mr_active() const {
+    return aligned_spec_active() && spec_serial_order_mr;
+  }
   // Independent of GDEC_QSA_DENSE: dense used to force atomic MoE (and so lose
   // MoE_LT), which made it 2x slower in MoE and not a clean attention-only A/B.
   bool moe_deterministic = getenv("GDEC_MOE_ATOMIC") == nullptr;
@@ -174,11 +483,18 @@ struct GpuModel {
   // create/destroy per call (~55 ms per 8-token chunk of pure host time).
   struct LtEntry {
     hipblasLtMatmulAlgo_t algo;
+    bool from_bucket = false;
     hipblasLtMatmulDesc_t opd = nullptr;
     hipblasLtMatrixLayout_t Al = nullptr, Bl = nullptr, Cl = nullptr,
                           Dl = nullptr;
   };
   std::unordered_map<uint64_t, LtEntry> lt_algos;
+  struct LtBucket {
+    hipblasLtMatmulAlgo_t algo{};
+    bool found = false;
+  };
+  std::unordered_map<uint64_t, LtBucket> lt_buckets;
+#include "41_mtp_branch_strided.inc"
   int* d_posarr;   // [maxctx] d_posarr[i] = i
   int* d_ringarr;  // [maxctx] d_ringarr[i] = i % 9
   int* d_tokarr;   // [maxctx] prefill token ids
@@ -217,6 +533,9 @@ struct GpuModel {
   float* d_injp[2] = {nullptr, nullptr};
   int injp_cur = -1;
   std::string injp_for;
+  // B2-1: site whose HC write was already applied by the moe reduce
+  // (k_*_hc); the next gr_write_read_b on it runs y=nullptr (norm only).
+  std::string hcw_site_;
   std::unordered_map<std::string, uint16_t*> inj_wcache_;  // bf16 inject W per site
   float *d_qkvb, *d_zb, *d_g48b, *d_beta48b;
   float *d_qgb, *d_qsb, *d_gsb, *d_kbb, *d_vbb, *d_attnb;
@@ -232,9 +551,13 @@ struct GpuModel {
   uint16_t* d_wbf16;        // dequant workspace (64 MiB)
   uint16_t* d_xbf16;        // [maxctx, 10240] bf16 activations
   uint16_t* d_Rhatbf16 = nullptr;  // survives intermediate projection conversions
+  float* d_hcsc = nullptr;  // B2-2: [BP,4] rms inv scales（Rhat 不落盘时由 GEMM 现场归一化）
   // Non-cacheable gemm inputs (d_hidb, d_t320b, attn/conv outs) convert here so
   // they don't evict the d_xb/d_Rhatb cache entries in d_xbf16.
   uint16_t* d_xbf16b = nullptr;  // [maxctx, 6144] bf16
+  // B3 split-K: [BP, 6144] bf16，k1 (2560,6144) 的 X 重排成 2 个连续 K=3072
+  // 切片。层边界即死（仅单次 gemm 内活跃），与 d_wbf16 同理性不入 WS 小拷贝。
+  uint16_t* d_skx = nullptr;
   // GDEC_MOE_LT buffers (allocated only when enabled): gathered bf16 pair rows
   // and per-group dequant scratch.
   __hip_bfloat16* d_moexg = nullptr;   // [BP*topk, d]
@@ -282,7 +605,7 @@ struct GpuModel {
   int64_t ple_mult[3], ple_vsz[16], ple_voff[16];
   const Tensor* ple_table = nullptr;
   float ple_tscale = 1.f;
-  bool ple_iq4 = false;  // table is the GGUF IQ4_NL view (dtype 11, g_ple_rb 90)
+  int ple_gguf_type = -1;  // native GGUF row encoding, or -1 for HGN FP8
   int ple_ringpos = 0;           // host mirror for direct mode
   int* d_token = nullptr;        // device scalars for graph-replayable kernels
   int* d_pos = nullptr;
@@ -313,6 +636,11 @@ struct GpuModel {
   int mtp_norm_mode = 0;       // 0 = full-10240 RMSNorm (H1), 1 = 4x2560 (H2)
   int mtp_hagg_mode = 0;       // 0 = sum branches + repeat4, 1 = per-branch + bcast e
   int mtp_pos = 0;             // host mirror of the MTP stream position
+  // Opt-in serve-only cold-request experiment. [begin, mtp_pos) is the
+  // initialized MTP range; target KV/positions still cover the entire prompt.
+  // begin is fixed for the request (this is not a sliding-window cache).
+  int mtp_tail_begin = 0;
+  int mtp_tail_prompt_end = 0;  // N-1, final prompt row is consumed by mtp_step
   float* d_mR = nullptr;       // MTP hyper stream (10240)
   float* d_mRhat = nullptr;    // MTP normed stream (10240)
   float* d_mh = nullptr;       // input h-path accumulator (2560)
@@ -357,6 +685,13 @@ struct GpuModel {
   int64_t prog_req = -1;      // request id stamped on progress lines
   std::chrono::steady_clock::time_point prog_t0, prog_last;
   hipEvent_t prog_ev[64] = {};  // per-layer completion probes (DisableTiming)
+  // A GEN worker retains its own sink across slot yields. Do not put a
+  // connection callback in the shared model or persistent sequence state.
+  using PrefillProgressSink = std::function<void(int64_t, int64_t)>;
+  static PrefillProgressSink& prefill_progress_sink() {
+    static thread_local PrefillProgressSink sink;
+    return sink;
+  }
   int live_spec_rounds = 0;
   int live_spec_commits = 0;
   int live_spec_proposed = 0;
@@ -378,6 +713,11 @@ struct GpuModel {
   int* d_sm_cand_ids = nullptr;    // [SMS_ROWS][SMS_TCAP]
   float* d_sm_cand_vals = nullptr; // [SMS_ROWS][SMS_TCAP]
   int* d_sm_cand_n = nullptr;      // [SMS_ROWS]
+#ifdef _WIN32
+  using SamplerReadback = TopkReadback<SMS_ROWS, SMS_TCAP>;
+  SamplerReadback* h_sm_readback = nullptr;
+  SamplerReadback* d_sm_readback = nullptr;
+#endif
   int* d_sm_bids = nullptr;        // bias list (shared per round)
   float* d_sm_bvals = nullptr;
   int* d_sm_hids = nullptr;        // penalty list from sampler hist (shared)
@@ -421,11 +761,22 @@ struct GpuModel {
   }();
 
   explicit GpuModel(const Checkpoint& c, int mc) : ckpt(c), maxctx(mc) {
-    if (qsa_union && maxctx > 262144) {
-      fprintf(stderr, "qsa: disabling GDEC_QSA_UNION above 256K because its "
-                      "block ids are uint16\n");
-      qsa_union = false;
+    if (spec_precision_aligned) {
+      // GDN_LOOP omits speculative snapshots; QSA_LOOP bypasses the serial
+      // split-attention path. Small-MoE ablations change arithmetic with P.
+      if (getenv("GDEC_GDN_LOOP"))
+        throw std::runtime_error("aligned precision is incompatible with GDEC_GDN_LOOP");
+      if (getenv("GDEC_QSA_LOOP"))
+        throw std::runtime_error("aligned precision is incompatible with GDEC_QSA_LOOP");
+      for (const char* name : {"GDEC_V2_SMALL_EXACT", "GDEC_V2_SMALL_DOT_EXACT",
+                               "GDEC_V2_SMALL_ORDERED"})
+        if (getenv(name) && !env_zero(name))
+          throw std::runtime_error(std::string("aligned precision is incompatible with ") + name);
     }
+    fprintf(stderr, "gdec: speculative precision %s (policy v2)\n",
+            spec_precision_aligned ? "aligned" : "legacy");
+    if (spec_precision_aligned && spec_serial_order_mr)
+      fprintf(stderr, "gdec: aligned BF16 MR serial accumulator order enabled\n");
     ensure_rope_tab(g_cfg.rope_theta, g_cfg.rotary_dim);
     CK(hipStreamSynchronize(nullptr));
     // Prefill workspace is sized by maxbatch, NOT maxctx: long prompts are
@@ -463,12 +814,12 @@ struct GpuModel {
       int mode = pe ? atoi(pe) : 0;
       // A1c: the BF16 cache is paged on the k_qsa_flash (dense / decode) and
       // k_qsa_wmma<*, true> (sparse prefill, with or without BTV) kernels.
-      // The union / wmma6 / k_qsa_flash_bf16 sparse kernels are not paged.
-      const bool bf16_ok = qsa_dense || (qsa_wmma && !qsa_wmma6 && !qsa_union);
+      // Union attention also translates its K/V gathers; wmma6 and flash_bf16 do not.
+      const bool bf16_ok = qsa_dense || (qsa_wmma && !qsa_wmma6);
       if (mode && !qsa_kv_fp32 && !bf16_ok) {
         fprintf(stderr, "[kvpage] GDEC_KV_PAGED ignored: with GDEC_QSA_KV_BF16, "
                         "paging needs GDEC_QSA_WMMA (with or without _BTV) and no "
-                        "GDEC_QSA_WMMA6 / GDEC_QSA_UNION\n");
+                        "GDEC_QSA_WMMA6\n");
         mode = 0;
       }
       kv_paged = mode != 0;
@@ -509,6 +860,13 @@ struct GpuModel {
       DALLOC(&d_iq, (size_t)maxbatch_cap * 512 * 4);
       DALLOC(&d_ik, (size_t)kv_nl * ik_layer_blocks * 128 * 4);
       if (kv_paged) DALLOC(&d_ikg, (size_t)index_blocks * 128 * 4);
+      // C1 f16 twins（门控与 30_host_util.inc 的 arena 估算同步）
+      if (!env_zero("GDEC_INDEX_F16") && index_score64 && index_sel2p &&
+          getenv("GDEC_INDEX_OLDSEL") == nullptr) {
+        DALLOC(&d_iqh, (size_t)maxbatch_cap * 512 * 2);
+        DALLOC(&d_ikh, (size_t)kv_nl * ik_layer_blocks * 128 * 2);
+        if (kv_paged) DALLOC(&d_ikgh, (size_t)index_blocks * 128 * 2);
+      }
       DALLOC(&d_iraw, (size_t)nqsa * 4 * 128 * 4);
       CK(hipMemset(d_iraw, 0, (size_t)nqsa * 4 * 128 * 4));
       DALLOC(&d_inorm, (size_t)nqsa * 256 * 4);
@@ -531,7 +889,7 @@ struct GpuModel {
       if (qsa_union) {
         // 并集工作区按单 chunk 的组数分配（maxbatch_cap/4 组，每组 ≤ 2052 块）
         const size_t ng = (size_t)maxbatch_cap / 4 + 1;
-        DALLOC(&d_ublk, ng * QSA_UCAP * 2);
+        DALLOC(&d_ublk, ng * QSA_UCAP * sizeof(*d_ublk));
         DALLOC(&d_umask, ng * QSA_UCAP * 2);
         DALLOC(&d_ucount, ng * 4);
       }
@@ -544,8 +902,10 @@ struct GpuModel {
     DALLOC(&d_kb, 512 * 4);
     DALLOC(&d_vb, 512 * 4);
     DALLOC(&d_attn, 24 * 256 * 4);
-    DALLOC(&d_pacc, (size_t)2 * QSA_DEC_NSPLIT * 12 * 256 * 4);
-    DALLOC(&d_pml, (size_t)2 * QSA_DEC_NSPLIT * 12 * 2 * 4);
+    if (spec_precision_aligned && spec_qsa_batch)
+      qsa_split_rows = std::max(1, std::min(65, maxbatch_cap));
+    DALLOC(&d_pacc, (size_t)qsa_split_rows * 2 * QSA_DEC_NSPLIT * 12 * 256 * 4);
+    DALLOC(&d_pml, (size_t)qsa_split_rows * 2 * QSA_DEC_NSPLIT * 12 * 2 * 4);
     DALLOC(&d_router, 512 * 4);
     DALLOC(&d_topids, 16 * 4);
     DALLOC(&d_topw, 16 * 4);
@@ -553,6 +913,12 @@ struct GpuModel {
     DALLOC(&d_hid, 16 * 640 * 4);
     DALLOC(&d_ey, g_cfg.d * 4);
     DALLOC(&d_moeacc, g_cfg.d * 4);
+    if (!g_v2_rot.empty()) {
+      DALLOC(&d_v2_x,size_t(16)*g_cfg.d*4);
+      DALLOC(&d_v2_pairs,size_t(16)*g_cfg.topk*g_cfg.d*4);
+      DALLOC(&d_v2_gu,size_t(16)*g_cfg.topk*2*g_cfg.moe_mid*4);
+      DALLOC(&d_v2_hid,size_t(16)*g_cfg.topk*g_cfg.moe_mid*4);
+    }
     if (gg_on()) {
       const int k = g_cfg.topk;
       if (k != 10 || !moe_deterministic || moe_host_route || moe_ordered || moe_untiled)
@@ -628,6 +994,17 @@ struct GpuModel {
     DALLOC(&d_argmax, 4);
     DALLOC(&d_hnorm_mixer, 10240 * 4);
 
+    // GDEC_PAD_BATCH (bytes): debug knob — dummy allocation that shifts every
+    // batch-buffer arena offset. The k1 (2560,6144) oproj gemm's speed swings
+    // ~±15-30% with GB-level address placement (L2/DRAM placement luck).
+    {
+      const char* pbs = getenv("GDEC_PAD_BATCH");
+      if (pbs && atoll(pbs) > 0) {
+        void* pad_dummy = nullptr;
+        DALLOC(&pad_dummy, (size_t)atoll(pbs));
+      }
+    }
+
     // ---- prefill batch buffers (Phase 3a), allocated once at maxctx ----
     {
       size_t BP = (size_t)maxbatch_cap;
@@ -656,7 +1033,11 @@ struct GpuModel {
       DALLOC(&d_topwb, BP * 16 * 4);
       DALLOC(&d_slot_order, 256 * 4);  // k_moe_sort_slots 输出（P*k ≤ 256）
       // Fused down reuses the otherwise idle gate/up workspace for pair outputs.
-      DALLOC(&d_guvb, BP * g_cfg.topk * (moe_deterministic ? 2560 : 1280) * 4);
+      // B1：v2+w4b pairs 全 f16（guvb_f16_env，与 30_host_util 估算同步）后按
+      // f16 尺寸分配，省一半；任一回退 env 在位则保持 f32 全尺寸。
+      DALLOC(&d_guvb,
+             BP * g_cfg.topk * (moe_deterministic ? 2560 : 1280) *
+                 (guvb_f16_env() ? 2 : 4));
       DALLOC(&d_hidb, BP * g_cfg.topk * 640 * 4);
       DALLOC(&d_moeaccb, BP * 2560 * 4);
       DALLOC(&d_eyb, BP * 2560 * 4);
@@ -667,7 +1048,9 @@ struct GpuModel {
       DALLOC(&d_wbf16, (size_t)64 << 20);  // fits q_proj 12288x2560 bf16
       DALLOC(&d_xbf16, BP * 10240 * 2);
       DALLOC(&d_xbf16b, BP * 6144 * 2);  // largest non-cacheable K = 6144
+      if (gemm_splitk_on()) DALLOC(&d_skx, BP * 6144 * 2);
       if (prefill_fused) DALLOC(&d_Rhatbf16, BP * 10240 * 2);
+      if (prefill_fused) DALLOC(&d_hcsc, BP * 4 * 4);
       DALLOC(&d_tokidx, BP * g_cfg.topk * 4);
       DALLOC(&d_pweight, BP * g_cfg.topk * 4);
       DALLOC(&d_eoff, (g_cfg.experts + 1) * 4);
@@ -731,7 +1114,7 @@ struct GpuModel {
     std::vector<float> tmp;
     auto upload = [&](const char* name, float* dst, size_t n) {
       const Tensor& t = ckpt.at(name);
-      if (t.dtype == 16 || t.dtype == 24) {  // hgn v2 (fp32 indexer projection): decode on GPU
+      if (v2_upstream_dense() && !v2_exact_dense_decode() && (t.dtype == 16 || t.dtype == 24)) {  // hgn v2 (fp32 indexer projection): decode on GPU
         uint16_t* bf;
         CK(hipMalloc(&bf, n * 2));
         v2_deq_bf16(wview(t), bf, g_str);
@@ -788,21 +1171,24 @@ struct GpuModel {
         throw std::runtime_error(
             "PLE n-gram table (layers.1.ple.ngram_embedding.weight) not found: hgn v2 keeps it "
             "in a separate file — set NGRAM_FILE (gdec: pass that .hgn as an overlay)");
-      ple_iq4 = ple_table->dtype == 11;
-      if (ple_iq4) {
-        // GGUF IQ4_NL table: 90 B rows, no global scale. The batch-read fd is
-        // re-pointed at the shard that holds it (mmapped from offset 0).
-        g_ple_rb = 90;
-#ifndef _WIN32
+      g_ple_off_ok = false;
+      if (ple_table->dtype == hgn::kPleIq4Nl || ple_table->dtype == hgn::kPleQ5_0) {
+        ple_gguf_type = ple_table->dtype == hgn::kPleIq4Nl ? gguf::IQ4_NL : gguf::Q5_0;
+        g_ple_rb = (unsigned)gguf::row_bytes(ple_gguf_type, 160);
+        // Re-point the batch reader at the shard containing these packed rows.
         if (g_gguf)
           for (const auto& mp : g_gguf->mappings())
             if (ple_table->data >= mp.base && ple_table->data < mp.base + mp.len) {
               ple_uring_open(mp.path.c_str());
               g_ple_foff = (uint64_t)(ple_table->data - mp.base);
+#ifdef _WIN32
+              g_ple_off_ok = g_ple_win.fh != INVALID_HANDLE_VALUE;
+#else
               g_ple_off_ok = g_ple_fd >= 0;
-            }
 #endif
+            }
       } else {
+      g_ple_rb = 160;
       memcpy(&ple_tscale, ple_table->data + ple_table->numel(), 4);
       // io_uring / IOCP path: file offset of the PLE table in the file that
       // holds it. open_base opened the base .hgn; a separate n-gram file
@@ -830,7 +1216,7 @@ struct GpuModel {
     if (ckpt.find("mtp.fc_hidden.weight")) {
       // moe_lt is compatible: it only activates at P >= moe_lt_min (4096) in
       // the trunk batch MoE, while MTP draft/ingest/verify run their own
-      // fixed kernels at P <= gamma+1 <= 9. gr_bf16 taps are converted
+      // fixed kernels at P <= gamma+1 <= 9. batch_bf16() taps are converted
       // bf16->f32 at capture/rollback/ingest (see spec_taps/restore_dR_row).
       bool moe_default = mtp_moe_default();
       if (!moe_default) {
@@ -899,16 +1285,64 @@ struct GpuModel {
                 (int)ckpt.at("mtp.fc_hidden.weight").dtype);
       }
     }
+#ifdef _WIN32
+    if (!env_zero("QWENOX_WIN_SMALLCOPY") && !env_zero("GDEC_SMS_GPU")) {
+      hipError_t status = hipHostMalloc((void**)&h_sm_readback, sizeof(SamplerReadback),
+                                        hipHostMallocMapped | hipHostMallocCoherent);
+      if (status == hipSuccess) {
+        status = hipHostGetDevicePointer((void**)&d_sm_readback, h_sm_readback, 0);
+        if (status != hipSuccess) {
+          CK(hipHostFree(h_sm_readback));
+          h_sm_readback = nullptr;
+        }
+      }
+      if (status != hipSuccess) {
+        (void)hipGetLastError();
+        fprintf(stderr, "sampling: mapped readback unavailable (%s), using hipMemcpy\n",
+                hipGetErrorString(status));
+      }
+    }
+#endif
     fprintf(stderr, "gdec: state allocated (maxctx=%d)\n", maxctx);
   }
 
   ~GpuModel() {
+#ifdef _WIN32
+    if (h_sm_readback) CK(hipHostFree(h_sm_readback));
+#endif
+    if (ple_lookahead_host_) {
+      // No batch-local job can outlive its caller/model. Shutdown only: drain
+      // possible device reads before releasing the lazily allocated buffer.
+      CK(hipStreamSynchronize(g_str));
+      CK(hipHostFree(ple_lookahead_host_));
+    }
     if (rbh) rocblas_destroy_handle(rbh);
+    mtp_branch_lt_.clear(); // destroy private descriptors before Lt handle
+    for (auto& item : lt_algos) {
+      auto& e = item.second;
+      if (e.opd) hipblasLtMatmulDescDestroy(e.opd);
+      if (e.Al) hipblasLtMatrixLayoutDestroy(e.Al);
+      if (e.Bl) hipblasLtMatrixLayoutDestroy(e.Bl);
+      if (e.Cl) hipblasLtMatrixLayoutDestroy(e.Cl);
+      if (e.Dl) hipblasLtMatrixLayoutDestroy(e.Dl);
+    }
     if (lth) hipblasLtDestroy(lth);
 #ifndef _WIN32
     // Windows 下 d_Rhatbf16 来自 devarena bump 分配，不能单独 hipFree
     if (d_Rhatbf16) CK(hipFree(d_Rhatbf16));
 #endif
+  }
+
+  void combine_decode_gate(const float* normalized, float* output) {
+    static const bool fused = env_one("GDEC_GR_COMBINE_SIG");
+    if (fused) {
+      k_gr_combine<true><<<(g_cfg.d + 255) / 256, 256, 0, g_str>>>(
+          d_G, normalized, output, g_cfg.d, g_cfg.branches);
+    } else {
+      k_sigmoid_inplace<<<(10240 + 255) / 256, 256, 0, g_str>>>(d_G, 10240);
+      k_gr_combine<false><<<(g_cfg.d + 255) / 256, 256, 0, g_str>>>(
+          d_G, normalized, output, g_cfg.d, g_cfg.branches);
+    }
   }
 
   // GR read: R -> Rhat -> t320 -> G -> x. prefix like
@@ -925,9 +1359,7 @@ struct GpuModel {
     k_silu_scale<<<(320 + 255) / 256, 256, 0, g_str>>>(d_t320, 0.25f, 320);
     snprintf(buf, sizeof buf, "%s.input_mix_weight_up.weight", prefix.c_str());
     gemv(wview(ckpt.at(buf)), d_t320, d_G);
-    k_sigmoid_inplace<<<(10240 + 255) / 256, 256, 0, g_str>>>(d_G, 10240);
-    k_gr_combine<<<(2560 + 255) / 256, 256, 0, g_str>>>(d_G, d_Rhat, x_out, g_cfg.d,
-                                              g_cfg.branches);
+    combine_decode_gate(d_Rhat, x_out);
   }
 
   void gr_write(const std::string& prefix, const float* y) {
@@ -1066,6 +1498,14 @@ struct GpuModel {
     vision_on = true;
   }
 
+  // Estimate the additional allocation peak for this request on candidate slot s.
+  // The shared ViT workspace and per-slot embedding high-water marks are already
+  // committed and must not be charged a second time.
+  size_t vision_memory_need(int s, const VisionMemDemand& demand) const {
+    const size_t cap_rows = s == bound_ ? img_emb_cap : slots_[(size_t)s].img_emb_cap;
+    return vision_memory_budget(vt.capP, cap_rows, demand);
+  }
+
   // Run the ViT over each image's patches and build the injection map.
   // grids/ids were already validated by set_mrope (same run-walking logic
   // here); images are t==1 only at this stage. Returns false on any
@@ -1118,11 +1558,13 @@ struct GpuModel {
         i = j;
         continue;
       }
-      if (emb_off + (size_t)M > img_emb_cap) {
-        size_t ncap = std::max<size_t>(emb_off + M, 4096);
-        if (d_img_emb) (void)hipFree(d_img_emb);
-        CK(hipMalloc(&d_img_emb, ncap * 2560 * 2));
-        img_emb_cap = ncap;
+      // Reserve once on the first uncached image: later growth must not hold
+      // two nearly request-sized embeddings beyond the admission estimate.
+      if (emb_off == 0) {
+        size_t rows = M;
+        for (size_t next = gi; next < patches.size(); ++next)
+          rows += patches[next].size() / (1536 * 4);
+        grow_image_embeddings(d_img_emb, img_emb_cap, 0, rows, P);
       }
       auto t0 = std::chrono::steady_clock::now();
       // Debug hook (GDEC_VISION_EMBEDS_NPY=<f4 (M,2560) npy>): inject
@@ -1362,13 +1804,15 @@ struct GpuModel {
       snprintf(buf, sizeof buf, "layers.%d.self_attn.indexer.index_qk_proj.weight", l);
       gemv(wview(ckpt.at(buf)), x, d_iproj);
       float* keys = d_ik + (size_t)qi * ik_layer_blocks * 128;
+      uint16_t* keys16 =
+          d_ikh ? d_ikh + (size_t)qi * ik_layer_blocks * 128 : nullptr;
       k_index_q<<<dim3(1, 4), 128, 0, g_str>>>(d_iproj, d_inorm + qi * 256, d_iq,
                                               1, g_cfg.norm_eps, g_cfg.rope_theta, d_pos,
                                               0, nullptr, d_rdelta);
       k_index_append<<<1, 128, 0, g_str>>>(d_iproj, d_inorm + qi * 256 + 128,
                                            d_iraw + qi * 512, keys, d_pos,
                                            g_cfg.norm_eps, g_cfg.rope_theta,
-                                           d_rdelta, kvpt());
+                                           d_rdelta, kvpt(), keys16);
       k_index_scores<<<(index_blocks + 3) / 4, 128, 0, g_str>>>(d_iq, keys, d_iscores,
                                                                index_blocks, d_pos,
                                                                kvpt());
@@ -1541,16 +1985,16 @@ struct GpuModel {
     } else {
       if (P > maxbatch_cap) throw std::runtime_error("moe_gguf: P exceeds the batch buffers");
       moe_routing.run(topids, topw, d_tokidx, d_pweight, d_eoff, d_pairids, P, k, E);
-      k_moe_tiles<<<1, 512, 0, g_str>>>(d_eoff, d_moetiles, d_moentiles, E);
+      k_moe_tiles<<<1, 512, 0, g_str>>>(d_eoff, d_moetiles, d_moentiles, E, 64);
       tokidx = d_tokidx, pairids = d_pairids, ntiles = d_moentiles, pw = d_pweight;
       tiles = d_moetiles, x16 = (__half*)d_xbf16b, hid = (__half*)d_hidb, pairs = d_guvb;
       max_tiles = (P * k + 63) / 64 + E;
     }
     const size_t n4 = (size_t)P * d / 4;
     k_f32_to_f16_v4<<<(unsigned)((n4 + 255) / 256), 256, 0, g_str>>>(x, x16, n4);
-    if (!moe_gg_up(g.tgu, g.gate, g.up, x16, tokidx, tiles, ntiles, max_tiles, hid, mid, d,
+    if (!gguf_moe::moe_ggx_up(g.tgu, g.gate, g.up, x16, tokidx, tiles, ntiles, max_tiles, hid, mid, d,
                    g_str) ||
-        !moe_gg_down(g.tdn, g.down, hid, tiles, ntiles, max_tiles, pairs, d, mid, g_str))
+        !gguf_moe::moe_ggx_down(g.tdn, g.down, hid, tiles, ntiles, max_tiles, pairs, d, mid, g_str))
       throw std::runtime_error("moe_gguf: unsupported expert type");
     k_moe_reduce_pw<10><<<dim3((d + 255) / 256, P), 256, 0, g_str>>>(pairs, pairids, pw, acc,
                                                                      P, d);
@@ -1567,43 +2011,81 @@ struct GpuModel {
         gu.cols != (uint64_t)d || gu.rows != (uint64_t)E * 2 * mid || dn.cols != (uint64_t)mid ||
         dn.rows != (uint64_t)E * d)
       return false;
-    const moelut::LutW pgu = lut_q4cp_view(gu.data, gu.rows, gu.cols, gu.scale_stride, 2 * mid, mid);
-    const moelut::LutW pdn = lut_q4cp_view(dn.data, dn.rows, dn.cols, dn.scale_stride, d, 0);
-    return !(mid % 64 || d % 128 || !moelut::lut_ok(moelut::kQ4CP, pgu, true, d) ||
-             !moelut::lut_ok(moelut::kQ4CP, pdn, false, mid));
+    const upstream_moe::moelut::LutW pgu = upstream_moe::lut_q4cp_view(gu.data, gu.rows, gu.cols, gu.scale_stride, 2 * mid, mid);
+    const upstream_moe::moelut::LutW pdn = upstream_moe::lut_q4cp_view(dn.data, dn.rows, dn.cols, dn.scale_stride, d, 0);
+    return !(mid % 64 || d % 128 || !upstream_moe::moelut::lut_ok(upstream_moe::moelut::kQ4CP, pgu, true, d) ||
+             !upstream_moe::moelut::lut_ok(upstream_moe::moelut::kQ4CP, pdn, false, mid));
   }
   // ey/sg (optional): shared-expert output + gate logit, added in the reduce
   // (k_moe_reduce_pw_sg) instead of by k_axpy_sg afterwards.
+  // w4hc/Rhc (optional, requires ey): the reduce fuses the HC write-back
+  // (k_moe_reduce_pw_sg_hc) and acc is left untouched.
   bool moe_q4w_run(const WView& gu, const WView& dn, const float* x, const int* topids,
                    const float* topw, float* acc, int P, const float* ey = nullptr,
-                   const float* sg = nullptr) {
+                   const float* sg = nullptr, const float* w4hc = nullptr,
+                   uint16_t* Rhc = nullptr) {
     const int k = g_cfg.topk, E = g_cfg.experts, d = g_cfg.d, mid = g_cfg.moe_mid;
     if (!moe_q4w_ok(gu, dn, P)) return false;
-    const moelut::LutW pgu = lut_q4cp_view(gu.data, gu.rows, gu.cols, gu.scale_stride, 2 * mid, mid);
-    const moelut::LutW pdn = lut_q4cp_view(dn.data, dn.rows, dn.cols, dn.scale_stride, d, 0);
+    const upstream_moe::moelut::LutW pgu = upstream_moe::lut_q4cp_view(gu.data, gu.rows, gu.cols, gu.scale_stride, 2 * mid, mid);
+    const upstream_moe::moelut::LutW pdn = upstream_moe::lut_q4cp_view(dn.data, dn.rows, dn.cols, dn.scale_stride, d, 0);
     static bool logged = false;
     if (!logged) {
       logged = true;
       fprintf(stderr, "moe prefill: q4cp LUT WMMA (GDEC_MOE_Q4W=0 disables)\n");
     }
+    KP("moe:route");
     moe_routing.run(topids, topw, d_tokidx, d_pweight, d_eoff, d_pairids, P, k, E);
-    k_moe_tiles<<<1, 512, 0, g_str>>>(d_eoff, d_moetiles, d_moentiles, E);
+    k_moe_tiles<<<1, 512, 0, g_str>>>(d_eoff, d_moetiles, d_moentiles, E, 64);
     const int max_tiles = (P * k + 63) / 64 + E;
     __half* x16 = (__half*)d_xbf16b;
     __half* hid = (__half*)d_hidb;
     const size_t n4 = (size_t)P * d / 4;
     k_f32_to_f16_v4<<<(unsigned)((n4 + 255) / 256), 256, 0, g_str>>>(x, x16, n4);
-    moe_lut_up(moelut::kQ4CP, pgu, x16, d_tokidx, d_moetiles, d_moentiles, max_tiles, hid, mid, d,
+    KP("moe:up");
+    upstream_moe::moe_lut_up(upstream_moe::moelut::kQ4CP, pgu, x16, d_tokidx, d_moetiles, d_moentiles, max_tiles, hid, mid, d,
                g_str);
-    moe_lut_down(moelut::kQ4CP, pdn, hid, d_moetiles, d_moentiles, max_tiles, d_guvb, d, mid,
-                 g_str);
+    KP("moe:down");
+    // B1 w4b f16 pairs（与 v2 GDEC_V2_PAIRS_F16 同款）：down 写 f16、reduce 读
+    // f16（__half2float 精确拓宽，fp32 累加不变），reduce 读流量减半。默认开
+    // （KLD 过线后翻转，=0 回退）。w4b_pairs_f16_env 与分配门控
+    // guvb_f16_env 语义同步。
+    static const bool pairs_f16 = w4b_pairs_f16_env();
+    upstream_moe::moe_lut_down(upstream_moe::moelut::kQ4CP, pdn, hid, d_moetiles, d_moentiles, max_tiles, d_guvb, d, mid,
+                 g_str, pairs_f16);
+    KP("moe:reduce");
     if (ey)
-      k_moe_reduce_pw_sg<10><<<dim3((d + 255) / 256, P), 256, 0, g_str>>>(
-          d_guvb, d_pairids, d_pweight, ey, sg, acc, P, d);
+      if (Rhc)
+        if (pairs_f16)
+          k_moe_reduce_pw_sg_hc<10, __half><<<dim3((d + 255) / 256, P), 256, 0, g_str>>>(
+              (const __half*)d_guvb, d_pairids, d_pweight, ey, sg, w4hc, Rhc, P, d);
+        else
+          k_moe_reduce_pw_sg_hc<10><<<dim3((d + 255) / 256, P), 256, 0, g_str>>>(
+              d_guvb, d_pairids, d_pweight, ey, sg, w4hc, Rhc, P, d);
+      else if (pairs_f16)
+        k_moe_reduce_pw_sg<10, __half><<<dim3((d + 255) / 256, P), 256, 0, g_str>>>(
+            (const __half*)d_guvb, d_pairids, d_pweight, ey, sg, acc, P, d);
+      else
+        k_moe_reduce_pw_sg<10><<<dim3((d + 255) / 256, P), 256, 0, g_str>>>(
+            d_guvb, d_pairids, d_pweight, ey, sg, acc, P, d);
+    else if (pairs_f16)
+      k_moe_reduce_pw<10, __half><<<dim3((d + 255) / 256, P), 256, 0, g_str>>>(
+          (const __half*)d_guvb, d_pairids, d_pweight, acc, P, d);
     else
       k_moe_reduce_pw<10><<<dim3((d + 255) / 256, P), 256, 0, g_str>>>(d_guvb, d_pairids,
                                                                        d_pweight, acc, P, d);
     return true;
+  }
+
+  void write_shared_expert_sum(float* output) {
+    static const bool direct = env_one("GDEC_AXPY_SG_OUT");
+    if (direct) {
+      k_axpy_sg_out<<<(g_cfg.d + 255) / 256, 256, 0, g_str>>>(
+          d_moeacc, d_ey, d_sg, output, g_cfg.d, g_cfg.d);
+    } else {
+      k_axpy_sg<<<(g_cfg.d + 255) / 256, 256, 0, g_str>>>(
+          d_moeacc, d_ey, d_sg, g_cfg.d, g_cfg.d);
+      CK(hipMemcpyAsync(output, d_moeacc, g_cfg.d * sizeof(float), hipMemcpyDeviceToDevice, g_str));
+    }
   }
 
   void moe(int l, const float* x, float* y) {
@@ -1611,7 +2093,7 @@ struct GpuModel {
     snprintf(buf, sizeof buf, "layers.%d.mlp.gate.weight", l);
     gemv(wview(ckpt.at(buf)), x, d_router);
     int k = g_cfg.topk;
-    k_router_topk<<<1, 512, 0, g_str>>>(d_router, d_topids, d_topw, g_cfg.experts, k);
+    router_topk(d_router, d_topids, d_topw, 1, k);
     if (dbg) {
       int hi[16];
       float hw[16];
@@ -1629,8 +2111,9 @@ struct GpuModel {
       WView gu = wview(ckpt.at(buf));
       snprintf(buf, sizeof buf, "layers.%d.mlp.experts.down_proj.weight", l);
       WView dn = wview(ckpt.at(buf));
-      if (gu.dtype == 23) {
-        moe_v2_1(k, gu, dn, x, d_topids);
+      if (gu.dtype==23 || dn.dtype==23) {
+        if (v2_upstream_experts(1)) moe_v2_1(k,gu,dn,x,d_topids);
+        else moe_v2(gu,dn,x,d_topids,d_topw,d_moeacc,1);
       } else {
       if (!moe_down_direct(k, dn)) CK(hipMemsetAsync(d_moeacc, 0, g_cfg.d * 4, g_str));
       const int* topids = d_topids;  // 直读:ids 即专家号,免 D2H 同步
@@ -1658,17 +2141,372 @@ struct GpuModel {
     gemv(wview(ckpt.at(buf)), d_hid, d_ey);
     snprintf(buf, sizeof buf, "layers.%d.mlp.shared_expert_gate.weight", l);
     gemv(wview(ckpt.at(buf)), x, d_sg);
-    k_axpy_sg<<<(2560 + 255) / 256, 256, 0, g_str>>>(d_moeacc, d_ey, d_sg, g_cfg.d,
-                                                     g_cfg.d);
-    CK(hipMemcpyAsync(y, d_moeacc, g_cfg.d * 4, hipMemcpyDeviceToDevice, g_str));
+    write_shared_expert_sum(y);
+  }
+
+  // Exact values only: 1 retains R12b BN32; 2 selects R12c BN64.
+  // Missing, zero, or invalid values keep the unfused path and cache identity.
+  static int v2_moe_fused_gu_mode() {
+    static const int mode = [] {
+      const char* value = getenv("GDEC_V2_MOE_FUSED_GU");
+      if (value && !strcmp(value, "1")) return 1;
+      if (value && !strcmp(value, "2")) return 2;
+      return 0;
+    }();
+    return mode;
+  }
+
+  static bool v2_moe_reduce_had_enabled() {
+    static const bool enabled = [] {
+      const char* value = getenv("GDEC_V2_MOE_REDUCE_HAD");
+      return value && !strcmp(value, "1");
+    }();
+    return enabled;
+  }
+
+  static bool v2_moe_gu_double_buffer_enabled() {
+    static const bool enabled = [] {
+      const char* value = getenv("GDEC_V2_MOE_GU_DOUBLE_BUFFER");
+      return value && !strcmp(value, "1");
+    }();
+    return enabled;
+  }
+
+  static bool v2_moe_down_group4_enabled() {
+    static const bool enabled = [] {
+      const char* value = getenv("GDEC_V2_MOE_DOWN_GROUP4");
+      return value && !strcmp(value, "1");
+    }();
+    return enabled;
+  }
+
+  static bool v2_moe_lds_sync_enabled() {
+    static const bool enabled = [] {
+      const char* value = getenv("GDEC_V2_MOE_LDS_SYNC");
+      return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+  }
+
+  static bool v2_moe_defer_scale_enabled() {
+    static const bool enabled = [] {
+      const char* value = getenv("GDEC_V2_MOE_DEFER_SCALE");
+      return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+  }
+
+  static bool v2_moe_permute_q4_enabled() {
+    static const bool enabled = [] {
+      const char* value = getenv("GDEC_V2_MOE_PERMUTE_Q4");
+      return value && value[0] == '1' && value[1] == '\0';
+    }();
+    return enabled;
+  }
+
+  // Batched matrix-core path. Quantized planes stay in their original format.
+  template<bool Precise, int BN, bool Group128=false, bool LdsSync=false,
+           bool DeferredScale=false, bool PermuteQ4=false>
+  void moe_v2_wmma(const WView& gu, const WView& dn, const float* x,
+                   float* out, int P, int nt) {
+    PrefillProfileSpan profile_experts(prefill_profile_, PrefillGpuProfile::V2Compute);
+    PrefillGpuProfile* expert_profile = prefill_profile_ && prefill_expert_profile_enabled()
+        ? prefill_profile_ : nullptr;
+    const int d=g_cfg.d, mid=g_cfg.moe_mid, k=g_cfg.topk;
+    moelut::LutW a{},b{};
+    a.w=gu.data;a.sc=gu.data+gu.rows*gu.cols/2;a.sstride=d/128*2;a.e_rows=2*mid;
+    b.w=dn.data;b.sc=dn.data+dn.rows*dn.cols/2;b.sstride=mid/128*2;b.e_rows=d;
+    using Act=std::conditional_t<Precise,float,__half>;
+    Act* xr=(Act*)d_xbf16b;Act* hr=(Act*)d_hidb;
+    { PrefillProfileSpan expert_stage(expert_profile, PrefillGpuProfile::ExpertRotateIn);
+    hgnv2gpu::rotate_fast<Act,Group128 && Precise><<<dim3(d/128,P),128,0,g_str>>>(x,xr,gu.su,d,false);
+    }
+    if (Precise && Group128 && !aligned_spec_active() && P > 16 && k == 10 &&
+        mid % 128 == 0 && d % 128 == 0 && v2_moe_fused_gu_mode() != 0) {
+      if (v2_moe_fused_gu_mode() == 2) {
+        static const bool noted = [] {
+          fprintf(stderr, "[v2-moe] experimental grouped GU/activation BN64 fusion active (mode=2)\n");
+          return true;
+        }();
+        (void)noted;
+        // The common router always emits <=64-slot tiles. GU consumes each
+        // tile once; the unchanged down kernel may split it into BN32 halves.
+        PrefillProfileSpan expert_stage(expert_profile, PrefillGpuProfile::ExpertGuActivation);
+        // R16 is restricted to the measured single-slot, large-prompt shape.
+        // Serial/aligned verification and all other arithmetic flags fall back.
+        if (!LdsSync && DeferredScale && PermuteQ4 && P >= 6144 &&
+            d == 2560 && mid == 640 && nslots == 1 && bound_ == 0 &&
+            !borrow_fn && !borrow_query_fn && !borrow_skip_fn &&
+            v2_moe_gu_double_buffer_enabled()) {
+          static const bool double_noted = [] {
+            fprintf(stderr, "[v2-moe] experimental GU double buffer active\n");
+            return true;
+          }();
+          (void)double_noted;
+          r12guv3::k_v2_fused_gu_rotate_r12<LdsSync,DeferredScale,PermuteQ4,true><<<dim3(mid/128,nt),512,0,g_str>>>(
+              a,(const __half*)xr,d_tokidx,d_moetiles,d_moentiles,(__half*)hr,gu.sv,dn.su,mid,d);
+        } else
+        r12guv3::k_v2_fused_gu_rotate_r12<LdsSync,DeferredScale,PermuteQ4><<<dim3(mid/128,nt),512,0,g_str>>>(
+            a,(const __half*)xr,d_tokidx,d_moetiles,d_moentiles,(__half*)hr,gu.sv,dn.su,mid,d);
+      } else {
+      static const bool noted = [] {
+        fprintf(stderr, "[v2-moe] experimental grouped GU/activation wave4 fusion active\n");
+        return true;
+      }();
+      (void)noted;
+      PrefillProfileSpan expert_stage(expert_profile, PrefillGpuProfile::ExpertGuActivation);
+      k_v2_fused_gu_rotate_r12<LdsSync,DeferredScale,PermuteQ4><<<dim3(mid/128,nt,2),256,0,g_str>>>(
+          a,(const __half*)xr,d_tokidx,d_moetiles,d_moentiles,(__half*)hr,gu.sv,dn.su,mid,d);
+      }
+    } else {
+    { PrefillProfileSpan expert_stage(expert_profile, PrefillGpuProfile::ExpertGu);
+    k_moe_lut<moelut::kQ4R128,false,BN,Precise,Group128,LdsSync,DeferredScale,PermuteQ4><<<dim3(2*mid/128,nt,64/BN),256,0,g_str>>>(
+        a,xr,d_tokidx,d_moetiles,d_moentiles,d_guvb,nullptr,2*mid,d);
+    }
+    { PrefillProfileSpan expert_stage(expert_profile, PrefillGpuProfile::ExpertActivation);
+    hgnv2gpu::activate_rotate<Act,Group128 && Precise><<<dim3(mid/128,P*k),128,0,g_str>>>(d_guvb,hr,gu.sv,dn.su,mid);
+    }
+    }
+    { PrefillProfileSpan expert_stage(expert_profile, PrefillGpuProfile::ExpertDown);
+    bool grouped_down = false;
+    if constexpr (BN == 64 && Precise && Group128 && !LdsSync && DeferredScale && PermuteQ4) {
+      if (!aligned_spec_active() && P >= 6144 && d == 2560 && mid == 640 &&
+          nslots == 1 && bound_ == 0 && !borrow_fn && !borrow_query_fn &&
+          !borrow_skip_fn && v2_moe_down_group4_enabled()) {
+        static const bool noted = [] {
+          fprintf(stderr, "[v2-moe] experimental down group4 traversal active\n");
+          return true;
+        }();
+        (void)noted;
+        k_moe_lut<moelut::kQ4R128,false,64,true,true,false,true,true,4><<<dim3(d/128*4,(nt+3)/4),256,0,g_str>>>(
+            b,hr,nullptr,d_moetiles,d_moentiles,d_guvb,nullptr,d,mid);
+        grouped_down = true;
+      }
+    }
+    if (!grouped_down)
+    k_moe_lut<moelut::kQ4R128,false,BN,Precise,Group128,LdsSync,DeferredScale,PermuteQ4><<<dim3(d/128,nt,64/BN),256,0,g_str>>>(
+        b,hr,nullptr,d_moetiles,d_moentiles,d_guvb,nullptr,d,mid);
+    }
+    static const bool rank_ordered = [] { const char* p=getenv("GDEC_V2_GROUPED_RANK_ORDERED");return p && !strcmp(p,"1"); }();
+    if (rank_ordered && Precise && Group128) {
+      hgnv2gpu::rotate_fast<<<dim3(d/128,P*k),128,0,g_str>>>(d_guvb,d_guvb,dn.sv,d,true);
+      hgnv2gpu::original_pairids<<<(P*k+255)/256,256,0,g_str>>>(moe_routing.values_out,d_pairids,P*k);
+      k_moe_reduce_pw<10><<<dim3((d+255)/256,P),256,0,g_str>>>(d_guvb,d_pairids,d_pweight,out,P,d);
+    } else if (Precise && Group128 && !aligned_spec_active() && P > 16 && k == 10 &&
+        d % 128 == 0 && v2_moe_reduce_had_enabled()) {
+      static const bool noted = [] {
+        fprintf(stderr, "[v2-moe] experimental grouped reduce/inverse-Hadamard fusion active\n");
+        return true;
+      }();
+      (void)noted;
+      // Replaces both reference epilogue spans; do not count it twice.
+      PrefillProfileSpan expert_stage(expert_profile, PrefillGpuProfile::ExpertReduceRotate);
+      hgnv2gpu::r12_moe_reduce_inverse_had<10><<<dim3((d+255)/256,P),256,0,g_str>>>(
+          d_guvb,d_pairids,d_pweight,dn.sv,out,P,d);
+    } else {
+    { PrefillProfileSpan expert_stage(expert_profile, PrefillGpuProfile::ExpertReduce);
+    k_moe_reduce_pw<10><<<dim3((d+255)/256,P),256,0,g_str>>>(d_guvb,d_pairids,d_pweight,out,P,d);
+    }
+    { PrefillProfileSpan expert_stage(expert_profile, PrefillGpuProfile::ExpertRotateOut);
+    hgnv2gpu::rotate_fast<<<dim3(d/128,P),128,0,g_str>>>(out,out,dn.sv,d,true);
+    }
+    }
+  }
+
+  // The byte-unpack experiment is restricted to precise grouped experts.
+  // Keep the scale-prefetch and barrier factors independently selectable.
+  template<int BN, bool LdsSync=false, bool DeferredScale=false>
+  void moe_v2_grouped(const WView& gu, const WView& dn, const float* x,
+                      float* out, int P, int nt) {
+    if (v2_moe_permute_q4_enabled())
+      moe_v2_wmma<true,BN,true,LdsSync,DeferredScale,true>(gu,dn,x,out,P,nt);
+    else
+      moe_v2_wmma<true,BN,true,LdsSync,DeferredScale,false>(gu,dn,x,out,P,nt);
+  }
+
+  // Default: reuse each expert's weights across eight tokens, preserving the
+  // original FP32 FMA order, Hadamard placement and router rank reduction.
+  // Matrix-core modes explicitly accept different floating-point rounding.
+  void moe_v2(const WView& gu,const WView& dn,const float* x,const int* ids,
+               const float* weights,float* out,int P,V2MoeMode mode=v2_moe_mode()) {
+    // Opt-in ablations keep the grouped prefill fixed while isolating the
+    // two floating-point reorderings in its small-token decode/verify path.
+    static const bool small_exact = getenv("GDEC_V2_SMALL_EXACT") &&
+                                    !env_zero("GDEC_V2_SMALL_EXACT");
+    static const bool small_dot_exact = getenv("GDEC_V2_SMALL_DOT_EXACT") &&
+                                        !env_zero("GDEC_V2_SMALL_DOT_EXACT");
+    static const bool small_ordered = getenv("GDEC_V2_SMALL_ORDERED") &&
+                                      !env_zero("GDEC_V2_SMALL_ORDERED");
+    const bool small_grouped = mode == V2MoeMode::Grouped && P <= 16;
+    if (small_grouped && small_exact) mode = V2MoeMode::Exact;
+    const int d=g_cfg.d,mid=g_cfg.moe_mid,k=g_cfg.topk;
+    if(gu.dtype!=23 || dn.dtype!=23 || gu.expert_rows!=uint64_t(2*mid) ||
+       dn.expert_rows!=uint64_t(d) || gu.cols!=uint64_t(d) || dn.cols!=uint64_t(mid) ||
+       gu.rows!=uint64_t(g_cfg.experts)*2*mid || dn.rows!=uint64_t(g_cfg.experts)*d ||
+       !d_v2_x || !d_v2_pairs)
+      throw std::runtime_error("HGN v2: unsupported expert pair");
+    const bool reference=mode==V2MoeMode::Reference || mode==V2MoeMode::Exact;
+    const int minbatch=mode==V2MoeMode::Exact?64:16;
+    if(!aligned_spec_active() && mode!=V2MoeMode::Reference && P>minbatch && P<=maxbatch_cap && k==10 && moe_deterministic &&
+       !moe_host_route && !moe_ordered && !moe_untiled) {
+      { PrefillProfileSpan profile_route(prefill_profile_, PrefillGpuProfile::RouterGroup);
+      moe_routing.run(ids,weights,d_tokidx,d_pweight,d_eoff,d_pairids,P,k,g_cfg.experts);
+      k_moe_tiles<<<1,512,0,g_str>>>(d_eoff,d_moetiles,d_moentiles,g_cfg.experts,64);
+      }
+      const int nt=(P*k+63)/64+g_cfg.experts;
+      if(mode==V2MoeMode::Exact){
+        static const bool reuse = [] { const char* p=getenv("GDEC_V2_EXACT_REUSE");return p && !strcmp(p,"1"); }();
+        static const bool dataflow = [] { const char* p=getenv("GDEC_V2_EXACT_DATAFLOW");return p && !strcmp(p,"1"); }();
+        static const bool order = [] { const char* p=getenv("GDEC_V2_EXACT_ORDER");return p && !strcmp(p,"1"); }();
+        PrefillProfileSpan profile_compute(prefill_profile_, PrefillGpuProfile::V2Compute);
+        auto* ep=prefill_expert_profile_enabled()?prefill_profile_:nullptr;
+        float* xr=(float*)d_xbf16b;float* hr=d_hidb;
+        PrefillProfileSpan profile_rotate_in(ep,PrefillGpuProfile::ExpertRotateIn);
+        hgnv2gpu::rotate_fast<<<dim3(d/128,P),128,0,g_str>>>(x,xr,gu.su,d,false);
+        profile_rotate_in.stop();
+        PrefillProfileSpan profile_gu(ep,PrefillGpuProfile::ExpertGu);
+        if (reuse && order)
+          hgnv2gpu::expert_batch_exact_reuse<16,8,false,2,1,false,true,1,1><<<dim3(((2*mid+15)/16)*4,nt,1),64,0,g_str>>>(gu.data,
+              (const __half*)(gu.data+gu.rows*gu.cols/2),xr,d_guvb,d_tokidx,(const int*)d_moetiles,d_moentiles,d,2*mid);
+        else if (reuse)
+          hgnv2gpu::expert_batch_exact_reuse<16,8,false,2,1,false,true,1><<<dim3((2*mid+15)/16,nt,4),64,0,g_str>>>(gu.data,
+              (const __half*)(gu.data+gu.rows*gu.cols/2),xr,d_guvb,d_tokidx,(const int*)d_moetiles,d_moentiles,d,2*mid);
+        else
+        hgnv2gpu::expert_batch_exact<8,true><<<dim3((2*mid+7)/8,nt,8),256,0,g_str>>>(gu.data,
+            (const __half*)(gu.data+gu.rows*gu.cols/2),xr,d_guvb,d_tokidx,(const int*)d_moetiles,d_moentiles,d,2*mid);
+        profile_gu.stop();
+        PrefillProfileSpan profile_activation(ep,PrefillGpuProfile::ExpertActivation);
+        if (dataflow)
+          hgnv2gpu::exact_activate_wave<4><<<((mid/128)*P*k+3)/4,128,0,g_str>>>(d_guvb,hr,gu.sv,dn.su,mid,P*k);
+        else
+          hgnv2gpu::activate_rotate<<<dim3(mid/128,P*k),128,0,g_str>>>(d_guvb,hr,gu.sv,dn.su,mid);
+        profile_activation.stop();
+        PrefillProfileSpan profile_down(ep,PrefillGpuProfile::ExpertDown);
+        if (reuse && order)
+          hgnv2gpu::expert_batch_exact_reuse<8,4,false,4,1,true,true,4,1><<<dim3(((d+15)/16)*8,nt,1),128,0,g_str>>>(dn.data,
+              (const __half*)(dn.data+dn.rows*dn.cols/2),hr,d_guvb,nullptr,(const int*)d_moetiles,d_moentiles,mid,d);
+        else if (reuse)
+          hgnv2gpu::expert_batch_exact_reuse<8,4,false,4,1,true,true><<<dim3((d+15)/16,nt,8),128,0,g_str>>>(dn.data,
+              (const __half*)(dn.data+dn.rows*dn.cols/2),hr,d_guvb,nullptr,(const int*)d_moetiles,d_moentiles,mid,d);
+        else
+        hgnv2gpu::expert_batch_exact<8,true><<<dim3((d+7)/8,nt,8),256,0,g_str>>>(dn.data,
+            (const __half*)(dn.data+dn.rows*dn.cols/2),hr,d_guvb,nullptr,(const int*)d_moetiles,d_moentiles,mid,d);
+        profile_down.stop();
+        hgnv2gpu::original_pairids<<<(P*k+255)/256,256,0,g_str>>>(moe_routing.values_out,d_pairids,P*k);
+        if (dataflow) {
+          PrefillProfileSpan profile_fused(ep,PrefillGpuProfile::ExpertReduceRotate);
+          hgnv2gpu::exact_inverse_reduce_wave<10,4><<<((d/128)*P+3)/4,128,0,g_str>>>(d_guvb,d_pairids,d_pweight,dn.sv,out,P,d);
+        } else {
+        PrefillProfileSpan profile_rotate_out(ep,PrefillGpuProfile::ExpertRotateOut);
+        hgnv2gpu::rotate_fast<<<dim3(d/128,P*k),128,0,g_str>>>(d_guvb,d_guvb,dn.sv,d,true);
+        profile_rotate_out.stop();
+        PrefillProfileSpan profile_reduce(ep,PrefillGpuProfile::ExpertReduce);
+        k_moe_reduce_pw<10><<<dim3((d+255)/256,P),256,0,g_str>>>(d_guvb,d_pairids,d_pweight,out,P,d);
+        }
+      } else if(mode==V2MoeMode::Grouped) {
+        // Narrow tiles reduce padding/register pressure for sparse routes;
+        // wider tiles reuse weights better once experts receive many tokens.
+        if (v2_moe_permute_q4_enabled()) {
+          static const bool noted = [] {
+            fprintf(stderr, "[v2-moe] experimental grouped permuted Q4 unpack active\n");
+            return true;
+          }();
+          (void)noted;
+        }
+        if (v2_moe_defer_scale_enabled()) {
+          static const bool noted = [] {
+            fprintf(stderr, "[v2-moe] experimental grouped deferred scale widening active\n");
+            return true;
+          }();
+          (void)noted;
+        }
+        if (v2_moe_lds_sync_enabled()) {
+          static const bool noted = [] {
+            fprintf(stderr, "[v2-moe] experimental grouped LDS-only stage sync active\n");
+            return true;
+          }();
+          (void)noted;
+          if (v2_moe_defer_scale_enabled()) {
+            if(P<6144)moe_v2_grouped<32,true,true>(gu,dn,x,out,P,nt);
+            else moe_v2_grouped<64,true,true>(gu,dn,x,out,P,nt);
+          } else {
+            if(P<6144)moe_v2_grouped<32,true>(gu,dn,x,out,P,nt);
+            else moe_v2_grouped<64,true>(gu,dn,x,out,P,nt);
+          }
+        } else if (v2_moe_defer_scale_enabled()) {
+          if(P<6144)moe_v2_grouped<32,false,true>(gu,dn,x,out,P,nt);
+          else moe_v2_grouped<64,false,true>(gu,dn,x,out,P,nt);
+        } else {
+          if(P<6144)moe_v2_grouped<32>(gu,dn,x,out,P,nt);
+          else moe_v2_grouped<64>(gu,dn,x,out,P,nt);
+        }
+      } else if(mode==V2MoeMode::GroupedF16) {
+        moe_v2_wmma<false,64,true>(gu,dn,x,out,P,nt);
+      } else if(mode==V2MoeMode::Wmma) {
+        moe_v2_wmma<false,64>(gu,dn,x,out,P,nt);
+      } else if(P<1024) {
+        moe_v2_wmma<true,32>(gu,dn,x,out,P,nt);
+      } else {
+        moe_v2_wmma<true,64>(gu,dn,x,out,P,nt);
+      }
+      return;
+    }
+    for(int p=0;p<P;p+=16) {
+      const int n=std::min(16,P-p),slots=n*k;
+      if(mode==V2MoeMode::Exact){
+        hgnv2gpu::rotate_fast<<<dim3(d/128,n),128,0,g_str>>>(x+(size_t)p*d,d_v2_x,gu.su,d,false);
+        hgnv2gpu::expert_mv_exact_packed<<<dim3((2*mid+7)/8,slots),256,0,g_str>>>(gu.data,
+            (const __half*)(gu.data+gu.rows*gu.cols/2),d_v2_x,d_v2_gu,ids+p*16,d,2*mid,k,slots,false);
+        hgnv2gpu::activate_rotate<<<dim3(mid/128,slots),128,0,g_str>>>(d_v2_gu,d_v2_hid,gu.sv,dn.su,mid);
+        hgnv2gpu::expert_mv_exact_packed<<<dim3((d+7)/8,slots),256,0,g_str>>>(dn.data,
+            (const __half*)(dn.data+dn.rows*dn.cols/2),d_v2_hid,d_v2_pairs,ids+p*16,mid,d,k,slots,true);
+        hgnv2gpu::rotate_fast<<<dim3(d/128,slots),128,0,g_str>>>(d_v2_pairs,d_v2_pairs,dn.sv,d,true);
+        hgnv2gpu::reduce<<<dim3((d+255)/256,n),256,0,g_str>>>(d_v2_pairs,weights+p*16,out+(size_t)p*d,d,k);
+        continue;
+      }
+      if(!reference){
+        hgnv2gpu::rotate_fast<<<dim3(d/128,n),128,0,g_str>>>(x+(size_t)p*d,d_v2_x,gu.su,d,false);
+        if(small_grouped && small_dot_exact)
+          hgnv2gpu::expert_mv_exact_packed<<<dim3((2*mid+7)/8,slots),256,0,g_str>>>(gu.data,
+              (const __half*)(gu.data+gu.rows*gu.cols/2),d_v2_x,d_v2_gu,ids+p*16,d,2*mid,k,slots,false);
+        else
+          hgnv2gpu::expert_mv_fast<<<dim3((2*mid+7)/8,slots),128,0,g_str>>>(gu.data,
+              (const __half*)(gu.data+gu.rows*gu.cols/2),d_v2_x,d_v2_gu,ids+p*16,d,2*mid,k,slots,false);
+        hgnv2gpu::activate_rotate<<<dim3(mid/128,slots),128,0,g_str>>>(d_v2_gu,d_v2_hid,gu.sv,dn.su,mid);
+        if(small_grouped && small_dot_exact)
+          hgnv2gpu::expert_mv_exact_packed<<<dim3((d+7)/8,slots),256,0,g_str>>>(dn.data,
+              (const __half*)(dn.data+dn.rows*dn.cols/2),d_v2_hid,d_v2_pairs,ids+p*16,mid,d,k,slots,true);
+        else
+          hgnv2gpu::expert_mv_fast<<<dim3((d+7)/8,slots),128,0,g_str>>>(dn.data,
+              (const __half*)(dn.data+dn.rows*dn.cols/2),d_v2_hid,d_v2_pairs,ids+p*16,mid,d,k,slots,true);
+        if(small_grouped && small_ordered){
+          hgnv2gpu::rotate_fast<<<dim3(d/128,slots),128,0,g_str>>>(d_v2_pairs,d_v2_pairs,dn.sv,d,true);
+          hgnv2gpu::reduce<<<dim3((d+255)/256,n),256,0,g_str>>>(d_v2_pairs,weights+p*16,out+(size_t)p*d,d,k);
+        }else{
+          hgnv2gpu::reduce<<<dim3((d+255)/256,n),256,0,g_str>>>(d_v2_pairs,weights+p*16,out+(size_t)p*d,d,k);
+          hgnv2gpu::rotate_fast<<<dim3(d/128,n),128,0,g_str>>>(out+(size_t)p*d,out+(size_t)p*d,dn.sv,d,true);
+        }
+        continue;
+      }
+      hgnv2gpu::rotate<<<dim3(d/128,n),128,0,g_str>>>(x+(size_t)p*d,d_v2_x,gu.su,d,n,false);
+      hgnv2gpu::expert_mv<<<dim3((2*mid+7)/8,slots),256,0,g_str>>>(gu.data,
+        (const __half*)(gu.data+gu.rows*gu.cols/2),d_v2_x,d_v2_gu,ids+p*16,d,2*mid,k,slots,false);
+      hgnv2gpu::rotate<<<dim3(2*mid/128,slots),128,0,g_str>>>(d_v2_gu,d_v2_gu,gu.sv,2*mid,slots,true);
+      k_silu_mul_g<<<(slots*mid+255)/256,256,0,g_str>>>(d_v2_gu,d_v2_hid,mid,slots);
+      hgnv2gpu::rotate<<<dim3(mid/128,slots),128,0,g_str>>>(d_v2_hid,d_v2_hid,dn.su,mid,slots,false);
+      hgnv2gpu::expert_mv<<<dim3((d+7)/8,slots),256,0,g_str>>>(dn.data,
+        (const __half*)(dn.data+dn.rows*dn.cols/2),d_v2_hid,d_v2_pairs,ids+p*16,mid,d,k,slots,true);
+      hgnv2gpu::rotate<<<dim3(d/128,slots),128,0,g_str>>>(d_v2_pairs,d_v2_pairs,dn.sv,d,slots,true);
+      hgnv2gpu::reduce<<<dim3((d+255)/256,n),256,0,g_str>>>(d_v2_pairs,weights+p*16,out+(size_t)p*d,d,k);
+    }
   }
 
   // PLE host phase: hash + read 16 rows into pinned staging (disk latency — overlapped).
   float* ple_e = nullptr;  // pinned
   // one raw table row (g_ple_rb bytes) -> 160 f32
   void ple_deq(const uint8_t* p, float* dst) const {
-    if (ple_iq4) {
-      gguf::dequant_row(gguf::IQ4_NL, p, dst, 160);
+    if (ple_gguf_type >= 0) {
+      gguf::dequant_row(ple_gguf_type, p, dst, 160);
       return;
     }
     for (int i = 0; i < 160; i++) dst[i] = hgn::fp8e4m3_to_f32(p[i]) * ple_tscale;
@@ -1704,8 +2542,7 @@ struct GpuModel {
     for (int h = 0; h < 16; h++) ple_deq(addrs[h], dst + h * 160);
   }
   // raw variant: staging keeps the g_ple_rb row bytes per head (fp8 codes or
-  // IQ4_NL blocks); dequant happens on GPU (k_ple_fp8_dequant /
-  // k_ple_iq4nl_dequant). ~4x less host work per token.
+  // native GGUF blocks); dequant happens on the GPU.
   void ple_rows_fp8(int t, uint8_t* dst) {
     auto cat = [&](int back) -> int64_t {
       int j = t - back;
@@ -1869,6 +2706,7 @@ struct GpuModel {
     tock(3, t3);
   }
   void enq_final() {
+    PrefillProfileSpan profile_head(prefill_profile_, PrefillGpuProfile::Head);
     gr_read("hyper_connection_mixer", d_x /*h*/);
     gemv(wview(ckpt.at("lm_head.weight")), d_x, d_logits);
     argmax_rows(d_logits, g_cfg.vocab, 1, d_amx_cand, d_argmax, g_str);
@@ -1889,28 +2727,41 @@ struct GpuModel {
       if (N * K * 2 > ((size_t)64 << 20))
         throw std::runtime_error("gemm: weight too big for d_wbf16");
       uint64_t tot = N * K / 32;
+      KP_SUB("ht_deq");
       k_dequant_q4cp_bf16<<<(unsigned)((tot + 255) / 256), 256, 0, g_str>>>(
           w.data + 64, w.data + 64 + N * K / 2, (const float*)w.data, d_wbf16, N, K,
           w.scale_stride);
+      KP_SUB_END();
       wp = d_wbf16;
     } else if (w.dtype == 7) {
       if (N * K * 2 > ((size_t)64 << 20))
         throw std::runtime_error("gemm: weight too big for d_wbf16");
       uint64_t tot = N * K / 64;
+      KP_SUB("ht_deq");
       k_dequant_q8g64_bf16<<<(unsigned)((tot + 255) / 256), 256, 0, g_str>>>(
           w.data, d_wbf16, N, K);
+      KP_SUB_END();
       wp = d_wbf16;
     } else if (w.dtype == 8) {
       if (N * K * 2 > ((size_t)64 << 20))
         throw std::runtime_error("gemm: weight too big for d_wbf16");
       uint64_t tot = N * K / 32;
+      KP_SUB("ht_deq");
       k_dequant_q8g32_bf16<<<(unsigned)((tot + 255) / 256), 256, 0, g_str>>>(
           (const int8_t*)w.data, (const __half*)(w.data + N * K), d_wbf16, N, K);
+      KP_SUB_END();
       wp = d_wbf16;
     } else if (w.dtype == 16 || w.dtype == 24) {  // hgn v2 ht / q6g64
       if (N * K * 2 > ((size_t)64 << 20))
         throw std::runtime_error("gemm: weight too big for d_wbf16");
+      KP_SUB("ht_deq");
       v2_deq_bf16(w, d_wbf16, g_str);
+      KP_SUB_END();
+      wp = d_wbf16;
+    } else if (ggd_dtype(w.dtype)) {
+      if (N * K * 2 > ((size_t)64 << 20))
+        throw std::runtime_error("gemm: weight too big for d_wbf16");
+      ggd_deq_bf16(w, d_wbf16, g_str);
       wp = d_wbf16;
     } else {
       throw std::runtime_error("gemm: unsupported dtype");
@@ -1918,22 +2769,136 @@ struct GpuModel {
     return wp;
   }
 
+  // Only cache the algorithm. Matmul always runs with descriptors for the actual P.
+  // The rounded layouts exist solely for choosing a repeatable candidate.
+  bool select_bucket_algo(LtEntry& e, uint64_t N, uint64_t K, int P) {
+    const int rounded = (P + 63) / 64 * 64;
+    const uint64_t key = (N << 40) ^ (K << 20) ^ uint64_t(rounded);
+    auto [it, fresh] = lt_buckets.try_emplace(key);
+    LtBucket& bucket = it->second;
+    if (fresh) {
+      hipblasLtMatrixLayout_t b = nullptr, c = nullptr;
+      hipblasLtMatmulPreference_t pref = nullptr;
+      hipblasLtMatmulHeuristicResult_t choices[8]{};
+      int count = 0;
+      if (hipblasLtMatrixLayoutCreate(&b, HIP_R_16BF, K, rounded, K) == HIPBLAS_STATUS_SUCCESS &&
+          hipblasLtMatrixLayoutCreate(&c, HIP_R_32F, N, rounded, N) == HIPBLAS_STATUS_SUCCESS &&
+          hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS &&
+          hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                &lt_ws_bytes, sizeof(lt_ws_bytes)) == HIPBLAS_STATUS_SUCCESS &&
+          hipblasLtMatmulAlgoGetHeuristic(lth, e.opd, e.Al, b, c, c, pref, 8, choices, &count)
+              == HIPBLAS_STATUS_SUCCESS && count > 4 &&
+          choices[4].state == HIPBLAS_STATUS_SUCCESS && choices[4].workspaceSize <= lt_ws_bytes) {
+        bucket.algo = choices[4].algo;
+        bucket.found = true;
+      }
+      if (pref) hipblasLtMatmulPreferenceDestroy(pref);
+      if (c) hipblasLtMatrixLayoutDestroy(c);
+      if (b) hipblasLtMatrixLayoutDestroy(b);
+    }
+    if (!bucket.found) return false;
+    const float one = 1.f, zero = 0.f;
+    size_t workspace = 0;
+    e.algo = bucket.algo;
+    const int index = hipblaslt_ext::getIndexFromAlgo(e.algo);
+    const bool supported = index >= 0 &&
+        hipblaslt_ext::matmulIsAlgoSupported(lth, e.opd, &one, e.Al, e.Bl, &zero, e.Cl, e.Dl,
+                                             e.algo, workspace) == HIPBLAS_STATUS_SUCCESS &&
+        workspace <= lt_ws_bytes && hipblaslt_ext::getIndexFromAlgo(e.algo) == index;
+    if (getenv("GDEC_LT_CHOICES"))
+      fprintf(stderr, "[lt-bucket] N=%llu K=%llu P=%d bucket=%d reused=%d supported=%d\n",
+              (unsigned long long)N, (unsigned long long)K, P, rounded, !fresh, supported);
+    return supported;
+  }
+
+  void select_dense_exact(LtEntry& e, const uint16_t* wp, const uint16_t* xp,
+                          float* y, uint64_t N, uint64_t K, int P) {
+    float one = 1.f, zero = 0.f;
+    hipblasLtMatmulPreference_t pref;
+    hipblasLtMatmulPreferenceCreate(&pref);
+    hipblasLtMatmulPreferenceSetAttribute(
+        pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt_ws_bytes,
+        sizeof(lt_ws_bytes));
+    hipblasLtMatmulHeuristicResult_t hres[8];
+    int nres = 0;
+    hipblasLtMatmulAlgoGetHeuristic(lth, e.opd, e.Al, e.Bl, e.Cl, e.Dl, pref,
+                                    8, hres, &nres);
+    auto try_run = [&](int i) {
+      if (hipblasLtMatmul(lth, e.opd, &one, wp, e.Al, xp, e.Bl, &zero, y, e.Cl, y,
+                         e.Dl, &hres[i].algo, d_ltws, lt_ws_bytes, g_str) != HIPBLAS_STATUS_SUCCESS)
+        return false;
+      if (hipStreamSynchronize(g_str) != hipSuccess) {
+        (void)hipGetLastError();
+        return false;
+      }
+      return true;
+    };
+    int bi = -1;
+    if (nres > 4 && hres[4].state == HIPBLAS_STATUS_SUCCESS &&
+        hres[4].workspaceSize <= lt_ws_bytes && try_run(4))
+      bi = 4;
+    else {  // fallback: time all candidates
+      double best = 1e30;
+      for (int i = 0; i < nres; i++) {
+        if (hres[i].state != HIPBLAS_STATUS_SUCCESS) continue;
+        if (hres[i].workspaceSize > lt_ws_bytes) continue;
+        if (!try_run(i)) continue;
+        auto t0 = std::chrono::steady_clock::now();
+        bool completed = true;
+        for (int r = 0; r < 3 && completed; ++r) completed = try_run(i);
+        if (!completed) continue;
+        double ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - t0)
+                        .count();
+        if (ms < best) {
+          best = ms;
+          bi = i;
+        }
+      }
+    }
+    if (bi < 0) {
+      fprintf(stderr, "hipBLASLt: no algo for N=%llu K=%llu P=%d\n",
+              (unsigned long long)N, (unsigned long long)K, P);
+      exit(1);
+    }
+    e.algo = hres[bi].algo;
+    if (getenv("GDEC_LT_CHOICES")) {
+      fprintf(stderr,"[lt-choice] N=%llu K=%llu P=%d heuristic=%d algo=",(unsigned long long)N,(unsigned long long)K,P,bi);
+      for(unsigned char b:e.algo.data)fprintf(stderr,"%02x",b);
+      fprintf(stderr,"\n");
+    }
+    hipblasLtMatmulPreferenceDestroy(pref);
+  }
+
   void gemm(const WView& w, const float* x, float* y, int P, uint64_t xstride = 0,
             const uint16_t* xbf = nullptr) {
     auto pt0 = std::chrono::steady_clock::now();
     uint64_t N = w.rows, K = w.cols;
     if (!xstride) xstride = K;
+    if (aligned_spec_active() && P > 8 && !(ggd_dtype(w.dtype) && P <= 48)) {
+      for (int off=0; off<P; off+=8)
+        gemm(w, x+(size_t)off*xstride, y+(size_t)off*N,
+             std::min(8,P-off), xstride, xbf ? xbf+(size_t)off*K : nullptr);
+      return;
+    }
     // Small P: direct multi-row q4 gemv reads the weight once (~0.56x bytes
     // of the dequant->bf16->LT path's traffic) and skips 3 launches/gemm.
     // xbf inputs are bf16 with row stride K (the LT B layout).
     bool mr_done =
-        xbf ? gemv_multi_q4cp(w, xbf, y, P, K, true)
-            : gemv_multi_q4cp(w, x, y, P, xstride);
+        xbf ? gemv_multi_q4cp(w, xbf, y, P, K, true, serial_order_mr_active())
+            : gemv_multi_q4cp(w, x, y, P, xstride, false, serial_order_mr_active());
     if (mr_done) {
       if (prof)
         p_gemm += std::chrono::duration<double, std::milli>(
                       std::chrono::steady_clock::now() - pt0)
                       .count();
+      return;
+    }
+    if (aligned_spec_active() && !xbf) {
+      // Unsupported/disabled MR kernels must not silently quantize an aligned
+      // target activation back to BF16. The serial projection is the fallback.
+      for (int row=0; row<P; ++row)
+        gemv(w, x+(size_t)row*xstride, y+(size_t)row*N);
       return;
     }
     static const bool gemm_dbg = getenv("GDEC_GEMM_DBG") != nullptr;
@@ -2010,13 +2975,32 @@ struct GpuModel {
     // GDEC_GEMM_RB above takes precedence if both are set.
     static const bool gemm_wmma = getenv("GDEC_GEMM_WMMA") != nullptr;
     static const bool gemm_k64 = getenv("GDEC_GEMM_NO_K64") == nullptr;
+    if (gemm_dbg)
+      fprintf(stderr, "gemm-ptr: N=%llu K=%llu P=%d wp=%p xp=%p y=%p\n",
+              (unsigned long long)N, (unsigned long long)K, P,
+              (const void*)wp, (const void*)xp, (void*)y);
     if (gemm_wmma && P >= 1024) {
       if (gemm_k64 && ((N == 320 && K == 10240) || (N == 2560 && K == 6144))) {
         if (N == 320)
           k_gemm_wmma<64, 160, 2, 2, 2, 5, 64, 128>
               <<<(unsigned)(((P + 63) / 64) * 2), 128, 0, g_str>>>(
                   xp, wp, y, P, (int)K, (int)N, 1);
-        else
+        else if (gemm_splitk_on() && P >= 8192 && d_skx) {
+          // B3 split-K：X 重排成 2 个连续 K=3072 切片（W 维持原布局 strided
+          // 读），slice0 写 Y，slice1 Epi=3 原子加。16K 下单 GEMM 省 ~1.5 ms
+          //（proto x1.13 扣除 repack 0.23 ms）。P<8192 收益消失（x1.01）。
+          const int ks = 3072;
+          const unsigned grid = (unsigned)(((P + 63) / 64) * 20);
+          k_splitk_repack2<<<1024, 256, 0, g_str>>>(xp, d_skx, P, (int)K);
+          k_gemm_wmma<64, 128, 2, 2, 2, 4, 64, 128>
+              <<<grid, 128, 0, g_str>>>(d_skx, wp, y, P, ks, (int)N, 1,
+                                        nullptr, nullptr, nullptr, nullptr, 0,
+                                        (unsigned)K);
+          k_gemm_wmma<64, 128, 2, 2, 2, 4, 64, 128, 3>
+              <<<grid, 128, 0, g_str>>>(d_skx + (size_t)P * ks, wp + ks, y, P,
+                                        ks, (int)N, 1, nullptr, nullptr,
+                                        nullptr, nullptr, 0, (unsigned)K);
+        } else
           k_gemm_wmma<64, 128, 2, 2, 2, 4, 64, 128>
               <<<(unsigned)(((P + 63) / 64) * 20), 128, 0, g_str>>>(
                   xp, wp, y, P, (int)K, (int)N, 1);
@@ -2054,7 +3038,12 @@ struct GpuModel {
     // tensile kernel for every projection shape measured (5-6x over index 0),
     // so use it after a validation run; fall back to a timing scan if the
     // list is short or index 4 fails. Full descriptor set cached per (N,K,P).
-    uint64_t key = (N << 40) ^ (K << 20) ^ (uint64_t)P;
+    static const bool use_buckets = env_one("GDEC_LT_BUCKET");
+    const bool bucket = use_buckets && prog_total > 0 && P <= 1024 &&
+        !spec_fp32_active && !spec_snap && !ngram_verify_active &&
+        !(mtp_branch_strided_enabled() && N == 2560 && K == 2560);
+    // Speculative verify and the tuned strided MTP path keep their exact-P entries.
+    uint64_t key = (N << 40) ^ (K << 20) ^ (uint64_t)P ^ (uint64_t(bucket) << 61);
     auto it = lt_algos.find(key);
     if (it == lt_algos.end()) {
       LtEntry e;
@@ -2068,58 +3057,20 @@ struct GpuModel {
       hipblasLtMatrixLayoutCreate(&e.Bl, HIP_R_16BF, K, P, K);
       hipblasLtMatrixLayoutCreate(&e.Cl, HIP_R_32F, N, P, N);
       hipblasLtMatrixLayoutCreate(&e.Dl, HIP_R_32F, N, P, N);
-      hipblasLtMatmulPreference_t pref;
-      hipblasLtMatmulPreferenceCreate(&pref);
-      hipblasLtMatmulPreferenceSetAttribute(
-          pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &lt_ws_bytes,
-          sizeof(lt_ws_bytes));
-      hipblasLtMatmulHeuristicResult_t hres[8];
-      int nres = 0;
-      hipblasLtMatmulAlgoGetHeuristic(lth, e.opd, e.Al, e.Bl, e.Cl, e.Dl, pref,
-                                      8, hres, &nres);
-      auto try_run = [&](int i) {
-        hipblasLtMatmul(lth, e.opd, &one, wp, e.Al, xp, e.Bl, &zero, y, e.Cl, y,
-                        e.Dl, &hres[i].algo, d_ltws, lt_ws_bytes, g_str);
-        if (hipStreamSynchronize(g_str) != hipSuccess) {
-          (void)hipGetLastError();
-          return false;
-        }
-        return true;
-      };
-      int bi = -1;
-      if (nres > 4 && hres[4].state == HIPBLAS_STATUS_SUCCESS &&
-          hres[4].workspaceSize <= lt_ws_bytes && try_run(4))
-        bi = 4;
-      else {  // fallback: time all candidates
-        double best = 1e30;
-        for (int i = 0; i < nres; i++) {
-          if (hres[i].state != HIPBLAS_STATUS_SUCCESS) continue;
-          if (hres[i].workspaceSize > lt_ws_bytes) continue;
-          if (!try_run(i)) continue;
-          auto t0 = std::chrono::steady_clock::now();
-          for (int r = 0; r < 3; r++) try_run(i);
-          double ms = std::chrono::duration<double, std::milli>(
-                          std::chrono::steady_clock::now() - t0)
-                          .count();
-          if (ms < best) {
-            best = ms;
-            bi = i;
-          }
-        }
-      }
-      if (bi < 0) {
-        fprintf(stderr, "hipBLASLt: no algo for N=%llu K=%llu P=%d\n",
-                (unsigned long long)N, (unsigned long long)K, P);
-        exit(1);
-      }
-      e.algo = hres[bi].algo;
-      hipblasLtMatmulPreferenceDestroy(pref);
+      e.from_bucket = bucket && select_bucket_algo(e, N, K, P);
+      if (!e.from_bucket) select_dense_exact(e, wp, xp, y, N, K, P);
       it = lt_algos.emplace(key, e).first;
     }
-    const LtEntry& e = it->second;
+    LtEntry& e = it->second;
     hipblasStatus_t lst =
         hipblasLtMatmul(lth, e.opd, &one, wp, e.Al, xp, e.Bl, &zero, y, e.Cl, y,
                         e.Dl, &e.algo, d_ltws, lt_ws_bytes, g_str);
+    if (lst != HIPBLAS_STATUS_SUCCESS && e.from_bucket) {
+      e.from_bucket = false;
+      select_dense_exact(e, wp, xp, y, N, K, P);
+      lst = hipblasLtMatmul(lth, e.opd, &one, wp, e.Al, xp, e.Bl, &zero, y, e.Cl, y,
+                           e.Dl, &e.algo, d_ltws, lt_ws_bytes, g_str);
+    }
     if (lst != HIPBLAS_STATUS_SUCCESS) {
       fprintf(stderr, "hipblasLtMatmul failed: %d (N=%llu K=%llu P=%d)\n", (int)lst,
               (unsigned long long)N, (unsigned long long)K, P);
@@ -2200,7 +3151,24 @@ struct GpuModel {
   // (fp32) + d_xbf16 exactly like the unfused pair. Returns false (caller
   // runs the unfused pair) unless that exact route would have been taken.
   // Opt-out GDEC_HC_FUSE=0 (tools/hcmix_verify.sh).
-  bool hc_up_fused(const WView& w, int P) {
+  // B2-2 (GDEC_HC_NORHAT=1 显式开启，默认关): sc 非空时 Rh 实参应是未归一化
+  // 的 d_Rb，epilogue 现场乘 (R*sc)*(1+Hw)（见 k_gemm_wmma Epi=1 注释），Rhat
+  // 不落盘。终判否决（2026-10-03，128k@16384 背靠背 1175.7 vs 1216.4 = -3.3%，
+  // KPROF hc+hc2 +293ms/chunk）：Epi=2 staging 归一化的 VALU + Sc/Hw 额外读
+  // 超过省下的 Rhat 落盘带宽；正确性全过（c8192 0.08129 vs 0.08249），代码留存。
+  bool hc_norhat(int P) const {
+    static const bool on = getenv("GDEC_HC_NORHAT") != nullptr &&
+                           !env_zero("GDEC_HC_NORHAT") &&
+                           !env_zero("GDEC_HC_FUSE") &&
+                           getenv("GDEC_GEMM_WMMA") != nullptr &&
+                           getenv("GDEC_GEMM_RB") == nullptr &&
+                           getenv("GDEC_GEMM_NO_K64") == nullptr;
+    return on && prefill_fused && batch_bf16() && P >= 1024 && g_cfg.branches == 4 &&
+           (uint64_t)g_cfg.d * 4 == 10240 &&
+           ((((uintptr_t)d_t320b | (uintptr_t)d_xbf16b) & 15) == 0);
+  }
+  bool hc_up_fused(const WView& w, int P, const float* sc = nullptr,
+                   const float* hw = nullptr) {
     static const bool on = !env_zero("GDEC_HC_FUSE") &&
                            getenv("GDEC_GEMM_WMMA") != nullptr &&
                            getenv("GDEC_GEMM_RB") == nullptr;
@@ -2210,16 +3178,24 @@ struct GpuModel {
       return false;
     if ((((uintptr_t)d_t320b | (uintptr_t)d_xbf16b) & 15) != 0) return false;
     auto pt0 = std::chrono::steady_clock::now();
+    PrefillGpuProfile* gr_profile = prefill_profile_ && prefill_gr_profile_enabled()
+        ? prefill_profile_ : nullptr;
+    PrefillProfileSpan weights_profile(gr_profile, PrefillGpuProfile::GrMixUp);
     const uint16_t* wp = gemm_wbf16(w);
+    weights_profile.stop();
+    PrefillProfileSpan cast_profile(gr_profile, PrefillGpuProfile::GrActCast);
     const uint64_t tot = (uint64_t)P * K;
     k_f32_to_bf16_v4<<<(unsigned)((tot / 4 + 255) / 256), 256, 0, g_str>>>(
         d_t320b, d_xbf16b, K, P, (int)K);
+    cast_profile.stop();
+    PrefillProfileSpan up_profile(gr_profile, PrefillGpuProfile::GrMixUp);
     // 128x128 w4x2 f2x4 (tools/hcmix_proto.cu tile sweep): the fused epilogue
     // favours the narrower tile — 2.33 vs 2.80 ms at P=8192 (pair 4.92 ms),
     // still bit-identical (K accumulation order is tile-independent).
     const unsigned grid = (unsigned)(((P + 127) / 128) * (int)(N / 128));
     k_gemm_wmma<128, 128, 4, 2, 2, 4, 32, 256, 1><<<grid, 256, 0, g_str>>>(
-        d_xbf16b, wp, d_xb, P, (int)K, (int)N, 2, d_Rhatbf16, d_xbf16);
+        d_xbf16b, wp, d_xb, P, (int)K, (int)N, 2,
+        sc ? (const uint16_t*)d_Rb : d_Rhatbf16, d_xbf16, sc, hw);
     if (prof)
       p_gemm += std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - pt0)
@@ -2227,23 +3203,60 @@ struct GpuModel {
     return true;
   }
 
-  void gr_mix_b(const std::string& prefix, int P) {
+  void gr_mix_b(const std::string& prefix, int P, float* hw = nullptr,
+                bool norhat = false) {
+    PrefillGpuProfile* gr_profile = prefill_profile_ && prefill_gr_profile_enabled()
+        ? prefill_profile_ : nullptr;
+    PrefillProfileSpan down_profile(gr_profile, PrefillGpuProfile::GrMixDown);
     char buf[128];
     snprintf(buf, sizeof buf, "%s.input_mix_weight_down.weight", prefix.c_str());
-    gemm(wview(ckpt.at(buf)), d_Rhatb, d_t320b, P, 0,
-         gr_bf16 ? d_Rhatbf16 : nullptr);
+    if (norhat) {
+      // B2-2: mix-down 的 A = 未归一化的 d_Rb，Epi=2 在 staging 现场归一化
+      //（与 rmsnorm 同一表达式 -> A tile 与被取代的 Rhat 逐 bit）。路线条件与
+      // gemm() 的 (320,10240) k64 分流一致（hc_norhat 已核）。
+      auto pt0 = std::chrono::steady_clock::now();
+      const uint16_t* wp = gemm_wbf16(wview(ckpt.at(buf)));
+      k_gemm_wmma<64, 160, 2, 2, 2, 5, 64, 128, 2>
+          <<<(unsigned)(((P + 63) / 64) * 2), 128, 0, g_str>>>(
+              (const uint16_t*)d_Rb, wp, d_t320b, P, 10240, 320, 1, nullptr,
+              nullptr, d_hcsc, hw);
+      if (prof)
+        p_gemm += std::chrono::duration<double, std::milli>(
+                      std::chrono::steady_clock::now() - pt0)
+                      .count();
+    } else {
+      gemm(wview(ckpt.at(buf)), d_Rhatb, d_t320b, P, 0,
+           batch_bf16() ? d_Rhatbf16 : nullptr);
+    }
+    down_profile.stop();
+    { PrefillProfileSpan act_profile(gr_profile, PrefillGpuProfile::GrActCast);
     k_silu_scale<<<(P * 320 + 255) / 256, 256, 0, g_str>>>(d_t320b, 0.25f, P * 320);
+    }
     snprintf(buf, sizeof buf, "%s.input_mix_weight_up.weight", prefix.c_str());
     const WView wup = wview(ckpt.at(buf));
-    if (prefill_fused && gr_bf16 && hc_up_fused(wup, P)) {
+    if (norhat) {
+      // hc_norhat 与 hc_up_fused 条件逐一对应；仍失败说明 Rhat 未落盘而
+      // 后续读者存在——不能静默走旧路（会读 stale Rhat），直接 fatal。
+      if (!hc_up_fused(wup, P, d_hcsc, hw)) {
+        fprintf(stderr, "hc_norhat: up-fused route fell back with Rhat unwritten\n");
+        exit(1);
+      }
       xf16_src = d_xb;
       xf16_xs = xf16_K = g_cfg.d;
       xf16_P = P;
       return;
     }
+    if (prefill_fused && batch_bf16() && hc_up_fused(wup, P)) {
+      xf16_src = d_xb;
+      xf16_xs = xf16_K = g_cfg.d;
+      xf16_P = P;
+      return;
+    }
+    // Fallback GEMM includes its internal conversion; fused path below splits it.
+    PrefillProfileSpan up_profile(gr_profile, PrefillGpuProfile::GrMixUp);
     gemm(wup, d_t320b, d_Gb, P);
     if (prefill_fused) {
-      if (gr_bf16) {
+      if (batch_bf16()) {
         // verify sizes: 4 column slices over P*4 blocks (per-column arithmetic
         // single-thread, unchanged). GDEC_COMBINE_CS=0 keeps P blocks.
         static const bool comb_cs = !env_zero("GDEC_COMBINE_CS");
@@ -2270,8 +3283,11 @@ struct GpuModel {
   }
 
   void gr_read_b(const std::string& prefix, int P) {
+    PrefillGpuProfile* gr_profile = prefill_profile_ && prefill_gr_profile_enabled()
+        ? prefill_profile_ : nullptr;
+    PrefillProfileSpan scatter_profile(gr_profile, PrefillGpuProfile::GrScatterNormInject);
     float* hw = ensure_hcnorm(prefix);
-    if (gr_bf16)
+    if (batch_bf16())
       k_rmsnorm_zc_grouped_bf16<<<4 * P, 1024, 0, g_str>>>(
           (const uint16_t*)d_Rb, hw, d_Rhatbf16, 2560, g_cfg.norm_eps, 4);
     else if (prefill_fused)
@@ -2282,6 +3298,7 @@ struct GpuModel {
           d_Rb, hw, d_Rhatb, 2560, g_cfg.norm_eps, 4);
     if (xf16_src == d_Rhatb) xf16_src = nullptr;  // d_Rhatb overwritten
     injp_cur = -1;  // new Rhat without inject partials
+    scatter_profile.stop();
     gr_mix_b(prefix, P);
   }
 
@@ -2292,9 +3309,18 @@ struct GpuModel {
   // bit-identical; w4 differs in summation order only (fp32, err/sum|terms|
   // ~1e-8 vs ~1e-7 for any sequential fp32 dot; tools/injfuse_proto.cu).
   // Opt-out GDEC_HC_INJ_FUSE=0 (tools/injfuse_verify.sh: KLD + speed).
+  // R10 opt-in: preserve the norm's exact addition tree while replacing
+  // its last five LDS/full-CTA levels with wave-0 register shuffles.
+  static bool hc_norm_wave_enabled() {
+    static const bool enabled = [] {
+      const char* e = getenv("GDEC_HC_NORM_WAVE");
+      return e && !strcmp(e, "1");
+    }();
+    return enabled;
+  }
   bool inj_fuse_on() const {
     static const bool on = !env_zero("GDEC_HC_INJ_FUSE");
-    return on && gr_bf16 && prefill_fused && !gr_scat4 && g_cfg.d <= 2560 &&
+    return on && batch_bf16() && prefill_fused && !gr_scat4 && g_cfg.d <= 2560 &&
            g_cfg.branches == 4;
   }
   // Private bf16 copy of a site's inject weight (4 x 4d). gemm_wbf16 dequants
@@ -2321,17 +3347,27 @@ struct GpuModel {
     return inj_wcache_[prefix] = dst;
   }
 
-  void gr_write_b(const std::string& prefix, int P) {
+  // First half of gr_write_b: make d_w4b for prefix (inject partials psum or
+  // the N=4 GEMM). Bit-identical to what gr_write_b would compute; injp_cur
+  // is left untouched so a non-fused fallback recomputes the same d_w4b.
+  void gr_write_prep_b(const std::string& prefix, int P) {
     char buf[128];
     if (injp_cur >= 0 && injp_for == prefix) {
       k_inj_psum<<<(P * 4 + 255) / 256, 256, 0, g_str>>>(d_injp[injp_cur], d_w4b, P);
-      injp_cur = -1;
     } else {
       snprintf(buf, sizeof buf, "%s.block_inject_weight.weight", prefix.c_str());
       gemm(wview(ckpt.at(buf)), d_Rhatb, d_w4b, P, 0,
-           gr_bf16 ? d_Rhatbf16 : nullptr);
+           batch_bf16() ? d_Rhatbf16 : nullptr);
     }
-    if (gr_bf16)
+  }
+
+  void gr_write_b(const std::string& prefix, int P) {
+    PrefillGpuProfile* gr_profile = prefill_profile_ && prefill_gr_profile_enabled() ? prefill_profile_ : nullptr;
+    PrefillProfileSpan scatter_profile(gr_profile, PrefillGpuProfile::GrScatterNormInject);
+    const bool had_p = injp_cur >= 0 && injp_for == prefix;
+    gr_write_prep_b(prefix, P);
+    if (had_p) injp_cur = -1;
+    if (batch_bf16())
       k_gr_write_b_hc_bf16<<<(P * 2560 + 255) / 256, 256, 0, g_str>>>(
           d_w4b, (uint16_t*)d_Rb, d_yb, g_cfg.d, g_cfg.branches, P);
     else
@@ -2341,39 +3377,73 @@ struct GpuModel {
 
   void gr_write_read_b(const std::string& write_prefix,
                        const std::string& read_prefix, int P) {
+    PrefillGpuProfile* gr_profile = prefill_profile_ && prefill_gr_profile_enabled()
+        ? prefill_profile_ : nullptr;
+    PrefillProfileSpan scatter_profile(gr_profile, PrefillGpuProfile::GrScatterNormInject);
     char buf[128];
+    // B2-1: the moe reduce already applied this site's write (R is
+    // post-write); the scatter below only norms. pfull/pin go unused.
+    const bool write_done = !hcw_site_.empty() && hcw_site_ == write_prefix;
+    if (write_done) hcw_site_.clear();
     const bool have_p = injp_cur >= 0 && injp_for == write_prefix;
-    if (!have_p) {
+    if (!have_p && !write_done) {
       snprintf(buf, sizeof buf, "%s.block_inject_weight.weight",
                write_prefix.c_str());
       gemm(wview(ckpt.at(buf)), d_Rhatb, d_w4b, P, 0,
-           gr_bf16 ? d_Rhatbf16 : nullptr);
+           batch_bf16() ? d_Rhatbf16 : nullptr);
     }
     float* hw = ensure_hcnorm(read_prefix);
     const uint16_t* wn = inj_fuse_on() ? inj_wbf16(read_prefix) : nullptr;
-    if (!wn && have_p)  // partials exist but this site can't fuse (defensive)
+    if (!wn && write_done)  // R is already post-write; a writing scatter would double-apply
+      throw std::runtime_error("gr_write_read_b: fused HC write but read site can't fuse");
+    if (!wn && have_p && !write_done)  // partials exist but this site can't fuse (defensive)
       k_inj_psum<<<(P * 4 + 255) / 256, 256, 0, g_str>>>(d_injp[injp_cur], d_w4b, P);
     if (wn) {
       static bool said = false;
       if (!said) { said = true; fprintf(stderr, "[hc-inj-fuse] on (inject GEMM folded into scatter_norm)\n"); }
       const int nxt = injp_cur == 0 ? 1 : 0;  // pin != pout
+      const float* pfull = (have_p || write_done) ? nullptr : d_w4b;
+      const float* pin = (have_p && !write_done) ? d_injp[injp_cur] : nullptr;
+      const float* y = write_done ? nullptr : d_yb;
+      // B2-2: Rhat 不落盘，scatter 只写 P×4 inv scales（gr_read_b 站除外——
+      // 那里的 Rhat 还要喂后续 inject GEMM，维持旧路，见 gr_read_b）。
+      const bool nr = hc_norhat(P);
+      uint16_t* const rh = nr ? nullptr : d_Rhatbf16;
+      float* const sc = nr ? d_hcsc : nullptr;
       // Verify sizes (P<=8): 1 token/block -> 4P blocks instead of 4*ceil(P/4).
       // Per-(t,b) arithmetic is T-invariant (proto: R/Rhat bit-identical), the
       // 4-token serial loop was pure latency at 4 blocks. GDEC_SCAT_T1=0: T=4.
       static const bool scat_t1 = !env_zero("GDEC_SCAT_T1");
-      if (scat_t1 && P <= 8)
+      if (hc_norm_wave_enabled()) {
+      if (scat_t1 && P <= 8 && !write_done)
+        k_gr_scatter_norm_inj_bf16<1, true><<<4 * P, 256, 0, g_str>>>(
+            pfull, pin, (uint16_t*)d_Rb, y, hw, rh, wn, d_injp[nxt],
+            g_cfg.d, P, g_cfg.norm_eps, sc);
+      else if (write_done)
+        k_gr_scatter_norm_inj_bf16<4, true, false><<<4 * ((P + 3) / 4), 256, 0, g_str>>>(
+            nullptr, nullptr, (uint16_t*)d_Rb, nullptr, hw, rh, wn,
+            d_injp[nxt], g_cfg.d, P, g_cfg.norm_eps, sc);
+      else
+        k_gr_scatter_norm_inj_bf16<4, true><<<4 * ((P + 3) / 4), 256, 0, g_str>>>(
+            pfull, pin, (uint16_t*)d_Rb, y, hw, rh, wn, d_injp[nxt],
+            g_cfg.d, P, g_cfg.norm_eps, sc);
+      } else {
+      if (scat_t1 && P <= 8 && !write_done)
         k_gr_scatter_norm_inj_bf16<1><<<4 * P, 256, 0, g_str>>>(
-            have_p ? nullptr : d_w4b, have_p ? d_injp[injp_cur] : nullptr,
-            (uint16_t*)d_Rb, d_yb, hw, d_Rhatbf16, wn, d_injp[nxt], g_cfg.d, P,
-            g_cfg.norm_eps);
+            pfull, pin, (uint16_t*)d_Rb, y, hw, rh, wn, d_injp[nxt],
+            g_cfg.d, P, g_cfg.norm_eps, sc);
+      else if (write_done)
+        k_gr_scatter_norm_inj_bf16<4, false, false><<<4 * ((P + 3) / 4), 256, 0, g_str>>>(
+            nullptr, nullptr, (uint16_t*)d_Rb, nullptr, hw, rh, wn,
+            d_injp[nxt], g_cfg.d, P, g_cfg.norm_eps, sc);
       else
         k_gr_scatter_norm_inj_bf16<4><<<4 * ((P + 3) / 4), 256, 0, g_str>>>(
-            have_p ? nullptr : d_w4b, have_p ? d_injp[injp_cur] : nullptr,
-            (uint16_t*)d_Rb, d_yb, hw, d_Rhatbf16, wn, d_injp[nxt], g_cfg.d, P,
-            g_cfg.norm_eps);
+            pfull, pin, (uint16_t*)d_Rb, y, hw, rh, wn, d_injp[nxt],
+            g_cfg.d, P, g_cfg.norm_eps, sc);
+      }
       injp_cur = nxt;
       injp_for = read_prefix;
-    } else if (gr_bf16)
+    } else if (batch_bf16())
       if (gr_scat4 && g_cfg.d <= 2560)
         k_gr_scatter_norm_b_hc_bf16_f4<<<P, 256, 0, g_str>>>(
             d_w4b, (uint16_t*)d_Rb, d_yb, hw, d_Rhatbf16, g_cfg.d,
@@ -2392,14 +3462,19 @@ struct GpuModel {
           g_cfg.norm_eps);
     if (!wn) injp_cur = -1;
     if (xf16_src == d_Rhatb) xf16_src = nullptr;
-    gr_mix_b(read_prefix, P);
+    scatter_profile.stop();
+    gr_mix_b(read_prefix, P, hw, wn && hc_norhat(P));
   }
 
   // GDN: projections batched. Chunked path: conv/l2norm/gates batched, then
   // k_gdn_chunk (chunk=64, fp32) advances S and writes all outputs at once.
   // GDEC_GDN_LOOP=1 falls back to the per-token recurrence loop.
   void gdn_b(int l, int gi, int P) {
+    PrefillGpuProfile* gdn_profile = prefill_profile_ && prefill_gdn_profile_enabled()
+        ? prefill_profile_ : nullptr;
+    PrefillProfileSpan input_profile(gdn_profile, PrefillGpuProfile::GdnInput);
     char buf[128];
+    KP_SUB("gdn:proj");
     snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_qkv.weight", l);
     gemm(wview(ckpt.at(buf)), d_xb, d_qkvb, P);
     snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_a.weight", l);
@@ -2408,6 +3483,8 @@ struct GpuModel {
     gemm(wview(ckpt.at(buf)), d_xb, d_beta48b, P);
     snprintf(buf, sizeof buf, "layers.%d.linear_attn.in_proj_z.weight", l);
     gemm(wview(ckpt.at(buf)), d_xb, d_zb, P);
+    input_profile.stop();
+    KP_SUB_END();
     float* convst = d_convst + (size_t)gi * 3 * 10240;
     const float* cw = d_convw + (size_t)gi * 10240 * 4;
     const float* Alog = d_Alog + (size_t)gi * 48;
@@ -2416,12 +3493,21 @@ struct GpuModel {
     const float* gnw = d_gdnnorm + (size_t)gi * 128;
     float qscale = 1.f / sqrtf(128.f);
     if (!gdn_loop) {
+      { PrefillProfileSpan prep_profile(gdn_profile, PrefillGpuProfile::GdnPrep);
+      KP_SUB("gdn:conv");
       // conv+silu and the q/k l2norm in one pass (k_gdn_conv_l2n_b, bit-exact
       // vs the pair, tools/convl2_verify.sh); opt-out GDEC_GDN_CONVL2=0.
       static const bool convl2 = !env_zero("GDEC_GDN_CONVL2");
-      const bool cl2 = convl2 && P <= 65535;
+      static const bool spec_conv_exact = getenv("GDEC_SPEC_CONV_EXACT") &&
+                                          !env_zero("GDEC_SPEC_CONV_EXACT");
+      const bool conv_serial_math = (aligned_spec_active() || (spec_snap && spec_conv_exact)) && P <= 65;
+      const bool cl2 = convl2 && P <= 65535 && !conv_serial_math;
       int64_t tot = (int64_t)P * 10240 / 4;  // 4 channels per thread (float4)
-      if (cl2)
+      if (conv_serial_math)
+        k_gdn_conv_b_serial_math<<<(unsigned)(((int64_t)P * 10240 + 255) / 256),
+                                    256, 0, g_str>>>(
+            d_qkvb, cw, convst, d_convb, P, 10240);
+      else if (cl2)
         k_gdn_conv_l2n_b<<<dim3(10, (unsigned)P), 256, 0, g_str>>>(
             d_qkvb, cw, convst, d_convb, P, 10240, 16, qscale);
       else
@@ -2439,13 +3525,20 @@ struct GpuModel {
         k_l2norm_qk_b<<<dim3(16, P), 128, 0, g_str>>>(d_convb, 128, qscale, 10240, 16);
       k_gdn_gates<<<P, 64, 0, g_str>>>(d_g48b, d_beta48b, Alog, dtb, d_g48b, d_beta48b,
                                        48, 48);
+      }
+      { PrefillProfileSpan core_profile(gdn_profile, PrefillGpuProfile::GdnCore);
+      KP_SUB_END();
       if (spec_snap) {
         int ngdn = g_cfg.layers - g_cfg.layers / 4;
         k_gdn_snap<<<48, 512, 0, g_str>>>(
             d_convb, d_g48b, d_beta48b, S, d_Ssnap + (size_t)gi * 48 * 128 * 128,
             P, 10240, (size_t)ngdn * 48 * 128 * 128);
       }
-      if (ngram_verify_active && !ngram_legacy_gdn && P <= 65) {
+      KP_SUB("gdn:scan");
+      static const bool spec_gdn_exact = getenv("GDEC_SPEC_GDN_EXACT") &&
+                                         !env_zero("GDEC_SPEC_GDN_EXACT");
+      if (((ngram_verify_active && !ngram_legacy_gdn) ||
+           aligned_spec_active() || (spec_snap && spec_gdn_exact)) && P <= 65) {
         k_gdn_verify<<<48, 512, 0, g_str>>>(
             d_convb, d_g48b, d_beta48b, S, d_convb, P, 10240);
       } else if (gdn_nosplit) {
@@ -2519,12 +3612,35 @@ struct GpuModel {
         }
         if (pipe) CK(hipStreamWaitEvent(g_str, ev_s[lastw & 1], 0));
       }
+      }
+      KP_SUB_END();
+      KP_SUB("gdn:norm");
+      PrefillProfileSpan norm_profile(gdn_profile, PrefillGpuProfile::GdnNorm);
+      static const bool spec_gdn_fp32 = getenv("GDEC_SPEC_GDN_FP32") &&
+                                        !env_zero("GDEC_SPEC_GDN_FP32");
+      if(aligned_spec_active() || (spec_snap && spec_gdn_fp32)){
+        k_gdn_gatednorm_b<false><<<dim3(48, (P + 31) / 32), 128, 0, g_str>>>(
+            d_convb + 4096, d_zb, gnw, d_qkvb + 4096, g_cfg.norm_eps, 10240, 6144,
+            nullptr, P);
+        norm_profile.stop();
+      KP_SUB_END();
+      KP_SUB("gdn:oproj");
+        PrefillProfileSpan output_profile(gdn_profile, PrefillGpuProfile::GdnOut);
+        snprintf(buf, sizeof buf, "layers.%d.linear_attn.out_proj.weight", l);
+        gemm(wview(ckpt.at(buf)), d_qkvb + 4096, d_yb, P, 10240);
+        return;
+      }
       k_gdn_gatednorm_b<true><<<dim3(48, (P + 31) / 32), 128, 0, g_str>>>(
           d_convb + 4096, d_zb, gnw, nullptr, g_cfg.norm_eps, 10240, 6144,
           d_xbf16b, P);
+      norm_profile.stop();
+      KP_SUB_END();
+      KP_SUB("gdn:oproj");
+      PrefillProfileSpan output_profile(gdn_profile, PrefillGpuProfile::GdnOut);
       snprintf(buf, sizeof buf, "layers.%d.linear_attn.out_proj.weight", l);
       gemm(wview(ckpt.at(buf)), d_convb + 4096, d_yb, P, 10240 /*row stride*/,
            d_xbf16b);
+      KP_SUB_END();
       return;
     }
     for (int t = 0; t < P; t++) {
@@ -2585,14 +3701,75 @@ struct GpuModel {
   void qsa_flash_b(const KVT* kc, const KVT* vc, int P, int dense_P, int base = 0,
                    const uint16_t* vc_transposed = nullptr,
                    const int* ptab = nullptr) {
+    PrefillProfileSpan profile_flash(prefill_profile_, PrefillGpuProfile::QsaFlash);
+    if (aligned_spec_active() && !env_zero("GDEC_SPEC_ATTN_SERIAL")) {
+      // Match serial decode's split and FP32 merge, including dense rows.
+      // Covers guarded trunk verification and MTP ingest; prefill stays batched.
+      if (spec_qsa_batch) {
+        for (int off = 0; off < P; off += qsa_split_rows) {
+          const int rows = std::min(qsa_split_rows, P - off);
+          const int* pabs = d_posarr + base + off;
+          float* out = d_attnb + (size_t)off * 6144;
+          k_qsa_flash<true, false, KVT, true, true>
+              <<<dim3(QSA_DEC_NSPLIT, 2, rows), 128, 0, g_str>>>(
+                  d_qsb + (size_t)off * 6144, kc, vc, out, 1, 256, 2, 24,
+                  qsa_dense ? nullptr : d_iselected + (size_t)off * 512, 0,
+                  pabs, d_pacc, d_pml, 0, ptab);
+          k_qsa_flash_combine<true><<<dim3(12, 2, rows), 64, 0, g_str>>>(
+              d_pml, d_pacc, out, 12, 256, pabs);
+        }
+        return;
+      }
+      for (int row = 0; row < P; ++row) {
+        const int* pabs = d_posarr + base + row;
+        float* out = d_attnb + (size_t)row * 6144;
+        k_qsa_flash<true, false, KVT, true><<<dim3(QSA_DEC_NSPLIT, 2), 128, 0, g_str>>>(
+            d_qsb + (size_t)row * 6144, kc, vc, out, 1, 256, 2, 24,
+            qsa_dense ? nullptr : d_iselected + (size_t)row * 512, 0,
+            pabs, d_pacc, d_pml, 0, ptab);
+        k_qsa_flash_combine<<<dim3(12, 2), 64, 0, g_str>>>(
+            d_pml, d_pacc, out, 12, 256, pabs);
+      }
+      return;
+    }
     // ptab (paged KV) is honoured by k_qsa_flash (all KV types) and, for the
     // BF16 cache, by k_qsa_wmma<*, true> (A1c). The union / wmma6 /
     // k_qsa_flash_bf16 paths are not paged: the constructor refuses paging
     // for those configurations.
-    if (dense_P > 0)
-      k_qsa_flash<false, false, KVT><<<dim3((dense_P + 15) / 16, 24), 128, 0, g_str>>>(
-          d_qsb, kc, vc, d_attnb, dense_P, 256, 2, 24, nullptr, 0, nullptr, nullptr,
-          nullptr, base, ptab);
+    if (dense_P > 0) {
+      // F1 (§11.1)：bf16 KV + qsa_wmma 时稠密前缀也走 k_qsa_wmma 的 Dense 变体
+      // （grid=(dense_P,2)，first=kbase=base，selected 不用）。fp32 KV、
+      // GDEC_QSA_DENSE（dense_P=P 全稠密）保持原 fp32 标量路径。
+      bool dense_launched = false;
+      if constexpr (sizeof(KVT) == 2) {
+        if (qsa_wmma && !qsa_dense && !env_zero("GDEC_QSA_DENSE_WMMA")) {
+          dense_launched = true;
+          if (vc_transposed) {
+            if (ptab)
+              k_qsa_wmma<true, true, false, true><<<dim3(dense_P, 2), 256, 0, g_str>>>(
+                  d_qsb, kc, vc, vc_transposed, d_attnb, dense_P, 256, 2, 24,
+                  nullptr, base, base, ptab);
+            else
+              k_qsa_wmma<true, false, false, true><<<dim3(dense_P, 2), 256, 0, g_str>>>(
+                  d_qsb, kc, vc, vc_transposed, d_attnb, dense_P, 256, 2, 24,
+                  nullptr, base, base);
+          } else {
+            if (ptab)
+              k_qsa_wmma<false, true, false, true><<<dim3(dense_P, 2), 256, 0, g_str>>>(
+                  d_qsb, kc, vc, nullptr, d_attnb, dense_P, 256, 2, 24, nullptr,
+                  base, base, ptab);
+            else
+              k_qsa_wmma<false, false, false, true><<<dim3(dense_P, 2), 256, 0, g_str>>>(
+                  d_qsb, kc, vc, nullptr, d_attnb, dense_P, 256, 2, 24, nullptr,
+                  base, base);
+          }
+        }
+      }
+      if (!dense_launched)
+        k_qsa_flash<false, false, KVT><<<dim3((dense_P + 15) / 16, 24), 128, 0, g_str>>>(
+            d_qsb, kc, vc, d_attnb, dense_P, 256, 2, 24, nullptr, 0, nullptr, nullptr,
+            nullptr, base, ptab);
+    }
     int first_abs = std::max(base, 2051), nsparse = base + P - first_abs;
     if (!qsa_dense && nsparse > 0) {
       // d_iselected rows are batch-local (row = abs - base; A1b)
@@ -2605,35 +3782,59 @@ struct GpuModel {
         if (qsa_union && vc_transposed) {
           // 并集路径：[ga, ge) 内的 4 对齐完整组走 merge + k_qsa_wmma_u，
           // 两侧 ragged 边缘回退逐 token 的 k_qsa_wmma<true>
-          const int ga = (first_abs + 3) & ~3;
-          const int ge = (base + P) & ~3;
-          if (ge - ga >= 4) {
+          const int end = base + P;
+          const int ga = std::min(end, (first_abs + 3) & ~3);
+          const int ge = std::max(ga, end & ~3);
+          if (ge > ga) {
             const int ngroups = (ge - ga) >> 2;
             k_qsa_union_merge<<<ngroups, 128, 0, g_str>>>(
                 d_iselected, ga, d_ublk, d_umask, d_ucount, QSA_UCAP, base);
-            k_qsa_wmma_u<<<dim3(ngroups, 2), 256, 0, g_str>>>(
-                d_qsb, kc, vc_transposed, d_attnb, 256, 2, 24, d_ublk, d_umask,
-                d_ucount, QSA_UCAP, ga, base);
+            if (ptab)
+              k_qsa_wmma_u<true><<<dim3(ngroups, 2), 256, 0, g_str>>>(
+                  d_qsb, kc, vc_transposed, d_attnb, 256, 2, 24, d_ublk, d_umask,
+                  d_ucount, QSA_UCAP, ga, base, ptab);
+            else
+              k_qsa_wmma_u<<<dim3(ngroups, 2), 256, 0, g_str>>>(
+                  d_qsb, kc, vc_transposed, d_attnb, 256, 2, 24, d_ublk, d_umask,
+                  d_ucount, QSA_UCAP, ga, base);
           }
-          if (ga > first_abs)
-            k_qsa_wmma<true><<<dim3(ga - first_abs, 2), 256, 0, g_str>>>(
-                d_qsb, kc, vc, vc_transposed, d_attnb, P, 256, 2, 24, sel,
-                first_abs, base);
-          if (base + P > ge)
-            k_qsa_wmma<true><<<dim3(base + P - ge, 2), 256, 0, g_str>>>(
-                d_qsb, kc, vc, vc_transposed, d_attnb, P, 256, 2, 24, sel, ge,
-                base);
+          auto edge = [&](int first, int count) {
+            if (count == 0) return;
+            const int* rows = sel + (size_t)(first - first_abs) * 512;
+            if (ptab)
+              k_qsa_wmma<true, true><<<dim3(count, 2), 256, 0, g_str>>>(
+                  d_qsb, kc, vc, vc_transposed, d_attnb, P, 256, 2, 24, rows, first, base, ptab);
+            else
+              k_qsa_wmma<true><<<dim3(count, 2), 256, 0, g_str>>>(
+                  d_qsb, kc, vc, vc_transposed, d_attnb, P, 256, 2, 24, rows, first, base);
+          };
+          edge(first_abs, ga - first_abs);
+          edge(ge, end - ge);
         }
         else if (qsa_wmma6 && vc_transposed)
           k_qsa_wmma6<<<dim3(nsparse, 2), 128, 0, g_str>>>(
               d_qsb, kc, vc, vc_transposed, d_attnb, P, 256, 2, 24, sel,
               first_abs, base);
         else if (qsa_wmma_btv && vc_transposed) {
-          if (ptab)  // A1c paged instantiation (never taken unpaged)
-            k_qsa_wmma<true, true><<<dim3(nsparse, 2), 256, 0, g_str>>>(
-                d_qsb, kc, vc, vc_transposed, d_attnb, P, 256, 2, 24, sel, first_abs,
-                base, ptab);
-          else
+          if (ptab) {  // Same per-CTA arithmetic; adjacent KV heads share L2 locality.
+            static const bool interleave = [] {
+              const char* v = getenv("GDEC_QSA_HEAD_INTERLEAVE");
+              return v && !strcmp(v, "1");
+            }();
+            if (interleave) {
+              static const bool noted = [] {
+                fprintf(stderr, "[qsa] experimental adjacent-head dispatch active\n");
+                return true;
+              }();
+              (void)noted;
+              k_qsa_wmma<true, true, true><<<dim3(nsparse * 2), 256, 0, g_str>>>(
+                  d_qsb, kc, vc, vc_transposed, d_attnb, P, 256, 2, 24, sel,
+                  first_abs, base, ptab);
+            } else
+              k_qsa_wmma<true, true><<<dim3(nsparse, 2), 256, 0, g_str>>>(
+                  d_qsb, kc, vc, vc_transposed, d_attnb, P, 256, 2, 24, sel,
+                  first_abs, base, ptab);
+          } else
             k_qsa_wmma<true><<<dim3(nsparse, 2), 256, 0, g_str>>>(
                 d_qsb, kc, vc, vc_transposed, d_attnb, P, 256, 2, 24, sel, first_abs,
                 base);
@@ -2719,8 +3920,16 @@ struct GpuModel {
     if ((end + KV_PAGE - 1) / KV_PAGE > kv_lpages) kv_fatal("beyond maxctx", end);
     const int m0 = kv_seq.mapped;
     // pool dry: evict pinned checkpoints (LRU first) until the rows fit
-    while (!kv_seq.reserve(kv_pool, end))
-      if (!kv_evict_one()) kv_fatal("pool exhausted", end);
+    try {
+      while (!kv_seq.reserve(kv_pool, end))
+        if (!kv_evict_one()) kv_fatal("pool exhausted", end);
+    } catch (...) {
+      // reserve() may have taken tail pages before eviction aborted the request.
+      if (kv_seq.mapped > m0)
+        CK(hipMemcpy(d_ptab + m0, kv_seq.tab.data() + m0,
+                     (size_t)(kv_seq.mapped - m0) * 4, hipMemcpyHostToDevice));
+      throw;
+    }
     CK(hipMemcpy(d_ptab + m0, kv_seq.tab.data() + m0,
                  (size_t)(kv_seq.mapped - m0) * 4, hipMemcpyHostToDevice));
     if (kv_zero_dbg)  // debug: fresh pages read as zeros, like a zeroed unpaged cache
@@ -2737,6 +3946,8 @@ struct GpuModel {
   // holding `start`), then the tail is mapped. Cheap host check otherwise.
   void kv_prepare(int start, int end) {
     if (!kv_paged) return;
+    while (kv_pool.nfree() < kv_seq.prepare_need(kv_pool, start, end))
+      if (!kv_evict_one()) kv_fatal("pool exhausted (prepare)", end);
     const int lp1 = std::min(kv_seq.mapped, (end + KV_PAGE - 1) / KV_PAGE);
     for (int lp = std::max(0, start) / KV_PAGE; lp < lp1; lp++)
       if (kv_pool.ref[(size_t)kv_seq.tab[(size_t)lp]] > 1) kv_cow(lp);
@@ -2786,6 +3997,7 @@ struct GpuModel {
         CK(hipMemset(d_vcbt, 0, nqsa * qsa_vt_blocks * 2 * 256 * 4 * 2));
     }
     if (d_ik && kv_zero_has('i')) CK(hipMemset(d_ik, 0, (size_t)kv_nl * ik_layer_blocks * 128 * 4));
+    if (d_ikh && kv_zero_has('i')) CK(hipMemset(d_ikh, 0, (size_t)kv_nl * ik_layer_blocks * 128 * 2));
   }
   // A3: pin / unpin / adopt the live prefix for RAM checkpoints.
   std::vector<int> kv_pin(int pos) {
@@ -2870,6 +4082,9 @@ struct GpuModel {
       if (d_ik)
         fn(d_ik + ((size_t)qi * ik_layer_blocks + g * KV_PAGE_BLOCKS) * 128,
            (size_t)KV_PAGE_BLOCKS * 128 * 4, 'i');
+      if (d_ikh)  // C1 f16 twin: COW/zero/guard treat it like the fp32 page
+        fn(d_ikh + ((size_t)qi * ik_layer_blocks + g * KV_PAGE_BLOCKS) * 128,
+           (size_t)KV_PAGE_BLOCKS * 128 * 2, 'i');
     }
   }
   bool kv_guard_dirty() {
@@ -2900,11 +4115,31 @@ struct GpuModel {
   // beats sgemm, and any non-success launch falls back to sgemm.
   // GDEC_IPROJ_SGEMM=1 keeps plain rocblas_sgemm (A/B).
   int iproj_sol = INT_MIN;  // INT_MIN = not picked yet, INT_MAX = use sgemm
+  std::vector<int> iproj_pinned_shapes;
+  static int iproj_solution_override() {
+    static const int solution = [] {
+      int value;
+      if (!iproj_policy::parse(getenv("GDEC_IPROJ_SOLUTION"), value) ||
+          (value != INT_MIN && getenv("GDEC_IPROJ_SGEMM"))) {
+        fprintf(stderr, "GDEC_IPROJ_SOLUTION requires auto or a signed solution ID; "
+                        "a pinned ID conflicts with GDEC_IPROJ_SGEMM\n");
+        exit(2);
+      }
+      return value;
+    }();
+    return solution;
+  }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"  // beta API
   void iproj_sgemm(const float* w, const float* x, float* y, int P) {
+    if (aligned_spec_active() && P > 8) {
+      for (int off=0; off<P; off+=8)
+        iproj_sgemm(w, x+(size_t)off*2560, y+(size_t)off*640, std::min(8,P-off));
+      return;
+    }
     const float one = 1.f, zero = 0.f;
     static const bool plain = getenv("GDEC_IPROJ_SGEMM") != nullptr;
+    const int pinned = iproj_solution_override();
     // decode-P (<=8) multi-row fp32 GEMV in place of rocblas_sgemm's
     // MT32x32x8 (20 blocks, ~110 us at P=4 vs ~36 us streaming the 6.5 MB
     // weight once). NOT bit-exact vs sgemm (lane-split reorder); ktest
@@ -2943,6 +4178,43 @@ struct GpuModel {
                            rocblas_operation_none, 640, P, 2560, &one, w, 2560,
                            x, 2560, &zero, y, 640);
     };
+    // Experimental measurement control, not a new default algorithm. Check
+    // the requested ID for each actual large shape, then use that exact ID.
+    // Never silently substitute a different kernel in a pinned comparison.
+    if (pinned != INT_MIN && P >= 1024) {
+      if (std::find(iproj_pinned_shapes.begin(), iproj_pinned_shapes.end(), P) ==
+          iproj_pinned_shapes.end()) {
+        const auto query_started = std::chrono::steady_clock::now();
+        rocblas_int count = 0;
+        auto query = [&](rocblas_int* solutions) {
+          return rocblas_gemm_ex_get_solutions(
+              rbh, rocblas_operation_transpose, rocblas_operation_none, 640, P,
+              2560, &one, w, rocblas_datatype_f32_r, 2560, x,
+              rocblas_datatype_f32_r, 2560, &zero, y, rocblas_datatype_f32_r,
+              640, y, rocblas_datatype_f32_r, 640, rocblas_datatype_f32_r,
+              rocblas_gemm_algo_solution_index, 0, solutions, &count);
+        };
+        if (query(nullptr) != rocblas_status_success || count <= 0) {
+          fprintf(stderr, "iproj: cannot enumerate pinned solution %d for P=%d\n", pinned, P);
+          exit(1);
+        }
+        std::vector<rocblas_int> solutions(count);
+        if (query(solutions.data()) != rocblas_status_success ||
+            count <= 0 || (size_t)count > solutions.size() ||
+            std::find(solutions.begin(), solutions.begin() + count, pinned) ==
+                solutions.begin() + count) {
+          fprintf(stderr, "iproj: pinned solution %d is unsupported for P=%d\n", pinned, P);
+          exit(1);
+        }
+        iproj_pinned_shapes.push_back(P);
+        fprintf(stderr, "[iproj-pinned] P=%d solution=%d listed=1 query_ms=%.3f\n",
+                P, pinned, std::chrono::duration<double, std::milli>(
+                  std::chrono::steady_clock::now() - query_started).count());
+      }
+      if (sol_run(pinned) == rocblas_status_success) return;
+      fprintf(stderr, "iproj: pinned solution %d launch failed for P=%d\n", pinned, P);
+      exit(1);
+    }
     if (!plain && P >= 1024) {
       if (iproj_sol == INT_MIN) {
         iproj_sol = INT_MAX;
@@ -2965,31 +4237,42 @@ struct GpuModel {
         CK(hipEventCreate(&e0));
         CK(hipEventCreate(&e1));
         auto time2 = [&](auto&& fn) {  // validate once, then time 2 runs
+          const float rejected = std::numeric_limits<float>::quiet_NaN();
           if (fn() != rocblas_status_success ||
               hipStreamSynchronize(g_str) != hipSuccess) {
             (void)hipGetLastError();
-            return 1e30f;
+            return rejected;
           }
-          float ms = 0;
-          CK(hipEventRecord(e0, g_str));
-          fn();
-          fn();
-          CK(hipEventRecord(e1, g_str));
-          CK(hipEventSynchronize(e1));
-          CK(hipEventElapsedTime(&ms, e0, e1));
-          return ms;
+          for (int attempt = 0; attempt < 3; ++attempt) {
+            float ms = 0;
+            CK(hipEventRecord(e0, g_str));
+            const auto first_status = fn(), second_status = fn();
+            CK(hipEventRecord(e1, g_str));
+            CK(hipEventSynchronize(e1));
+            if (first_status != rocblas_status_success || second_status != rocblas_status_success)
+              return rejected;
+            CK(hipEventElapsedTime(&ms, e0, e1));
+            if (iproj_policy::valid_duration(ms)) return ms;
+            fprintf(stderr, "[iproj-timing] rejected duration %.9g ms for P=%d (attempt %d/3)\n",
+                    ms, P, attempt + 1);
+          }
+          return rejected;
         };
         const float t_sgemm = time2(sgemm_run);
         float best = t_sgemm;
-        for (int i = 0; i < (int)n; i++) {
+        // Without a valid baseline duration no 5% speedup can be established.
+        // Preserve plain SGEMM rather than selecting from a bad comparison.
+        for (int i = 0; iproj_policy::valid_duration(t_sgemm) && i < (int)n; i++) {
           const float t = time2([&] { return sol_run(sols[i]); });
-          if (t < best * 0.95f) {
+          if (iproj_policy::valid_duration(t) && t < best * 0.95f) {
             best = t;
             iproj_sol = sols[i];
           }
         }
         CK(hipEventDestroy(e0));
         CK(hipEventDestroy(e1));
+        if (!iproj_policy::valid_duration(t_sgemm))
+          fprintf(stderr, "[iproj-timing] baseline timing unavailable for P=%d; retaining SGEMM\n", P);
         fprintf(stderr, "iproj: fp32 indexer projection P=%d sgemm %.2f ms, %s\n",
                 P, t_sgemm / 2,
                 iproj_sol == INT_MAX
@@ -3015,21 +4298,29 @@ struct GpuModel {
     char buf[128];
     const uint16_t* attn_bf = nullptr;  // gated o_proj input already in bf16
     if (!qsa_dense) {
+      PrefillProfileSpan profile_index_prep(prefill_profile_, PrefillGpuProfile::QsaIndexPrep);
+      KP_SUB("qsa:idx");
       // rope cos/sin table for the indexer kernels below (idempotent; the QSA
       // prep path re-ensures the same (base, P) later and hits the cache)
       ensure_rope_tab(g_cfg.rope_theta, 64);
       ensure_rope_cs(base, P);
       snprintf(buf, sizeof buf, "layers.%d.self_attn.indexer.index_qk_proj.weight", l);
-      if (index_f32) {
+      if (aligned_spec_active()) {
+        const WView w = wview(ckpt.at(buf));
+        for (int row=0; row<P; ++row)
+          gemv(w, d_xb+(size_t)row*2560, d_iproj+(size_t)row*640);
+      } else if (index_f32) {
         iproj_sgemm(d_iw + (size_t)qi * 640 * 2560, d_xb, d_iproj, P);
       } else {
         gemm(wview(ckpt.at(buf)), d_xb, d_iproj, P);
       }
       float* keys = d_ik + (size_t)qi * ik_layer_blocks * 128;
+      uint16_t* keys16 =
+          d_ikh ? d_ikh + (size_t)qi * ik_layer_blocks * 128 : nullptr;
       k_index_q<<<dim3(P, 4), 128, 0, g_str>>>(d_iproj, d_inorm + qi * 256, d_iq,
                                               P, g_cfg.norm_eps, g_cfg.rope_theta,
                                               nullptr, base, d_ropecs, nullptr,
-                                              vbptr());
+                                              vbptr(), d_iqh);
       // absolute 4-token blocks [base/4, (base+P)/4); a left-straddling block
       // (base%4 != 0) is completed with history rows from the raw ring
       int nb = (base + P) / 4, b0 = base / 4;
@@ -3038,20 +4329,60 @@ struct GpuModel {
                                                  keys, g_cfg.norm_eps,
                                                  g_cfg.rope_theta, base,
                                                  d_iraw + qi * 512, d_ropecs, kvpt(),
-                                                 vbptr());
+                                                 vbptr(), keys16);
       k_index_ring<<<min(P, 4), 128, 0, g_str>>>(d_iproj, d_iraw + qi * 512, P, base,
                                                  vbptr());
       if (spec_snap)
         k_iproj_snap<<<P, 128, 0, g_str>>>(
             d_iproj, d_iproj_snap + (size_t)qi * 9 * 128, P);
-      // Paged: the score sgemm / tiled kernel read keys [0, nb) contiguously;
-      // gather them into d_ikg first (same values, same sgemm shape -> the
-      // scores and selections stay bit-identical to the unpaged layout).
+      profile_index_prep.stop();
+      if (aligned_spec_active() && !env_zero("GDEC_SPEC_INDEX_SERIAL")) {
+        // Use the same reduction and selection dispatch as serial decode.
+        // Its score stride is the full index_blocks, not this batch's nb.
+        if (spec_qsa_batch) {
+          // Full-stride score planes are already row-sized in both workspaces.
+          // Chunking also bounds their use if an aligned replay grows beyond 65.
+          for (int off = 0; off < P; off += qsa_split_rows) {
+            const int rows = std::min(qsa_split_rows, P - off);
+            k_index_scores<true><<<dim3((index_blocks + 3) / 4, rows), 128, 0, g_str>>>(
+                d_iq + (size_t)off * 512, keys, d_iscores, index_blocks,
+                d_posarr + base + off, kvpt());
+            index_select_serial_rows(d_iscores, index_blocks,
+                                     d_iselected + (size_t)off * 512,
+                                     base + off, rows);
+          }
+        } else {
+        for (int row = 0; row < P; ++row) {
+          if (base + row < 2051) continue;
+          const int* pabs = d_posarr + base + row;
+          k_index_scores<<<(index_blocks + 3) / 4, 128, 0, g_str>>>(
+              d_iq + (size_t)row * 512, keys, d_iscores, index_blocks,
+              pabs, kvpt());
+          index_select(d_iscores, index_blocks,
+                       d_iselected + (size_t)row * 512, 0, 1, pabs);
+        }
+        }
+      } else {
+      // Only ordinary large prefill's fused score64 may bypass the history
+      // gather. Decode, aligned speculative rows, tiled and old selectors keep
+      // their original paths. Keep d_ikg allocated for contiguous fallbacks.
+      const bool score64_paged = index_score_paged && kv_paged &&
+          index_fused2 && index_score64 && !aligned_spec_active() && P >= 1024 &&
+          getenv("GDEC_INDEX_OLDSEL") == nullptr;
       const float* skeys = keys;
-      if (kv_paged && nb > 0 && std::max(2051, base) < base + P) {
+      const uint16_t* skeys16 = keys16;
+      bool ik_gathered = false;
+      if (kv_paged && nb > 0 && std::max(2051, base) < base + P && (!score64_paged || index_f16())) {
+        PrefillProfileSpan profile_gather(prefill_profile_, PrefillGpuProfile::QsaGather);
         k_ik_gather<<<nb, 128, 0, g_str>>>(keys, d_ptab, d_ikg, nb);
         skeys = d_ikg;
+        ik_gathered = true;
+        if (keys16) {
+          k_ik_gather16<<<nb, 128, 0, g_str>>>(keys16, d_ptab, d_ikgh, nb);
+          skeys16 = d_ikgh;
+        }
       }
+      PrefillProfileSpan profile_rank(prefill_profile_, PrefillGpuProfile::QsaScoreSelect);
       const float one = 1.f, zero = 0.f;
       // NOTE: nb (m/ldc) is the absolute pooled-block count, matching the
       // shape a from-scratch prefill of the same total length would use —
@@ -3068,13 +4399,34 @@ struct GpuModel {
                                : min(first + INDEX_BATCH, base + P);
         int count = nxt - first;
         if (index_fused2 && count >= 16 && getenv("GDEC_INDEX_OLDSEL") == nullptr) {
-          if (index_score64)
-            k_index_scores_t64<<<index_t64_grid(nb, count), 256, 0, g_str>>>(
-                d_iq + (size_t)(first - base) * 512, skeys, d_iscores, nb, count, first);
-          else
+          int* const selrow = d_iselected + (size_t)(first - base) * 512;
+          if (index_f16()) {
+            // C1: f16 WMMA 打分 + f16 score（复用 d_iscores 内存）+ f16 select
+            uint16_t* const sc16 = (uint16_t*)d_iscores;
+            k_index_scores_wmma16<false>
+                <<<index_wmma16_grid(nb, count), 256, 0, g_str>>>(
+                    d_iqh + (size_t)(first - base) * 512, skeys16, sc16, nb,
+                    count, first);
+            if ((first + count) / 4 <= 8192)
+              k_index_select_rs<true, __half><<<count, 256, 0, g_str>>>(
+                  (const __half*)sc16, nb, selrow, first);
+            else
+              k_index_select_2p<__half><<<count, 256, 0, g_str>>>(
+                  (const __half*)sc16, nb, selrow, first);
+            first = nxt;
+            continue;
+          }
+          if (index_score64) {
+            if (score64_paged)
+              k_index_scores_t64<true><<<index_t64_grid(nb, count), 256, 0, g_str>>>(
+                  d_iq + (size_t)(first - base) * 512, keys, d_iscores,
+                  nb, count, first, d_ptab);
+            else
+              k_index_scores_t64<<<index_t64_grid(nb, count), 256, 0, g_str>>>(
+                  d_iq + (size_t)(first - base) * 512, skeys, d_iscores, nb, count, first);
+          } else
             k_index_scores_tiled<<<dim3((nb + 31) / 32, (count + 15) / 16), 256, 0, g_str>>>(
                 d_iq + (size_t)(first - base) * 512, skeys, d_iscores, nb, count, first);
-          int* const selrow = d_iselected + (size_t)(first - base) * 512;  // batch-local
           if ((first + count) / 4 <= 8192)
             k_index_select_rs<true><<<count, 256, 0, g_str>>>(
                 d_iscores, nb, selrow, first);
@@ -3089,6 +4441,15 @@ struct GpuModel {
           first = nxt;
           continue;
         }
+        // A ragged score window (<16 queries) retains the original rocBLAS
+        // shape. Materialize its contiguous input lazily, once per layer.
+        if (score64_paged && !ik_gathered) {
+          // Nested inside QsaScoreSelect: do not add both inclusive timers.
+          PrefillProfileSpan profile_gather(prefill_profile_, PrefillGpuProfile::QsaGather);
+          k_ik_gather<<<nb, 128, 0, g_str>>>(keys, d_ptab, d_ikg, nb);
+          skeys = d_ikg;
+          ik_gathered = true;
+        }
         auto status = rocblas_sgemm(rbh, rocblas_operation_transpose, rocblas_operation_none,
                                     nb, count * 4, 128, &one, skeys, 128,
                                     d_iq + (size_t)(first - base) * 512, 128, &zero,
@@ -3101,13 +4462,17 @@ struct GpuModel {
                      count);
         first = nxt;
       }
+      }
+      KP_SUB_END();
     }
+    KP_SUB("qsa:proj");
     snprintf(buf, sizeof buf, "layers.%d.self_attn.q_proj.weight", l);
     gemm(wview(ckpt.at(buf)), d_xb, d_qgb, P);
     snprintf(buf, sizeof buf, "layers.%d.self_attn.k_proj.weight", l);
     gemm(wview(ckpt.at(buf)), d_xb, d_kbb, P);
     snprintf(buf, sizeof buf, "layers.%d.self_attn.v_proj.weight", l);
     gemm(wview(ckpt.at(buf)), d_xb, d_vbb, P);
+    KP_SUB_END();
     snprintf(buf, sizeof buf, "layers.%d.self_attn.q_norm.weight", l);
     float* qnw = ensure_norm256(buf);
     snprintf(buf, sizeof buf, "layers.%d.self_attn.k_norm.weight", l);
@@ -3124,7 +4489,8 @@ struct GpuModel {
       // into k_sigmoid_gate_bf16_v4, which reads the gate half of d_qgb
       // directly (qsplit skips its gs copy). GDEC_QSA_GATE_BF16=0 disables.
       static const bool gate_bf16_on = !env_zero("GDEC_QSA_GATE_BF16");
-      const bool gate_bf16 = gate_bf16_on && P > 8;
+      const bool gate_bf16 = gate_bf16_on && P > 8 && !aligned_spec_active();
+      KP_SUB("qsa:prep");
       k_qsa_qsplit<true><<<dim3(24, P), 256, 0, g_str>>>(
           d_qgb, qnw, d_qsb, gate_bf16 ? nullptr : d_gsb, 256, g_cfg.norm_eps, base,
           d_ropecs);
@@ -3139,7 +4505,10 @@ struct GpuModel {
         // copy (unpaged) or one copy per physically contiguous page run
         kv_rows_store(kc, d_kbb, base, P);
         kv_rows_store(vc, d_vbb, base, P);
+        KP_SUB_END();
+        KP_SUB("qsa:flash");
         qsa_flash_b(kc, vc, P, dense_P, base, nullptr, kvpt());
+        KP_SUB_END();
       } else {
         uint16_t* kc = d_kcb + qsa_off;
         uint16_t* vc = d_vcb + qsa_off;
@@ -3179,6 +4548,22 @@ struct GpuModel {
                                               512 + 255) /
                                                  256),
                                  256, 0, g_str>>>(d_vbb, vct, 512, P, 512, base);
+        } else if (vct && !aligned_spec_active() && [] {
+                     const char* v = getenv("GDEC_QSA_KV_FUSED");
+                     return v && !strcmp(v, "1");
+                   }()) {
+          // Keep the FP32 K scratch, norm tree, RoPE and BF16 RNE unchanged.
+          // The V kernel preserves leading slots and zeros the trailing block.
+          static const bool noted = [] {
+            fprintf(stderr, "[qsa] experimental paged KV preparation fusion active\n");
+            return true;
+          }();
+          (void)noted;
+          k_qsa_kprep<true, true><<<dim3(2, P), 256, 0, g_str>>>(
+              d_kbb, knw, d_kbb, kc, g_cfg.norm_eps, base, d_ropecs, kvpt());
+          const unsigned work = (unsigned)((base + P + 3) / 4 - base / 4) * 512;
+          k_f32_to_bf16_v4_dual<<<(work + 255) / 256, 256, 0, g_str>>>(
+              d_vbb, vct, 512, P, 512, base, vc, kvpt());
         } else {
           // A1c paged: kprep writes the fp32 K rows only (kprep<true> stores
           // f2bf of exactly those values, so converting afterwards is the same
@@ -3211,9 +4596,13 @@ struct GpuModel {
                              g_str>>>(vct, kvpt(), r0, r1,
                                       tv ? (uint16_t)strtoul(tv, nullptr, 16) : 0);
         }
+        KP_SUB_END();
+        KP_SUB("qsa:flash");
         qsa_flash_b(kc, vc, P, dense_P, base, vct, kvpt());
+        KP_SUB_END();
         if (base > 0 && getenv("GDEC_ATTN_HASH")) dbg_attn_hash(qi, base, P, kc, vc, vct);
       }
+      KP_SUB("qsa:gate");
       if (gate_bf16) {  // see qsplit above
         const uint64_t n4 = (uint64_t)P * 6144 / 4;
         k_sigmoid_gate_bf16_v4<<<(unsigned)((n4 + 255) / 256), 256, 0, g_str>>>(
@@ -3223,6 +4612,7 @@ struct GpuModel {
         k_sigmoid_gate<<<(P * 6144 + 255) / 256, 256, 0, g_str>>>(d_attnb, d_gsb,
                                                                   d_attnb, P * 6144);
       }
+      KP_SUB_END();
     } else {
       for (int t = 0; t < P; t++) {
         const int* pabs = d_posarr + base + t;  // absolute position
@@ -3258,20 +4648,36 @@ struct GpuModel {
         k_sigmoid_gate<<<(6144 + 255) / 256, 256, 0, g_str>>>(att, gs, att, 6144);
       }
     }
+    KP_SUB("qsa:oproj");
     snprintf(buf, sizeof buf, "layers.%d.self_attn.o_proj.weight", l);
     gemm(wview(ckpt.at(buf)), d_attnb, d_yb, P, 0, attn_bf);
+    KP_SUB_END();
   }
 
+  void router_topk(const float* logits, int* ids, float* weights, int P, int k) {
+    static const bool wave32 = !env_zero("GDEC_ROUTER_W32");
+    if (wave32 && g_cfg.experts == 512 && k == 10)
+      k_router_topk_w32<10><<<(P + 7) / 8, P == 1 ? 32 : 256, 0, g_str>>>(
+          logits, ids, weights, P);
+    else
+      k_router_topk<<<P, 512, 0, g_str>>>(logits, ids, weights, g_cfg.experts, k);
+  }
   // MoE: router batched; expert GEMVs grouped over P*k slots (naive: full
   // weight traffic per token — correct but slow; optimized in a later phase).
-  void moe_b(int l, int P) {
+  // Returns true when the HC write-back of the moe output was fused into the
+  // reduce (B2-1; only on the LUT sg_fuse paths with try_hcw set): R is
+  // updated, acc/d_yb are not written and the caller skips gr_write_b.
+  bool moe_b(int l, int P, bool try_hcw = false) {
+    PrefillProfileSpan profile_moe(prefill_profile_, PrefillGpuProfile::Moe);
     char buf[128];
     const bool direct_output = pp_moe_out && P > 8;
     float* const acc = direct_output ? d_yb : d_moeaccb;
+    PrefillProfileSpan profile_router(prefill_profile_, PrefillGpuProfile::RouterTopk);
     snprintf(buf, sizeof buf, "layers.%d.mlp.gate.weight", l);
     gemm(wview(ckpt.at(buf)), d_xb, d_routerb, P);
     int k = g_cfg.topk;
-    k_router_topk<<<P, 512, 0, g_str>>>(d_routerb, d_topidsb, d_topwb, g_cfg.experts, k);
+    router_topk(d_routerb, d_topidsb, d_topwb, P, k);
+    profile_router.stop();
     // GDEC_MOE_UNION_LOG=1: distinct experts across the P rows (P<=8, i.e.
     // verify); decides whether naive-MoE expert dedup is worth it.
     static const bool moe_union_log = getenv("GDEC_MOE_UNION_LOG") != nullptr;
@@ -3321,32 +4727,41 @@ struct GpuModel {
     if (gg_on()) {
       moe_gguf(g_ggx.at(l), d_xb, d_topidsb, d_topwb, acc, P);
       moe_b_shared(l, P, acc, direct_output);
-      return;
+      return false;
     }
     snprintf(buf, sizeof buf, "layers.%d.mlp.experts.gate_up_proj.weight", l);
     WView gu = wview(ckpt.at(buf));
     snprintf(buf, sizeof buf, "layers.%d.mlp.experts.down_proj.weight", l);
     WView dn = wview(ckpt.at(buf));
-    if (gu.dtype == 23) {  // hgn v2 i4r: own paths (q4cp fast paths do not apply)
-      moe_b_v2(l, gu, dn, acc, P, direct_output);
-      return;
+    if (gu.dtype == 23 && v2_upstream_experts(P)) {  // hgn v2 i4r: own paths (q4cp fast paths do not apply)
+      return moe_b_v2(l, gu, dn, acc, P, direct_output, try_hcw ? d_w4b : nullptr,
+                      try_hcw ? (uint16_t*)d_Rb : nullptr);
     }
     // Shared expert first (its scratch d_guvb/d_hidb/d_xbf16b is dead before
     // the routed experts reuse it), so its add folds into the routed reduce.
     // GDEC_MOE_SG_FUSE=0: old order + k_axpy_sg.
+    if(gu.dtype==23 || dn.dtype==23) {
+      moe_v2(gu,dn,d_xb,d_topidsb,d_topwb,acc,P);
+      moe_b_shared(l,P,acc,direct_output);
+      return false;
+    }
     static const bool sg_fuse = !env_zero("GDEC_MOE_SG_FUSE");
     if (!moe_naive && P > moe_naive_max && sg_fuse && moe_q4w_ok(gu, dn, P)) {
+      KP("moe:shared");
       moe_b_shared_ey(l, P);
-      moe_q4w_run(gu, dn, d_xb, d_topidsb, d_topwb, acc, P, d_eyb, d_sgb);
+      moe_q4w_run(gu, dn, d_xb, d_topidsb, d_topwb, acc, P, d_eyb, d_sgb,
+                  try_hcw ? d_w4b : nullptr, try_hcw ? (uint16_t*)d_Rb : nullptr);
+      if (try_hcw) return true;
       if (!direct_output)
         CK(hipMemcpyAsync(d_yb, acc, (size_t)P * g_cfg.d * 4, hipMemcpyDeviceToDevice,
                           g_str));
-      return;
+      return false;
     }
     if (!moe_naive && P > moe_naive_max &&
         moe_q4w_run(gu, dn, d_xb, d_topidsb, d_topwb, acc, P)) {
+      KP("moe:shared");
       moe_b_shared(l, P, acc, direct_output);
-      return;
+      return false;
     }
     // fused kernels require exact tiling (guards would spill accumulators)
     bool fused_ok = g_cfg.moe_mid % MOE_CT == 0 && g_cfg.d % MOE_CT == 0 &&
@@ -3569,7 +4984,7 @@ struct GpuModel {
         }
         if (moe_lt_cmp && l == 0) {
           // Reference: fused packed up on identical inputs -> d_hidb2.
-          k_moe_tiles<<<1, 512, 0, g_str>>>(d_eoff, d_moetiles, d_moentiles, E);
+          k_moe_tiles<<<1, 512, 0, g_str>>>(d_eoff, d_moetiles, d_moentiles, E, 64);
           k_moe_w4_up<true, true><<<dim3(g_cfg.moe_mid / MOE_CT, tasks), 256, 0,
                                        g_str>>>(
               gu.data + 64, gu.data + 64 + gu.rows * gu.cols / 2,
@@ -3649,7 +5064,7 @@ struct GpuModel {
           k_moe_reduce_pw<10><<<dim3((dd + 255) / 256, P), 256, 0, g_str>>>(
               d_guvb, d_pairids, d_pweight, acc, P, dd);
       } else if (tiled) {
-        k_moe_tiles<<<1, 512, 0, g_str>>>(d_eoff, d_moetiles, d_moentiles, E);
+        k_moe_tiles<<<1, 512, 0, g_str>>>(d_eoff, d_moetiles, d_moentiles, E, 64);
         if (packed) {
           if (!(xf16_src == d_xb && xf16_xs == g_cfg.d && xf16_K == g_cfg.d && xf16_P == P)) {
             k_f32_to_bf16_v4<<<((size_t)P * g_cfg.d / 4 + 255) / 256, 256, 0, g_str>>>(
@@ -3798,31 +5213,35 @@ struct GpuModel {
       }
     }
     moe_b_shared(l, P, acc, direct_output);
+    return false;
   }
 
   // hgn v2 i4r MoE of trunk layer l for P rows of d_xb (topk in d_topidsb /
   // d_topwb): routed + shared expert -> acc f32 [P][d] (then d_yb unless
   // direct_output). Same dataflow as moe_v2_1; small P (verify) runs the
   // grouped GEMVs, larger P the kI4R LUT WMMA kernels on the moe_q4w_run
-  // workspaces (raw gate|up F16 in d_guvb, dead once k_i4r_mid has written the
-  // F16 down input to d_hidb; d_guvb then takes the down pairs). LUT path: the
+  // workspaces (moe_lut_up_mid writes the F16 down input straight to d_hidb;
+  // d_guvb takes the down pairs). LUT path: the
   // shared expert runs first (its d_guvb / d_hidb scratch is dead by then) and
   // k_v2_reduce_rot folds reduce + rot_out + shared add into one pass
   // (GDEC_MOE_SG_FUSE=0: shared expert afterwards via k_axpy_sg).
-  void moe_b_v2(int l, const WView& gu, const WView& dn, float* acc, int P, bool direct_output) {
+  // w4hc/Rhc: fuse the HC write-back into k_v2_reduce_rot_hc (B2-1) and
+  // return true; only on the LUT sg_fuse path.
+  bool moe_b_v2(int l, const WView& gu, const WView& dn, float* acc, int P,
+                bool direct_output, const float* w4hc = nullptr, uint16_t* Rhc = nullptr) {
     const int k = g_cfg.topk, E = g_cfg.experts, d = g_cfg.d, mid = g_cfg.moe_mid;
     if (gu.cols != (uint64_t)d || gu.rows != (uint64_t)E * 2 * mid || dn.dtype != 23 ||
         dn.cols != (uint64_t)mid || dn.rows != (uint64_t)E * d || mid % 128 || d % 128 ||
         2 * mid > 2048)
       throw std::runtime_error("moe_b_v2: unexpected i4r expert shapes");
     const unsigned mid_threads = 2 * mid / 128 * 32;
-    const moelut::LutW pgu = lut_i4r_view(gu.data, gu.rows, gu.cols, g_i4r_cb, 2 * mid, mid);
-    const moelut::LutW pdn = lut_i4r_view(dn.data, dn.rows, dn.cols, g_i4r_cb, d, 0);
+    const upstream_moe::moelut::LutW pgu = upstream_moe::lut_i4r_view(gu.data, gu.rows, gu.cols, g_i4r_cb, 2 * mid, mid);
+    const upstream_moe::moelut::LutW pdn = upstream_moe::lut_i4r_view(dn.data, dn.rows, dn.cols, g_i4r_cb, d, 0);
     const bool lut = moe_q4w && !moe_naive && P > moe_naive_max && k == 10 && moe_deterministic &&
                      !moe_host_route && !moe_ordered && !moe_untiled && P <= maxbatch_cap &&
                      mid % 64 == 0 &&
-                     moelut::lut_ok(moelut::kI4R, pgu, true, d) &&
-                     moelut::lut_ok(moelut::kI4R, pdn, false, mid);
+                     upstream_moe::moelut::lut_ok(upstream_moe::moelut::kI4R, pgu, true, d) &&
+                     upstream_moe::moelut::lut_ok(upstream_moe::moelut::kI4R, pdn, false, mid);
     if (lut) {
       static bool logged = false;
       if (!logged) {
@@ -3830,30 +5249,73 @@ struct GpuModel {
         fprintf(stderr, "moe prefill: hgn v2 i4r LUT WMMA\n");
       }
       static const bool sg_fuse = !env_zero("GDEC_MOE_SG_FUSE");
+      KP("moe:shared");
       if (sg_fuse) moe_b_shared_ey(l, P);
+      KP("moe:route");
       moe_routing.run(d_topidsb, d_topwb, d_tokidx, d_pweight, d_eoff, d_pairids, P, k, E);
-      k_moe_tiles<<<1, 512, 0, g_str>>>(d_eoff, d_moetiles, d_moentiles, E);
-      const int max_tiles = (P * k + 63) / 64 + E;
+      // §11.5 多 tile 共享解码（mt）：tile 按 128 slot 合并（同专家两个 64-slot
+      // tile 一个 CTA 解码一遍），逐 bit 不变；默认开，GDEC_MOE_MT=0 回退。
+      // microbench：P=2048 亏 5%、4096 +1.8%、8192 +7.5%、16384 +5.5%——按平均
+      // 每专家 slot 数 >= 80 设门槛，小 P（tail chunk / 短 prompt）走原路径。
+      static const bool moe_mt_env = !env_zero("GDEC_MOE_MT");
+      const bool mt = moe_mt_env && (int64_t)P * k >= 80 * E;
+      k_moe_tiles<<<1, 512, 0, g_str>>>(d_eoff, d_moetiles, d_moentiles, E, mt ? 128 : 64);
+      const int max_tiles = mt ? (P * k + 127) / 128 + E : (P * k + 63) / 64 + E;
       __half* x16 = (__half*)d_xbf16b;
       __half* hid = (__half*)d_hidb;
-      __half* guv16 = (__half*)d_guvb;
+      KP("moe:rot_in");
       v2_rot(d_xb, d, x16, d, gu.suh, nullptr, d, P, true);
-      moe_lut_up_raw(pgu, x16, d_tokidx, d_moetiles, d_moentiles, max_tiles, guv16, mid, d,
-                     g_str);
-      k_i4r_mid<__half, true><<<P * k, mid_threads, 0, g_str>>>(guv16, 2 * mid, hid, mid,
-                                                                gu.svh, dn.suh, mid);
-      moe_lut_down(moelut::kI4R, pdn, hid, d_moetiles, d_moentiles, max_tiles, d_guvb, d, mid,
-                   g_str);
+      KP("moe:up");
+      // up + mid fused (方向 3): hid = fwht(silu(g)*u*suh) 直接落盘，
+      // 省掉 guv16 的写读往返和 k_i4r_mid 那次 launch，数学逐位一致。
+      if (mt)
+        upstream_moe::moe_lut_up_mid_mt(pgu, x16, d_tokidx, d_moetiles, d_moentiles, max_tiles, hid, gu.svh,
+                          dn.suh, mid, d, g_str);
+      else
+        upstream_moe::moe_lut_up_mid(pgu, x16, d_tokidx, d_moetiles, d_moentiles, max_tiles, hid, gu.svh, dn.suh,
+                       mid, d, g_str);
+      KP("moe:mid");
+      KP("moe:down");
+      // f16 pairs（down 写/reduce 读，v2-only，省一半 pairs 往返流量）。
+      // 实测（Windows, 2026-10-02）：reduce −148 ms/16K，down 几乎不变，整体
+      // +1.2~1.5%。终判（10-03，Linux BF16 基准 data/kld/bf16_c512.kld 64×512）：
+      // mean_kld 0.106993(关) → 0.107705(开)，门槛 0.10699+0.002=0.10899 过线，
+      // 默认开；GDEC_V2_PAIRS_F16=0 回退 fp32 pairs。
+      static const bool pairs_f16 = !env_zero("GDEC_V2_PAIRS_F16");
+      if (mt)
+        upstream_moe::moe_lut_down_mt(pdn, hid, d_moetiles, d_moentiles, max_tiles, d_guvb, d, mid, g_str,
+                        pairs_f16);
+      else
+        upstream_moe::moe_lut_down(upstream_moe::moelut::kI4R, pdn, hid, d_moetiles, d_moentiles, max_tiles, d_guvb, d, mid,
+                     g_str, pairs_f16);
+      KP("moe:reduce");
       const unsigned waves = (unsigned)P * (d / 128);
-      k_v2_reduce_rot<10><<<(waves + 7) / 8, 256, 0, g_str>>>(
-          d_guvb, d_pairids, d_pweight, dn.svh, sg_fuse ? d_eyb : nullptr, d_sgb, acc, P, d);
+      if (sg_fuse && Rhc) {
+        if (pairs_f16)
+          k_v2_reduce_rot_hc<10, __half><<<(waves + 7) / 8, 256, 0, g_str>>>(
+              (const __half*)d_guvb, d_pairids, d_pweight, dn.svh, d_eyb, d_sgb, w4hc,
+              Rhc, P, d);
+        else
+          k_v2_reduce_rot_hc<10><<<(waves + 7) / 8, 256, 0, g_str>>>(
+              d_guvb, d_pairids, d_pweight, dn.svh, d_eyb, d_sgb, w4hc, Rhc, P, d);
+        KP("moe:tail");
+        return true;
+      }
+      if (pairs_f16)
+        k_v2_reduce_rot<10, __half><<<(waves + 7) / 8, 256, 0, g_str>>>(
+            (const __half*)d_guvb, d_pairids, d_pweight, dn.svh, sg_fuse ? d_eyb : nullptr,
+            d_sgb, acc, P, d);
+      else
+        k_v2_reduce_rot<10><<<(waves + 7) / 8, 256, 0, g_str>>>(
+            d_guvb, d_pairids, d_pweight, dn.svh, sg_fuse ? d_eyb : nullptr, d_sgb, acc, P, d);
+      KP("moe:tail");
       if (sg_fuse) {
         if (!direct_output)
           CK(hipMemcpyAsync(d_yb, acc, (size_t)P * d * 4, hipMemcpyDeviceToDevice, g_str));
       } else {
         moe_b_shared(l, P, acc, direct_output);
       }
-      return;
+      return false;
     } else {
       const XCodes cg = xcodes(gu), cd = xcodes(dn);
       const bool direct_down = moe_down_topk && k == 10;
@@ -3880,6 +5342,7 @@ struct GpuModel {
     }
     v2_rot(acc, d, acc, d, nullptr, dn.svh, d, P);
     moe_b_shared(l, P, acc, direct_output);
+    return false;
   }
 
   // Shared expert of trunk layer l added into acc (routed sum), then acc -> d_yb.
@@ -3893,6 +5356,7 @@ struct GpuModel {
   }
   // Shared expert output d_eyb [P][d] and gate logit d_sgb [P].
   void moe_b_shared_ey(int l, int P) {
+    PrefillProfileSpan profile_shared(prefill_profile_, PrefillGpuProfile::SharedExpert);
     char buf[128];
     // shared expert (gate/up scratch in d_guvb head, silu out in d_hidb head)
     snprintf(buf, sizeof buf, "layers.%d.mlp.shared_expert.gate_proj.weight", l);
@@ -3949,11 +5413,56 @@ struct GpuModel {
     k_ple_ring_wr<<<9, 256, 0, g_str>>>(d_Unb, d_ring, P, 10240, base, vbptr());
   }
 
+  // Offline numerical diagnosis only. Fixed, evenly-spaced rows; no policy
+  // decision depends on these observations. Disabled in normal execution.
+  int numerical_trace_chunk_ = -1;
+  void numerical_trace(const char* stage, int l, int base, const void* device,
+                       int rows, int cols, int dtype = 0) {
+    static const char* dir = getenv("GDEC_NUMERICAL_TRACE_DIR");
+    static const int trace_chunk = getenv("GDEC_NUMERICAL_TRACE_CHUNK") ? atoi(getenv("GDEC_NUMERICAL_TRACE_CHUNK")) : 0;
+    if (!dir || !*dir || numerical_trace_chunk_ != trace_chunk || !device) return;
+    const int nr = std::min(16, rows);
+    std::vector<uint32_t> indices(nr);
+    std::vector<float> values((size_t)nr * cols);
+    std::vector<uint16_t> halfs(dtype == 1 ? values.size() : 0);
+    std::vector<int> ints(dtype == 2 ? values.size() : 0);
+    for (int j=0; j<nr; ++j) {
+      indices[j] = nr == 1 ? 0 : j * (rows - 1) / (nr - 1);
+      const size_t row = indices[j];
+      if (dtype == 1)
+        CK(hipMemcpyAsync(halfs.data()+(size_t)j*cols,
+             (const uint16_t*)device+row*cols, cols*2, hipMemcpyDeviceToHost, g_str));
+      else if (dtype == 2)
+        CK(hipMemcpyAsync(ints.data()+(size_t)j*cols,
+             (const int*)device+row*cols, cols*4, hipMemcpyDeviceToHost, g_str));
+      else
+        CK(hipMemcpyAsync(values.data()+(size_t)j*cols,
+             (const float*)device+row*cols, cols*4, hipMemcpyDeviceToHost, g_str));
+    }
+    CK(hipStreamSynchronize(g_str));
+    for (size_t j=0; j<values.size(); ++j) {
+      if (dtype == 1) { uint32_t bits=uint32_t(halfs[j])<<16; memcpy(&values[j],&bits,4); }
+      else if (dtype == 2) values[j]=(float)ints[j];
+    }
+    char name[1024];
+    snprintf(name,sizeof name,"%s/b%d-l%02d-%s.bin",dir,base,l,stage);
+    FILE* file=fopen(name,"wb");
+    if (!file) throw std::runtime_error("cannot open numerical trace output");
+    uint32_t header[4]={(uint32_t)rows,(uint32_t)cols,(uint32_t)nr,(uint32_t)dtype};
+    bool ok=fwrite(header,4,4,file)==4 && fwrite(indices.data(),4,nr,file)==(size_t)nr &&
+            fwrite(values.data(),4,values.size(),file)==values.size();
+    ok=fclose(file)==0 && ok;
+    if (!ok) throw std::runtime_error("cannot write numerical trace output");
+  }
+
   void enq_layer_b(int l, int P, bool fuse_prev_mlp = false,
                    bool flush_mlp = true, int base = 0) {
+    if (l == 0) ++numerical_trace_chunk_;
     char attn_prefix[128], mlp_prefix[128];
     snprintf(attn_prefix, sizeof attn_prefix,
              "layers.%d.attn_hyper_connection", l);
+    { PrefillProfileSpan profile_gr(prefill_profile_, PrefillGpuProfile::Gr);
+    KP("hc");
     if (fuse_prev_mlp) {
       snprintf(mlp_prefix, sizeof mlp_prefix,
                "layers.%d.mlp_hyper_connection", l - 1);
@@ -3961,28 +5470,65 @@ struct GpuModel {
     } else {
       gr_read_b(attn_prefix, P);
     }
+    }
+    numerical_trace("attn-in",l,base,d_xb,P,g_cfg.d);
+    { PrefillProfileSpan profile_attention(prefill_profile_,
+          is_qsa(l) ? PrefillGpuProfile::Qsa : PrefillGpuProfile::Gdn);
+    KP(is_qsa(l) ? "qsa" : "gdn");
     if (is_qsa(l))
       qsa_b(l, l / 4, P, base);
     else
       gdn_b(l, l - (l + 1) / 4, P);
+    }
+    numerical_trace("attn-out",l,base,d_yb,P,g_cfg.d);
     if (dbg) {
       h_rms("gpu", l, "attn-x", d_xb + (size_t)(P - 1) * 2560, 2560);
       h_rms("gpu", l, "attn-y", d_yb + (size_t)(P - 1) * 2560, 2560);
     }
+    { PrefillProfileSpan profile_gr(prefill_profile_, PrefillGpuProfile::Gr);
     snprintf(mlp_prefix, sizeof mlp_prefix,
              "layers.%d.mlp_hyper_connection", l);
+    KP("hc2");
     if (gr_scatter_norm)
       gr_write_read_b(attn_prefix, mlp_prefix, P);
     else {
       gr_write_b(attn_prefix, P);
       gr_read_b(mlp_prefix, P);
     }
-    moe_b(l, P);
+    }
+    numerical_trace("moe-in",l,base,d_xb,P,g_cfg.d);
+    KP("moe");
+    // B2-1 (GDEC_HC_FUSE_WRITE, 默认关 — KPROF 实测回退，见 HANDOFF-PREFILL-ALL
+    // §4 B2-1 状态段): fold the mlp site's HC write-back into the moe reduce
+    // (saves the d_yb f32 write + re-read; R bit-identical). Requires the
+    // gr_bf16 write path; the deferred (flush_mlp=false) consumer additionally
+    // needs the inj-fused scatter's Write=false mode. moe_b fuses only on the
+    // LUT sg_fuse paths and reports back; otherwise the precomputed d_w4b is
+    // recomputed bit-identically by the normal write path.
+    static const bool hcw_env =
+        getenv("GDEC_HC_FUSE_WRITE") != nullptr && !env_zero("GDEC_HC_FUSE_WRITE");
+    const bool can_hcw = hcw_env && !dbg && batch_bf16() &&
+                         (flush_mlp || (gr_scatter_norm && inj_fuse_on()));
+    bool hcw = false;
+    if (can_hcw) {
+      gr_write_prep_b(mlp_prefix, P);
+      hcw = moe_b(l, P, true);
+    } else {
+      moe_b(l, P);
+    }
+    if (!hcw) numerical_trace("moe-out",l,base,d_yb,P,g_cfg.d);
+    numerical_trace("router",l,base,d_topidsb,P,16,2);
     if (dbg) {
       h_rms("gpu", l, "mlp-x", d_xb + (size_t)(P - 1) * 2560, 2560);
       h_rms("gpu", l, "mlp-y", d_yb + (size_t)(P - 1) * 2560, 2560);
     }
-    if (flush_mlp) gr_write_b(mlp_prefix, P);
+    KP("hc3");
+    if (flush_mlp) {
+      PrefillProfileSpan profile_gr(prefill_profile_, PrefillGpuProfile::Gr);
+      if (!hcw) gr_write_b(mlp_prefix, P);
+    } else if (hcw) {
+      hcw_site_ = mlp_prefix;
+    }
     if (!dbg && isatty(2)) {  // per-layer \r is terminal-only; logs use prefill-live
       fprintf(stderr, "\rprefill L%02d/%d", l + 1, g_cfg.layers);
       fflush(stderr);
@@ -4002,19 +5548,33 @@ struct GpuModel {
   // estimated token count. hipEventQuery is non-blocking (hipErrorNotReady
   // is the expected answer for in-flight layers), so this never serializes
   // the pipeline the way the GDEC_PHASE sync profiling does.
-  void prog_print(int P) {
+  bool prog_ready(int layer) {
+    const auto rc = hipEventQuery(prog_ev[layer]);
+    if (rc == hipErrorNotReady) return false;
+    if (rc != hipSuccess) {
+      fprintf(stderr, "prefill HIP query error %d req=%lld slot=%d layer=%d\n",
+              (int)rc, (long long)prog_req, bound_, layer);
+      CK(rc);
+    }
+    return true;
+  }
+  void prog_print(int P, int last_recorded_layer, prefill_watch::Watch::Scope* observer = nullptr) {
     auto now = std::chrono::steady_clock::now();
     double iv = std::chrono::duration<double>(now - prog_last).count();
     if (iv < 1.0) return;
     int done = -1;
-    for (int k = g_cfg.layers - 1; k >= 0; --k)
-      if (prog_ev[k] && hipEventQuery(prog_ev[k]) == hipSuccess) {
+    // Layers are recorded in order. Higher event slots still belong to an
+    // earlier chunk (possibly another request) until this chunk records them.
+    for (int k = last_recorded_layer; k >= 0; --k)
+      if (prog_ev[k] && prog_ready(k)) {
         done = k;
         break;
       }
+    if (observer) observer->progress(done, "layer");
     // done+1 of g_cfg.layers layers finished (L0 counts as one layer).
     double frac = double(done + 1) / g_cfg.layers;
     int64_t est = prog_base + (int64_t)(P * frac);
+    if (prefill_progress_sink()) prefill_progress_sink()(prog_base, est);
     double el = std::chrono::duration<double>(now - prog_t0).count();
     fprintf(stderr,
             "%s req %lld | prompt processing | n_tokens = %lld/%d (%.0f%%) "
@@ -4030,28 +5590,432 @@ struct GpuModel {
     if (!prog_ev[l])
       CK(hipEventCreateWithFlags(&prog_ev[l], hipEventDisableTiming));
     CK(hipEventRecord(prog_ev[l], g_str));
-    prog_print(P);
+    prog_print(P, l);
   }
   // The layer enqueue is fully asynchronous: every probe above fires within
   // the first fraction of a second of host time, then the host blocks on the
   // final readback. Real progress is therefore reported while WAITING for
   // the graph to drain — poll the last layer's event here at 1 s cadence.
-  void prog_wait(int P) {
-    if (!prog_ev[g_cfg.layers - 1]) return;
-    while (hipEventQuery(prog_ev[g_cfg.layers - 1]) == hipErrorNotReady) {
-      prog_print(P);
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  void prog_wait(int base, int P, const std::atomic<bool>* cancel, int* id) {
+    using namespace prefill_watch;
+    static Watch monitor([](const prefill_watch::State& state, Ms idle, bool fatal) {
+      fprintf(stderr, "prefill %s req=%lld slot=%d base=%d rows=%d layer=%d/%d "
+                      "stage=%s idle_ms=%lld cancelled=%d\n",
+              fatal ? "timeout" : "stall", state.req, state.slot, state.base,
+              state.rows, state.done, state.layers, state.stage,
+              (long long)idle.count(), (int)state.cancelled);
+      fflush(stderr);
+      if (fatal) {
+#ifdef _WIN32
+        TerminateProcess(GetCurrentProcess(), engine_net::kPrefillStallExit);
+#endif
+        std::_Exit(engine_net::kPrefillStallExit);
+      }
+    }, std::chrono::seconds(timeout_seconds(getenv("QWENOX_PREFILL_STALL_SEC"))));
+    Watch::Scope watch(monitor, {prog_req, bound_, base, P, g_cfg.layers}, cancel);
+    const int last = g_cfg.layers - 1;
+    if (last >= 0 && last < 64 && prog_ev[last]) {
+      while (!prog_ready(last)) {
+        prog_print(P, last, &watch);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
     }
+    watch.progress(last, "readback");
+    // Preserve the local MTP skip-head path. Cancellation still drains writes
+    // before the caller drops its temporary tokens or releases pages.
+    if (id) CK(hipMemcpy(id, d_argmax, sizeof(*id), hipMemcpyDeviceToHost));
+    else CK(hipStreamSynchronize(g_str));
+  }
+
+  static int mtp_prefill_tail_tokens() {
+    static const int requested = [] {
+      const char* v = getenv("GDEC_MTP_PREFILL_TAIL");
+      if (!v || !v[0] || !strcmp(v, "0")) return 0;
+      try {
+        size_t used = 0;
+        const long long n = std::stoll(v, &used);
+        if (used == strlen(v) && n >= 8192 && n <= 2147483647LL)
+          return (int)n;
+      } catch (const std::exception&) {}
+      fprintf(stderr, "[mtp-tail] invalid GDEC_MTP_PREFILL_TAIL; "
+                      "expected 0 or an integer >=8192; using full prefill\n");
+      return 0;
+    }();
+    return requested;
+  }
+
+  // The caller has already checked cold serve, single slot, disabled caches,
+  // text, sparse QSA and KV-only ingest. Keep entire original chunks so the
+  // retained projections use the same GEMM shapes as full MTP initialization.
+  bool mtp_start_tail(int prompt_tokens) {
+    const int window = mtp_prefill_tail_tokens();
+    if (!window || prompt_tokens <= window + (long long)1 || maxbatch % 4)
+      return false;
+    const int desired = prompt_tokens - 1 - window;
+    int begin = 0;
+    for (int off = 0; off < prompt_tokens && off <= desired;) {
+      begin = off;
+      const int rem = prompt_tokens - off;
+      int n = std::min(maxbatch, rem);
+      if (rem > maxbatch && rem <= maxbatch_cap) n = rem;
+      off += n;
+    }
+    if (begin <= 0 || begin % 4) return false;
+    mtp_tail_begin = begin;
+    mtp_tail_prompt_end = prompt_tokens - 1;
+    mtp_pos = begin;
+    // reset_state does not initialize this MTP ring. A cold request can reuse
+    // a slot: explicitly clear it, even though the aligned first chunk never
+    // pools a block crossing the absent prefix.
+    CK(hipMemsetAsync(d_miraw, 0, (size_t)4 * 128 * sizeof(float), g_str));
+    CK(hipMemcpyAsync(d_mpos, &mtp_pos, sizeof(int), hipMemcpyHostToDevice, g_str));
+    fprintf(stderr, "[mtp-tail] enabled requested=%d begin=%d prompt_end=%d "
+                    "rows=%d pooled_blocks=[%d,%d) absolute_positions=1\n",
+            window, begin, mtp_tail_prompt_end, mtp_tail_prompt_end - begin,
+            begin / 4, mtp_tail_prompt_end / 4);
+    return true;
+  }
+
+  // R10 experiment: only normal prefill_batch intermediate chunks discard
+  // their single-row logits. Keep final=false verification semantics separate.
+  static bool prefill_skip_intermediate_head_enabled() {
+    static const bool enabled = [] {
+      const char* e = getenv("GDEC_PREFILL_SKIP_INTERMEDIATE_HEAD");
+      return e && !strcmp(e, "1");
+    }();
+    return enabled;
+  }
+
+  // Opt-in target-trunk diagnostic, deliberately distinct from MTPAUD01.
+  // Hook AFTER prefill timing/reporting, BEFORE MTP ingest reuses scratch.
+  // Records only served single-slot prompt chunks, never verify/warmup/CLI.
+  // Absent flag returns before any HIP IO. Enabled runs are not timing runs.
+  void prefill_state_audit(const std::vector<int>& tokens, int base, bool final,
+                           bool quiet, bool has_logits) {
+    if (!final || quiet || prog_total <= 0 || nslots != 1 ||
+        spec_snap || spec_fp32_active || ngram_verify_active ||
+        g_borrow_light.load(std::memory_order_acquire)) return;
+    static const std::string path = [] {
+      const char* e = getenv("GDEC_PREFILL_AUDIT");
+      return e ? std::string(e) : std::string();
+    }();
+    if (path.empty()) return;
+    static_assert(sizeof(float) == 4 && sizeof(int) == 4,
+                  "prefill audit requires FP32 and int32");
+    const uint32_t endian_probe = 1;
+    if (*(const uint8_t*)&endian_probe != 1)
+      throw std::runtime_error("[prefill-audit] requires little-endian host");
+    const int P = (int)tokens.size();
+    const int state_n = 10240;  // exact final-row handoff extent above
+    if (P <= 0 || pos != base + P || prog_base <= 0 || prog_base > prog_total ||
+        (prog_base == prog_total && !has_logits) || !d_R ||
+        (has_logits && !d_logits) || g_cfg.vocab <= 0)
+      throw std::runtime_error("[prefill-audit] inconsistent prompt boundary");
+    static std::ofstream file;
+    static uint64_t sequence = 0;
+    if (!file.is_open()) {
+      const std::filesystem::path dst(path);
+      if (!dst.is_absolute())
+        throw std::runtime_error("[prefill-audit] path must be absolute: " + path);
+      if (std::filesystem::exists(dst))
+        throw std::runtime_error("[prefill-audit] refusing existing file: " + path);
+      file.open(dst, std::ios::binary | std::ios::out | std::ios::app);
+      if (!file) throw std::runtime_error("[prefill-audit] open failed: " + path);
+      file.write("PFAUD001", 8);
+    }
+    CK(hipStreamSynchronize(g_str));
+    int device_pos = -1;
+    CK(hipMemcpy(&device_pos, d_pos, sizeof(int), hipMemcpyDeviceToHost));
+    if (device_pos != pos)
+      throw std::runtime_error("[prefill-audit] device position mismatch");
+    std::vector<float> state((size_t)state_n);
+    std::vector<float> logits(has_logits ? (size_t)g_cfg.vocab : 0);
+    CK(hipMemcpy(state.data(), d_R, state.size() * sizeof(float),
+                 hipMemcpyDeviceToHost));
+    if (has_logits)
+      CK(hipMemcpy(logits.data(), d_logits, logits.size() * sizeof(float),
+                   hipMemcpyDeviceToHost));
+    const uint64_t payload_bytes =
+        ((uint64_t)P + state.size() + logits.size()) * sizeof(float);
+    std::ostringstream header;
+    header << "{\"schema\":\"gdec-main-prefill-audit/v1\",\"sequence\":" << sequence
+           << ",\"request\":" << prog_req << ",\"base\":" << base << ",\"P\":" << P
+           << ",\"position\":" << pos << ",\"device_position\":" << device_pos
+           << ",\"prompt_total\":" << prog_total << ",\"progress_done\":" << prog_base
+           << ",\"prompt_done\":" << (prog_base == prog_total ? "true" : "false")
+           << ",\"state_n\":" << state_n << ",\"vocab\":" << g_cfg.vocab
+           << ",\"has_logits\":" << (has_logits ? "true" : "false")
+           << ",\"payload_bytes\":" << payload_bytes << "}";
+    const std::string text = header.str();
+    const uint32_t header_bytes = (uint32_t)text.size();
+    file.write((const char*)&header_bytes, sizeof(header_bytes));
+    file.write(text.data(), (std::streamsize)text.size());
+    file.write((const char*)tokens.data(), (std::streamsize)tokens.size() * sizeof(int));
+    file.write((const char*)state.data(), (std::streamsize)state.size() * sizeof(float));
+    if (has_logits)
+      file.write((const char*)logits.data(), (std::streamsize)logits.size() * sizeof(float));
+    file.flush();
+    if (!file) throw std::runtime_error("[prefill-audit] write/flush failed: " + path);
+    ++sequence;
+  }
+
+
+
+  // Experimental raw PLE I/O scheduling only. Arithmetic, integer hash and
+  // the device PLE path stay unchanged; default-off cache identity is preserved.
+  static bool ple_lookahead_enabled() {
+    static const bool enabled = [] {
+      const char* e = getenv("GDEC_PLE_LOOKAHEAD");
+      return e && !strcmp(e, "1");
+    }();
+    return enabled;
+  }
+  uint8_t* ple_lookahead_host_ = nullptr;
+  uint8_t* ple_lookahead_device_ = nullptr;
+  size_t ple_lookahead_bytes_ = 0;
+  void ensure_ple_lookahead_buffer() {
+    const size_t bytes = (size_t)maxbatch_cap * 16 * (size_t)g_ple_rb;
+    if (ple_lookahead_host_) {
+      if (bytes != ple_lookahead_bytes_)
+        throw std::runtime_error("PLE lookahead staging geometry changed");
+      return;
+    }
+    CK(hipHostMalloc((void**)&ple_lookahead_host_, bytes, hipHostMallocDefault));
+    CK(hipHostGetDevicePointer((void**)&ple_lookahead_device_, ple_lookahead_host_, 0));
+    ple_lookahead_bytes_ = bytes;
+  }
+  const char* ple_lookahead_ineligible(int N, int base, bool final, bool quiet) const {
+#ifndef _WIN32
+    return "platform";
+#else
+    if (!ple_on || !ple_table || !ple_eb || !ple_eb_dev) return "ple-disabled";
+    if (!final || quiet || prog_total <= 0) return "not-prompt";
+    if (nslots != 1 || bound_ != 0 || borrow_fn || borrow_query_fn || borrow_skip_fn ||
+        g_borrow_light.load(std::memory_order_acquire)) return "concurrency";
+    if (spec_snap || spec_fp32_active || ngram_verify_active) return "verify";
+    if (mrope_active_ || !img_inj.empty()) return "vision";
+    if (base != 0 || pos != 0 || !chist.empty()) return "not-cold";
+    if (N != prog_total) return "segmented-prompt";
+    if (N <= maxbatch_cap || N > maxctx) return "not-multichunk";
+    if (getenv("GDEC_PLE_NOSORT")) return "nosort";
+    if (!ple_uring_ready()) return "no-iocp";
+    return nullptr;
+#endif
+  }
+  struct PleLookaheadJob {
+    using Clock = std::chrono::steady_clock;
+    std::vector<int64_t> snapshot;  // two preceding tokens (or padding), then P tokens
+    std::vector<uint64_t> addresses;
+    int64_t mult[3], vsz[16], voff[16];
+    uint64_t table_va = 0;
+    uint8_t* host = nullptr;
+    uint8_t* device = nullptr;
+    int base = 0, rows = 0, buffer = 0, row_bytes = 0;
+    Clock::time_point started, done;
+    std::exception_ptr error;
+    std::thread worker;
+    ~PleLookaheadJob() noexcept {
+      // No cancellation while OVERLAPPED records may still be referenced.
+      // run() drains every submitted read before returning. This object and its
+      // address/snapshot storage remain alive through the join.
+      if (worker.joinable()) worker.join();
+    }
+    void launch() {
+      addresses.resize((size_t)rows * 16);
+      started = Clock::now();
+      worker = std::thread([this] {
+        try {
+          for (int t = 0; t < rows; ++t) {
+            auto cat = [&](int back) -> int64_t { return snapshot[(size_t)t + 2 - back]; };
+            for (int h = 0; h < 16; ++h) {
+              // Preserve the original signed integer expression and row order.
+              int64_t mix = cat(0) * mult[0] ^ (cat(1) * mult[1]);
+              if (h >= 8) mix ^= cat(2) * mult[2];
+              uint64_t row = (uint64_t)(voff[h] + (int64_t)(mix % vsz[h]));
+              addresses[(size_t)t * 16 + h] = table_va + row * (uint64_t)row_bytes;
+            }
+          }
+          // Shared upstream flight readers serialize each IOCP independently;
+          // synchronous decode uses a separate queue. No HIP/model mutation here.
+          ple_read_flight_rows(addresses.data(), host, table_va, (size_t)rows * 16);
+        } catch (...) {
+          error = std::current_exception();
+        }
+        done = Clock::now();
+      });
+    }
+    void join() {
+      if (worker.joinable()) worker.join();
+      if (error) std::rethrow_exception(error);
+    }
+    PleLookaheadJob() = default;
+    PleLookaheadJob(const PleLookaheadJob&) = delete;
+    PleLookaheadJob& operator=(const PleLookaheadJob&) = delete;
+  };
+  struct PleLookahead {
+    GpuModel& m;
+    const std::vector<int>& tokens;  // workers never borrow this reference
+    const int64_t req;
+    const int slot;
+    std::unique_ptr<PleLookaheadJob> pending;
+    bool chunk_inflight = false;
+    int current_base = -1, current_rows = 0, current_buffer = 0;
+    int completed_rows = 0, completed_chunks = 0;
+    PleLookahead(GpuModel& model, const std::vector<int>& input)
+        : m(model), tokens(input), req(model.prog_req), slot(model.bound_) {
+      m.ensure_ple_lookahead_buffer();
+      fprintf(stderr, "[ple-lookahead] enabled req=%lld tokens=%zu extra_bytes=%zu "
+                      "buffers=2 single_iocp=1 policy=1\n",
+              (long long)req, tokens.size(), m.ple_lookahead_bytes_);
+    }
+    int rows_at(int off) const {
+      const int rem = (int)tokens.size() - off;
+      int n = std::min(m.maxbatch, rem);
+      if (rem > m.maxbatch && rem <= m.maxbatch_cap) n = rem;
+      return n;
+    }
+    void check_identity() const {
+      if (m.prog_req != req || m.bound_ != slot || m.nslots != 1 ||
+          m.borrow_fn || m.borrow_query_fn || m.borrow_skip_fn ||
+          g_borrow_light.load(std::memory_order_acquire) ||
+          m.spec_snap || m.spec_fp32_active || m.ngram_verify_active)
+        throw std::runtime_error("PLE lookahead request/slot changed");
+    }
+    void begin_chunk(int base, int rows) {
+      check_identity();
+      if (chunk_inflight || base != completed_rows || rows != rows_at(base))
+        throw std::runtime_error("PLE lookahead chunk sequence changed");
+      current_base = base;
+      current_rows = rows;
+      chunk_inflight = true;  // exception cleanup precedes temporary token destruction
+    }
+    void make_job(int base, int rows, int buffer, int64_t previous2, int64_t previous1) {
+      if (pending) throw std::runtime_error("PLE lookahead IOCP job overlap");
+      auto job = std::make_unique<PleLookaheadJob>();
+      job->base = base; job->rows = rows; job->buffer = buffer; job->row_bytes = g_ple_rb;
+      job->table_va = (uint64_t)(uintptr_t)m.ple_table->data;
+      job->host = buffer ? m.ple_lookahead_host_ : (uint8_t*)m.ple_eb;
+      job->device = buffer ? m.ple_lookahead_device_ : m.ple_eb_dev;
+      std::memcpy(job->mult, m.ple_mult, sizeof(job->mult));
+      std::memcpy(job->vsz, m.ple_vsz, sizeof(job->vsz));
+      std::memcpy(job->voff, m.ple_voff, sizeof(job->voff));
+      job->snapshot.reserve((size_t)rows + 2);
+      job->snapshot.push_back(previous2);
+      job->snapshot.push_back(previous1);
+      for (int t = 0; t < rows; ++t) job->snapshot.push_back(tokens[(size_t)base + t]);
+      job->launch();  // a thread-creation failure leaves no joinable worker
+      pending = std::move(job);
+    }
+    void prepare_current(const std::vector<int>& current, int base, int rows) {
+      check_identity();
+      if (!chunk_inflight || base != current_base || rows != current_rows ||
+          m.chist.size() != (size_t)base + rows)
+        throw std::runtime_error("PLE lookahead history/chunk mismatch");
+      const int64_t previous1 = base >= 1 ? m.chist[(size_t)base - 1] : m.pad_id;
+      const int64_t previous2 = base >= 2 ? m.chist[(size_t)base - 2] : m.pad_id;
+      if (!pending) {
+        if (base != 0) throw std::runtime_error("PLE lookahead missing prepared chunk");
+        make_job(base, rows, 0, previous2, previous1);
+      }
+      if (pending->base != base || pending->rows != rows ||
+          pending->snapshot[0] != previous2 || pending->snapshot[1] != previous1)
+        throw std::runtime_error("PLE lookahead prepared identity mismatch");
+      for (int t = 0; t < rows; ++t)
+        if (pending->snapshot[(size_t)t + 2] != current[(size_t)t])
+          throw std::runtime_error("PLE lookahead prepared tokens mismatch");
+      current_buffer = pending->buffer;
+    }
+    void join_current(std::chrono::steady_clock::time_point& start,
+                      std::chrono::steady_clock::time_point& end) {
+      if (!pending || pending->base != current_base || pending->rows != current_rows)
+        throw std::runtime_error("PLE lookahead invalid current job");
+      pending->join();
+      start = pending->started;
+      end = pending->done;
+      pending.reset();  // GPU storage belongs to the model, not to this CPU job
+    }
+    void start_next() {
+      check_identity();
+      const int next = current_base + current_rows;
+      if (!chunk_inflight || pending || m.chist.size() != (size_t)next)
+        throw std::runtime_error("PLE lookahead invalid next-job boundary");
+      if (next == (int)tokens.size()) return;
+      if (next > (int)tokens.size())
+        throw std::runtime_error("PLE lookahead exceeds prompt segment");
+      const int64_t previous1 = next >= 1 ? m.chist[(size_t)next - 1] : m.pad_id;
+      const int64_t previous2 = next >= 2 ? m.chist[(size_t)next - 2] : m.pad_id;
+      // The other buffer's preceding use was completed by the previous chunk's
+      // existing readback. The current GPU consumer reads only current_buffer.
+      make_job(next, rows_at(next), current_buffer ^ 1, previous2, previous1);
+    }
+    void complete_chunk() {
+      if (!chunk_inflight || m.pos != current_base + current_rows)
+        throw std::runtime_error("PLE lookahead incomplete chunk return");
+      chunk_inflight = false;
+      completed_rows += current_rows;
+      ++completed_chunks;
+    }
+    void abort_chunk() noexcept {
+      // Join before reset/return: never let another request enter the shared
+      // IOCP while this job still owns completion records. Pending error is
+      // already reported by the throwing path, or is discarded on cancellation.
+      pending.reset();
+      if (chunk_inflight) {
+        // Exceptional path only. Protect raw staging and the caller's temporary
+        // token vector even when failure happened before the usual readback.
+        CK(hipStreamSynchronize(g_str));
+        chunk_inflight = false;
+      }
+    }
+    ~PleLookahead() noexcept {
+      abort_chunk();
+      fprintf(stderr, "[ple-lookahead] finished req=%lld chunks=%d rows=%d "
+                      "expected=%zu pending=0 complete=%d\n",
+              (long long)req, completed_chunks, completed_rows, tokens.size(),
+              (int)(completed_rows == (int)tokens.size()));
+    }
+    PleLookahead(const PleLookahead&) = delete;
+    PleLookahead& operator=(const PleLookahead&) = delete;
+  };
+  struct PleLookaheadChunkGuard {
+    PleLookahead* pipeline;
+    explicit PleLookaheadChunkGuard(PleLookahead* p, int base, int rows) : pipeline(p) {
+      if (pipeline) pipeline->begin_chunk(base, rows);
+    }
+    void complete() {
+      if (pipeline) { pipeline->complete_chunk(); pipeline = nullptr; }
+    }
+    ~PleLookaheadChunkGuard() noexcept { if (pipeline) pipeline->abort_chunk(); }
+    PleLookaheadChunkGuard(const PleLookaheadChunkGuard&) = delete;
+    PleLookaheadChunkGuard& operator=(const PleLookaheadChunkGuard&) = delete;
+  };
+
+  static bool mtp_tap_norm_fused_enabled() {
+    static const bool enabled = [] {
+      const char* value = getenv("GDEC_MTP_TAP_NORM_FUSED");
+      return value && !strcmp(value, "1");
+    }();
+    return enabled;
   }
 
   int prefill_batch(const std::vector<int>& tokens, int base = 0, bool final = true,
-                    bool quiet = false) {
+                    bool quiet = false, const std::atomic<bool>* cancel = nullptr) {
     int N = (int)tokens.size();
     int id = -1;
+    int skipped_heads = 0;
+    std::unique_ptr<PleLookahead> ple_ahead;
+    if ((!getenv("GDEC_PLE_BACKEND") || strcmp(getenv("GDEC_PLE_BACKEND"),"upstream")) &&
+        ple_lookahead_enabled() && final && !quiet && prog_total > 0) {
+      const char* reason = ple_lookahead_ineligible(N, base, final, quiet);
+      if (!reason) ple_ahead = std::make_unique<PleLookahead>(*this, tokens);
+      else fprintf(stderr, "[ple-lookahead] fallback req=%lld base=%d rows=%d reason=%s\n",
+                   (long long)prog_req, base, N, reason);
+    }
     PleWinPrefetch* chunk_prefetch = nullptr;
 #ifdef _WIN32
     std::unique_ptr<PleWinPrefetch> prefetch;
-    if (ple_on && N > maxbatch_cap && base >= 0 && N <= maxctx - base &&
+    if ((!getenv("GDEC_PLE_BACKEND") || strcmp(getenv("GDEC_PLE_BACKEND"),"fork")) &&
+        !ple_ahead && ple_on && N > maxbatch_cap && base >= 0 && N <= maxctx - base &&
         !env_zero("GDEC_PLE_PREFETCH") && !getenv("GDEC_PLE_NOSORT") &&
         ple_uring_ready()) {
       ple_prefetch::Hash hash;
@@ -4070,6 +6034,11 @@ struct GpuModel {
     chunk_prefetch = prefetch.get();
 #endif
     for (int off = 0; off < N;) {
+      // A peer may bind the shared model while this call yields. Keep its
+      // cancellation flag on the call stack, independent of the bound slot.
+      if (cancel && cancel->load(std::memory_order_relaxed))
+        throw ReqCancelled("prefill aborted: client gone");
+      const auto wall_start = std::chrono::steady_clock::now();
       int rem = N - off;
       // Absorb a small tail into this chunk instead of running a tiny final
       // chunk whose per-chunk fixed cost (~0.9 s) dwarfs its token count.
@@ -4084,10 +6053,28 @@ struct GpuModel {
         prefetch->select(off, n, ple_prefetch::chunk_size(rem - n, maxbatch,
                                                         maxbatch_cap));
 #endif
+      // quiet callers are verifier/re-ingest benchmarks; leave their legacy
+      // head policy unchanged. Each batch/segment's last chunk keeps logits
+      // for sampling, checkpoints, CLI output and the first generated token.
+      const bool skip_head = final && !quiet && !spec_snap &&
+          !spec_fp32_active && !ngram_verify_active && off + n < N &&
+          prefill_skip_intermediate_head_enabled();
+      // Per-call capability only: no pending norm/tap state survives a yield.
+      // The live BF16 rows are consumed before the next chunk reuses d_Rb.
+      const bool direct_mtp_tap = mtp_tap_norm_fused_enabled() &&
+          mtp_tap_capture && base + off >= mtp_tail_begin &&
+          mtp_tail_begin == 0 && batch_bf16() &&
+          std::min(n, N - off - 1) > 16 && nslots == 1 &&
+          !mrope_active_ && final && !quiet && prog_total > 0 &&
+          !spec_snap && !ngram_verify_active && !spec_fp32_active &&
+          g_cfg.d == 2560 && g_cfg.branches == 4;
+      const auto wall_prepared = std::chrono::steady_clock::now();
       id = prefill_chunk(
           std::vector<int>(tokens.begin() + off, tokens.begin() + off + n),
-          base + off, final, quiet, chunk_prefetch);
-      if (mtp_tap_capture) {
+          base + off, final, quiet, skip_head, ple_ahead.get(), direct_mtp_tap, chunk_prefetch, cancel);
+      const auto wall_main = std::chrono::steady_clock::now();
+      if (skip_head) ++skipped_heads;
+      if (mtp_tap_capture && base + off >= mtp_tail_begin) {
         // Ingest this chunk's taps (chunk-local rows in d_mtap) into the MTP
         // layer before the next chunk overwrites them. MTP position i takes
         // token i+1, so the very last prompt row is left to the spec loop.
@@ -4096,25 +6083,54 @@ struct GpuModel {
         if (count > 0) {
           std::vector<int> shifted(tokens.begin() + off + 1,
                                    tokens.begin() + off + 1 + count);
-          mtp_ingest_b(d_mtap, shifted, count, c0);
+          if (direct_mtp_tap && !batch_bf16())
+            throw std::runtime_error("R13 direct MTP tap lost BF16 state");
+          const bool normal_mtp_prompt = final && !quiet && prog_total > 0 &&
+              !spec_snap && !spec_fp32_active && !ngram_verify_active &&
+              mtp_tail_begin == 0 && !mrope_active_;
+          mtp_ingest_b(d_mtap, shifted, count, c0,
+                       direct_mtp_tap ? (const uint16_t*)d_Rb : nullptr,
+                       normal_mtp_prompt);
         }
       }
       off += n;
+      if (cancel && cancel->load(std::memory_order_relaxed))
+        throw ReqCancelled("prefill aborted: client gone");
+      const auto wall_mtp = std::chrono::steady_clock::now();
       // Concurrent serve: prompt prefill hands the GPU over between chunks
       // (only persistent slot state is live here; spec verify never yields).
       if (prog_total > 0 && off < N) yield_point();
+      if (request_timing_enabled() && prog_total > 0 && !quiet) {
+        const auto wall_end = std::chrono::steady_clock::now();
+        auto elapsed = [](auto a, auto b) {
+          return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        fprintf(stderr, "[prefill-wall] req=%lld base=%d P=%d prepare_ms=%.3f "
+                        "main_ms=%.3f mtp_submit_ms=%.3f yield_ms=%.3f total_ms=%.3f\n",
+                (long long)prog_req, base + off - n, n,
+                elapsed(wall_start, wall_prepared), elapsed(wall_prepared, wall_main),
+                elapsed(wall_main, wall_mtp), elapsed(wall_mtp, wall_end),
+                elapsed(wall_start, wall_end));
+      }
     }
+    if (skipped_heads)
+      fprintf(stderr, "[prefill-head-skip] base=%d tokens=%d skipped_chunks=%d "
+                      "last_head=1 synchronized=1\n", base, N, skipped_heads);
     return id;
   }
 
   int prefill_chunk(const std::vector<int>& tokens, int base = 0, bool final = true,
-                    bool quiet = false, PleWinPrefetch* prefetch = nullptr) {
+                    bool quiet = false, bool skip_head = false,
+                    PleLookahead* ple_ahead = nullptr, bool direct_mtp_tap = false, PleWinPrefetch* prefetch = nullptr,
+                    const std::atomic<bool>* cancel = nullptr) {
     int P = (int)tokens.size();
     if (P < 1 || base + P > maxctx || base < 0 || P > maxbatch_cap) {
       fprintf(stderr, "prefill_chunk: base=%d P=%d out of range "
               "(maxctx=%d maxbatch_cap=%d)\n", base, P, maxctx, maxbatch_cap);
       exit(1);
     }
+    PleLookaheadChunkGuard ple_ahead_guard(ple_ahead, base, P);
+    PrefillChunkProfile profile_chunk(*this, base, P, final);
     moe_dump_base_ = base;
     kv_prepare(base, base + P);  // A2/A3: back (and unshare) rows [base, base+P)
     set_vbase(base);  // P3-A: all base-reading batch kernels this chunk read d_vbase
@@ -4143,7 +6159,7 @@ struct GpuModel {
     std::atomic<int> ple_workers{0};
     int ple_base0 = 0;
     uint8_t* ple_fp8 = nullptr;
-    uint8_t* ple_input_dev = ple_eb_dev;
+    const uint8_t* ple_current_device = ple_eb_dev;
     // two-phase PLE gather state (must outlive the async workers — every
     // variable the pool lambdas capture by reference lives at this scope;
     // declaring aliases/sizes inside the gather block is
@@ -4157,25 +6173,31 @@ struct GpuModel {
       for (int t = 0; t < P; t++) chist.push_back(tokens[t]);
       ple_base0 = (int)chist.size() - P;
       ple_fp8 = (uint8_t*)ple_eb;
+      if (ple_ahead) {
+        ple_ahead->prepare_current(tokens, base, P);
+        ple_fp8 = ple_ahead->pending->host;
+        ple_current_device = ple_ahead->pending->device;
+      } else {
       constexpr int nt = 16;
       ple_workers.store(nt);
       ple_pool.reserve(nt);
 #ifdef _WIN32
       if (prefetch) {
         prefetch->start_current();
-        ple_input_dev = prefetch->buffers[prefetch->slot].device;
+        ple_current_device = prefetch->buffers[prefetch->slot].device;
       } else
 #endif
       if (!getenv("GDEC_PLE_NOSORT")) {
         ple_barrier.store(0, std::memory_order_relaxed);
         if (ple_uring_ready()) {
           // io_uring batch-pread gather: phase A is the same 16-thread row
-          // address computation; worker 0 then pumps all 16*P rows in token
-          // order through the 256-deep ring straight into pinned staging.
+          // address computation; pump workers reuse those threads and read
+          // disjoint row ranges through upstream global IOCP readers.
           ple_addrs.resize((size_t)P * 16);
-          ple_workers.store(1);  // only the pump thread accounts for ple_done
+          const int npump = P >= 64 ? std::min(nt, ple_pump_count()) : 1;
+          ple_workers.store(npump);  // address workers also act as I/O pumps
           for (int w = 0; w < nt; w++)
-            ple_pool.emplace_back([&, w] {
+            ple_pool.emplace_back([&, w, npump] {
               const int t0 = (int)((size_t)w * P / nt), t1 = (int)((size_t)(w + 1) * P / nt);
               for (int t = t0; t < t1; t++) {
                 const int at = ple_base0 + t;
@@ -4191,11 +6213,14 @@ struct GpuModel {
                 }
               }
               ple_barrier.fetch_add(1, std::memory_order_acq_rel);
-              if (w != 0) return;
+              if (w >= npump) return;
               while (ple_barrier.load(std::memory_order_acquire) < nt)
                 std::this_thread::yield();
-              PLE_PUMP.run(ple_addrs.data(), ple_fp8,
-                           (uint64_t)(uintptr_t)ple_table->data, (size_t)P * 16);
+              const size_t nrow = (size_t)P * 16;
+              const size_t begin = nrow * w / npump, end = nrow * (w + 1) / npump;
+              PLE_PUMP_I(w).run(ple_addrs.data() + begin,
+                               ple_fp8 + begin * g_ple_rb,
+                               (uint64_t)(uintptr_t)ple_table->data, end - begin);
               if (ple_workers.fetch_sub(1) == 1)
                 ple_done = std::chrono::steady_clock::now();
             });
@@ -4260,17 +6285,20 @@ struct GpuModel {
               ple_done = std::chrono::steady_clock::now();
           });
       }
+      }  // unchanged legacy worker-pool branch
     }
+    PrefillProfileSpan profile_embed(prefill_profile_, PrefillGpuProfile::Embed);
+    KP("embed_ple");
     CK(hipMemcpyAsync(d_tokarr, tokens.data(), P * 4, hipMemcpyHostToDevice, g_str));
     // embed all tokens: gather rows then repeat to 4 branches (in-place safe)
     WView et = wview(ckpt.at("embed_tokens.weight"));
-    if (gr_bf16)
+    if (batch_bf16())
       embed_rows(et, d_tokarr, P, d_Rb, 0, true);
     else {
       embed_rows(et, d_tokarr, P, d_Rb, 10240);
       k_repeat4_b<<<(P * 2560 + 255) / 256, 256, 0, g_str>>>(d_Rb, d_Rb, g_cfg.d);
     }
-    if (dbg && !gr_bf16)
+    if (dbg && !batch_bf16())
       h_rms("gpu", -1, "emb", d_Rb + (size_t)(P - 1) * 10240, g_cfg.d);
     // Vision (stage 4): masked_scatter the ViT embeds over this chunk's image
     // placeholder rows (HF inputs_embeds semantics; bf16-quantized source).
@@ -4283,7 +6311,7 @@ struct GpuModel {
         CK(hipMemcpyAsync(d_img_inj, h_img_inj.data(),
                           h_img_inj.size() * sizeof(int2),
                           hipMemcpyHostToDevice, g_str));
-        if (gr_bf16)
+        if (batch_bf16())
           k_img_inject_bf16<<<(unsigned)h_img_inj.size(), 256, 0, g_str>>>(
               d_img_emb, d_img_inj, (uint16_t*)d_Rb);
         else
@@ -4291,11 +6319,16 @@ struct GpuModel {
               d_img_emb, d_img_inj, d_Rb);
       }
     }
+    profile_embed.stop();
     enq_layer_b(0, P, false, true, base);
     if (prog_total > 0) prog_probe(0, P);
     phase("embed+L0", TP);
     if (ple_on) {
+      PrefillProfileSpan profile_ple(prefill_profile_, PrefillGpuProfile::Ple);
       auto wait_start = std::chrono::steady_clock::now();
+      PrefillProfileSpan profile_ple_wait(prefill_profile_, PrefillGpuProfile::PleWait);
+      if (ple_ahead) ple_ahead->join_current(ple_start, ple_done);
+      else
 #ifdef _WIN32
       if (prefetch) {
         auto timing = prefetch->wait();
@@ -4305,6 +6338,16 @@ struct GpuModel {
 #endif
       for (auto& th : ple_pool) th.join();
       auto wait_done = std::chrono::steady_clock::now();
+      profile_ple_wait.stop();
+      if (profile_chunk.active) {
+        profile_chunk.ple_prepare_ms = std::chrono::duration<double, std::milli>(
+            ple_done - ple_start).count();
+        profile_chunk.ple_join_ms = std::chrono::duration<double, std::milli>(
+            wait_done - wait_start).count();
+      }
+      // The wait interval measures the stream gap after L0, not the full CPU
+      // preparation time. Device work below still depends on the L0 hidden state.
+      PrefillProfileSpan profile_ple_device(prefill_profile_, PrefillGpuProfile::PleDevice);
       if (prof) {
         p_pleh +=
             std::chrono::duration<double, std::milli>(ple_done - ple_start).count();
@@ -4312,20 +6355,24 @@ struct GpuModel {
             std::chrono::duration<double, std::milli>(wait_done - wait_start).count();
       }
       // dequant staging -> f32 d_eb on GPU (zero-copy read of pinned staging)
-      if (ple_iq4) {
+      if (ple_gguf_type == gguf::Q5_0) {
+        const size_t nb = (size_t)P * 2560 / 32;
+        k_ple_q50_dequant<<<(unsigned)((nb + 255) / 256), 256, 0, g_str>>>(
+            ple_current_device, d_eb, nb);
+      } else if (ple_gguf_type == gguf::IQ4_NL) {
         size_t nb = (size_t)P * 2560 / 32;
         k_ple_iq4nl_dequant<<<(unsigned)((nb + 255) / 256), 256, 0, g_str>>>(
-            ple_input_dev, d_eb, nb);
+            ple_current_device, d_eb, nb);
       } else {
         size_t n16 = (size_t)P * 2560 / 16;
         k_ple_fp8_dequant<<<(unsigned)((n16 + 255) / 256), 256, 0, g_str>>>(
-            ple_input_dev, d_eb, ple_tscale, n16);
+            ple_current_device, d_eb, ple_tscale, n16);
       }
 #ifdef _WIN32
       if (prefetch) prefetch->mark_consumed(g_str);
 #endif
       float* hc_storage = d_Rb;
-      if (gr_bf16) {
+      if (batch_bf16()) {
         uint64_t n = (uint64_t)P * 10240;
         k_bf16_to_f32<<<(unsigned)((n + 255) / 256), 256, 0, g_str>>>(
             (const uint16_t*)hc_storage, d_Rhatb, n);
@@ -4335,13 +6382,15 @@ struct GpuModel {
         for (int t = 0; t < P; t++) ple_gpu_t(t, base);
       else
         ple_gpu_b(P, base);
-      if (gr_bf16) {
+      if (batch_bf16()) {
         uint64_t n = (uint64_t)P * 10240;
         k_f32_to_bf16_v4<<<(unsigned)((n / 4 + 255) / 256), 256, 0, g_str>>>(
             d_Rb, (uint16_t*)hc_storage, 10240, P, 10240);
         d_Rb = hc_storage;
       }
     }
+    // CPU-only preparation of the next block overlaps the remaining layers.
+    if (ple_ahead) ple_ahead->start_next();
     phase("ple", TP);
 #ifdef _WIN32
     if (prefetch) prefetch->start_next();
@@ -4361,8 +6410,10 @@ struct GpuModel {
       }
     }
     phase("L25-47", TP);
+    KP("tail");
     // MTP tap capture: d_Rb now holds the final 48-layer stream for every row.
-    if (mtp_tap_capture) {
+    if (mtp_tap_capture && base >= mtp_tail_begin && !direct_mtp_tap) {
+      PrefillProfileSpan profile_tap(prefill_profile_, PrefillGpuProfile::Tap);
       // Taps are stored at chunk-local rows (0..P) regardless of the absolute
       // base; prefill_batch ingests each chunk right after it completes, so
       // prompts longer than maxbatch work.
@@ -4371,7 +6422,7 @@ struct GpuModel {
                 maxbatch_cap);
         exit(1);
       }
-      if (gr_bf16) {  // d_Rb rows are bf16; d_mtap stays fp32 for ingest
+      if (batch_bf16()) {  // d_Rb rows are bf16; d_mtap stays fp32 for ingest
         uint64_t n = (uint64_t)P * 10240;
         k_bf16_to_f32<<<(unsigned)((n + 255) / 256), 256, 0, g_str>>>(
             (const uint16_t*)d_Rb, d_mtap, n);
@@ -4380,8 +6431,9 @@ struct GpuModel {
                           hipMemcpyDeviceToDevice, g_str));
       }
     }
+    PrefillProfileSpan profile_handoff(prefill_profile_, PrefillGpuProfile::Handoff);
     // hand off last row to the single-token decode state
-    if (gr_bf16)
+    if (batch_bf16())
       k_bf16_to_f32<<<(10240 + 255) / 256, 256, 0, g_str>>>(
           (const uint16_t*)d_Rb + (size_t)(P - 1) * 10240, d_R, 10240);
     else
@@ -4391,14 +6443,28 @@ struct GpuModel {
     ple_ringpos = (base + P) % 9;
     CK(hipMemcpyAsync(d_pos, &pos, 4, hipMemcpyHostToDevice, g_str));
     CK(hipMemcpyAsync(d_ringpos, &ple_ringpos, 4, hipMemcpyHostToDevice, g_str));
-    // Verify consumes batch logits; do not compute and synchronously read
-    // the last row's lm_head a second time.
-    if (final) enq_final();
+    profile_handoff.stop();
+    // final=false is the existing async verification contract. A normal
+    // intermediate prompt chunk may separately omit its unused head, but
+    // MUST retain a completed return before its temporary token vector dies.
+    const bool emit_head = final && !skip_head;
+    if (emit_head) enq_final();
+    profile_chunk.close_gpu_span();
     phase("final", TP);
     int id = -1;
-    if (final && prog_total > 0) prog_wait(P);
-    if (final) CK(hipMemcpy(&id, d_argmax, 4, hipMemcpyDeviceToHost));
+    if (final && prog_total > 0) prog_wait(base, P, cancel, emit_head ? &id : nullptr);
+    else if (emit_head)
+      CK(hipMemcpy(&id, d_argmax, 4, hipMemcpyDeviceToHost));
+    else if (final)
+      // prog_wait observes the last layer, not the later tap/state copies.
+      // Drain token H2D, PLE staging reads and persistent-state writes before
+      // prefill_batch can destroy its chunk vector, reuse staging or yield.
+      CK(hipStreamSynchronize(g_str));
+    ple_ahead_guard.complete();
+    profile_chunk.report_after_existing_sync();
     phase("argmax_d2h", TP);
+    KP("end");
+    if (g_kprof_on) g_kprof_ring.flush(base, P, quiet);
     double sec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - T0).count();
     // quiet: spec-verify re-ingest chunks (<= gamma+1 tokens each round).
@@ -4407,7 +6473,10 @@ struct GpuModel {
     if (!quiet && prog_total <= 0)
       fprintf(stderr, "\n%s prefill: %d tokens in %.2f s = %.1f tok/s\n", log_ts(),
               P, sec, P / sec);
-    if (prog_total > 0) prog_base += P;  // live progress: chunk complete
+    if (prog_total > 0) {
+      prog_base += P;  // live progress: chunk complete, after the existing sync
+      if (prefill_progress_sink()) prefill_progress_sink()(prog_base, prog_base);
+    }
     if (prof)
       fprintf(stderr,
               "prof: gemm_host=%.0fms topk_wait=%.0fms bucket+h2d=%.0fms "
@@ -4429,6 +6498,8 @@ struct GpuModel {
                 h[s] * cyc2ms);
     }
 #endif
+    // Audit after all chunk timing; never mistake stale logits for a skipped head.
+    prefill_state_audit(tokens, base, final, quiet, emit_head);
     return id;
   }
 
@@ -4478,9 +6549,7 @@ struct GpuModel {
     k_silu_scale<<<(320 + 255) / 256, 256, 0, g_str>>>(d_t320, 0.25f, 320);
     snprintf(buf, sizeof buf, "%s.input_mix_weight_up.weight", prefix.c_str());
     gemv(wview(ckpt.at(buf)), d_t320, d_G);
-    k_sigmoid_inplace<<<(10240 + 255) / 256, 256, 0, g_str>>>(d_G, 10240);
-    k_gr_combine<<<(2560 + 255) / 256, 256, 0, g_str>>>(d_G, d_mRhat, x_out,
-                                                        g_cfg.d, g_cfg.branches);
+    combine_decode_gate(d_mRhat, x_out);
   }
   void mtp_gr_write(const std::string& prefix, const float* y) {
     char buf[128];
@@ -4512,10 +6581,27 @@ struct GpuModel {
                                                d_mpos, 0, nullptr, d_rdelta);
       k_index_append<<<1, 128, 0, g_str>>>(d_iproj, d_minorm + 128, d_miraw,
                                            d_mik, d_mpos, g_cfg.norm_eps,
-                                           g_cfg.rope_theta, d_rdelta, kvpt());
-      k_index_scores<<<(index_blocks + 3) / 4, 128, 0, g_str>>>(
-          d_iq, d_mik, d_iscores, index_blocks, d_mpos, kvpt());
-      index_select(d_iscores, index_blocks, d_iselected, 0, 1, d_mpos);
+                                           g_cfg.rope_theta, d_rdelta, kvpt(),
+                                           d_ikh ? d_ikh + (size_t)(g_cfg.layers / 4) *
+                                                       ik_layer_blocks * 128
+                                                 : nullptr);
+      if (mtp_tail_begin > 0) {
+        const int first_block = mtp_tail_begin / 4;
+        const int blocks = (mtp_pos + 1) / 4 - first_block;
+        if (mtp_tail_begin % 4 || blocks < 512 || blocks > index_blocks)
+          throw std::runtime_error("[mtp-tail] invalid proposal block range");
+        k_mtp_index_scores_tail<<<(blocks + 3) / 4, 128, 0, g_str>>>(
+            d_iq, d_mik, d_iscores, index_blocks, first_block, d_mpos, kvpt());
+        // Only selector enumeration is rebased. RoPE, K/V, pooled-key storage
+        // and attention still use the original absolute positions/page table.
+        index_select(d_iscores, index_blocks, d_iselected,
+                     mtp_pos - mtp_tail_begin, 1);
+        k_mtp_index_absolute<<<2, 256, 0, g_str>>>(d_iselected, first_block);
+      } else {
+        k_index_scores<<<(index_blocks + 3) / 4, 128, 0, g_str>>>(
+            d_iq, d_mik, d_iscores, index_blocks, d_mpos, kvpt());
+        index_select(d_iscores, index_blocks, d_iselected, 0, 1, d_mpos);
+      }
     }
     snprintf(buf, sizeof buf, "%s.q_proj.weight", pfx);
     gemv(wview(ckpt.at(buf)), x, d_qg);
@@ -4558,8 +6644,7 @@ struct GpuModel {
     snprintf(buf, sizeof buf, "%s.gate.weight", pfx);
     gemv(wview(ckpt.at(buf)), x, d_router);
     int k = g_cfg.topk;
-    k_router_topk<<<1, 512, 0, g_str>>>(d_router, d_topids, d_topw, g_cfg.experts,
-                                        k);
+    router_topk(d_router, d_topids, d_topw, 1, k);
     if (gg_mtp_on()) {  // GGUF sidecar experts (Q8_0)
       moe_gguf(g_ggx_mtp, x, d_topids, d_topw, d_moeacc, 1);
     } else {
@@ -4588,9 +6673,137 @@ struct GpuModel {
     gemv(wview(ckpt.at(buf)), d_hid, d_ey);
     snprintf(buf, sizeof buf, "%s.shared_expert_gate.weight", pfx);
     gemv(wview(ckpt.at(buf)), x, d_sg);
-    k_axpy_sg<<<(2560 + 255) / 256, 256, 0, g_str>>>(d_moeacc, d_ey, d_sg,
-                                                     g_cfg.d, g_cfg.d);
-    CK(hipMemcpyAsync(y, d_moeacc, g_cfg.d * 4, hipMemcpyDeviceToDevice, g_str));
+    write_shared_expert_sum(y);
+  }
+
+  // Opt-in single-slot diagnostic. Synchronizes and reads only; never use its
+  // timings as performance evidence. The absent flag returns before any HIP IO.
+  void mtp_state_audit(bool ingest, int base, int P, int token = -1,
+                       bool device_token = false, int logits_n = 0,
+                       const std::vector<int>* tokens = nullptr) {
+    static const std::string path = [] {
+      const char* e = getenv("GDEC_MTP_STATE_AUDIT");
+      return e ? std::string(e) : std::string();
+    }();
+    if (path.empty()) return;
+    static std::ofstream file;
+    static uint64_t sequence = 0;
+    if (!file.is_open()) {
+      const std::filesystem::path dst(path);
+      if (!dst.is_absolute())
+        throw std::runtime_error("[mtp-state-audit] path must be absolute: " + path);
+      if (std::filesystem::exists(dst))
+        throw std::runtime_error("[mtp-state-audit] refusing existing file: " + path);
+      file.open(dst, std::ios::binary | std::ios::out | std::ios::app);
+      if (!file) throw std::runtime_error("[mtp-state-audit] open failed: " + path);
+      file.write("MTPAUD01", 8);
+    }
+    CK(hipStreamSynchronize(g_str));
+    int device_pos = -1;
+    CK(hipMemcpy(&device_pos, d_mpos, sizeof(int), hipMemcpyDeviceToHost));
+    if (!ingest && device_token)
+      CK(hipMemcpy(&token, d_mtok, sizeof(int), hipMemcpyDeviceToHost));
+    struct Tensor {
+      const char* name; const char* dtype; int rows, cols;
+      std::vector<uint8_t> bytes;
+    };
+    std::vector<Tensor> tensors;
+    auto read = [&](const char* name, const char* dtype, int rows, int cols,
+                    int width, const void* src, int first = 0, int per_page = 0) {
+      Tensor t{name, dtype, rows, cols, {}};
+      const size_t row_bytes = (size_t)cols * width;
+      t.bytes.resize((size_t)rows * row_bytes);
+      if (rows > 0) {
+        if (!src) throw std::runtime_error(std::string("[mtp-state-audit] null tensor: ") + name);
+        if (per_page) {
+          kv_runs(first, first + rows, per_page, [&](int lr, size_t pr, int n) {
+            CK(hipMemcpy(t.bytes.data() + (size_t)(lr - first) * row_bytes,
+                          (const uint8_t*)src + pr * row_bytes,
+                          (size_t)n * row_bytes, hipMemcpyDeviceToHost));
+          });
+        } else {
+          CK(hipMemcpy(t.bytes.data(), src, t.bytes.size(), hipMemcpyDeviceToHost));
+        }
+      }
+      tensors.push_back(std::move(t));
+    };
+    const int block_base = base / 4;
+    const int block_count = ingest && !qsa_dense ? (base + P) / 4 - block_base : 0;
+    if (ingest) {
+      const char* dtype = qsa_kv_fp32 ? "f32le" : "bf16le";
+      const int width = qsa_kv_fp32 ? 4 : 2;
+      read("K", dtype, P, 512, width, qsa_kv_fp32 ? (void*)d_mkcf : (void*)d_mkcb, base, KV_PAGE);
+      read("V", dtype, P, 512, width, qsa_kv_fp32 ? (void*)d_mvcf : (void*)d_mvcb, base, KV_PAGE);
+      read("pooled_keys", "f32le", block_count, 128, 4, d_mik, block_base, KV_PAGE_BLOCKS);
+      read("raw_ring", "f32le", qsa_dense ? 0 : 4, 128, 4, d_miraw);
+      if (tokens) {
+        static_assert(sizeof(int) == 4, "audit token encoding requires int32");
+        Tensor t{"tokens", "i32le", P, 1, {}};
+        t.bytes.resize((size_t)P * 4);
+        std::memcpy(t.bytes.data(), tokens->data(), t.bytes.size());
+        tensors.push_back(std::move(t));
+      }
+    } else {
+      read("logits", "f32le", 1, logits_n, 4, d_logits);
+      if (mtp_tail_begin > 0) {
+        read("selected_blocks", "i32le", 1, 512, 4, d_iselected);
+        const auto& bytes = tensors.back().bytes;
+        const int begin_block = mtp_tail_begin / 4;
+        const int end_block = (device_pos + 1) / 4;
+        int previous = -1;
+        for (int i = 0; i < 512; i++) {
+          int block = -1;
+          std::memcpy(&block, bytes.data() + (size_t)i * sizeof(int), sizeof(int));
+          if (block < begin_block || block >= end_block || block <= previous)
+            throw std::runtime_error("[mtp-tail] audit invalid selected block");
+          previous = block;
+        }
+        const int recent_begin = ((device_pos + 1) / 4) * 4;
+        if (recent_begin < mtp_tail_begin)
+          throw std::runtime_error("[mtp-tail] audit invalid recent-token range");
+      }
+    }
+    std::ostringstream header;
+    header << "{\"event\":\"" << (ingest ? "ingest" : "step")
+           << "\",\"sequence\":" << sequence++ << ",\"slot\":" << bound_
+           << ",\"base\":" << base << ",\"P\":" << P
+           << ",\"trunk_pos\":" << pos << ",\"mtp_pos\":" << mtp_pos
+           << ",\"device_mtp_pos\":" << device_pos << ",\"token\":" << token
+           << ",\"device_token\":" << (device_token ? "true" : "false")
+           << ",\"paged\":" << (kv_paged ? "true" : "false")
+           << ",\"indexer_enabled\":" << (!qsa_dense ? "true" : "false")
+           << ",\"block_base\":" << block_base << ",\"block_count\":" << block_count
+           << ",\"vocab\":" << g_cfg.vocab << ",\"logits_n\":" << logits_n;
+    if (mtp_tail_begin > 0)
+      header << ",\"tail_begin\":" << mtp_tail_begin
+             << ",\"tail_prompt_end\":" << mtp_tail_prompt_end
+             << ",\"valid_block_begin\":" << mtp_tail_begin / 4
+             << ",\"valid_block_end\":" << (ingest ? (base + P) / 4 : (device_pos + 1) / 4)
+             << ",\"recent_begin\":" << (ingest ? (base + P) / 4 * 4 : (device_pos + 1) / 4 * 4)
+             << ",\"recent_end\":" << (ingest ? base + P : device_pos + 1);
+    header << ",\"tensors\":[";
+    uint64_t offset = 0;
+    for (size_t i = 0; i < tensors.size(); ++i) {
+      const auto& t = tensors[i];
+      if (i) header << ',';
+      header << "{\"name\":\"" << t.name << "\",\"dtype\":\"" << t.dtype
+             << "\",\"shape\":[" << t.rows << ',' << t.cols << "],\"offset\":"
+             << offset << ",\"nbytes\":" << t.bytes.size() << '}';
+      offset += t.bytes.size();
+    }
+    header << "]}";
+    const std::string json = header.str();
+    auto u64 = [&](uint64_t value) {
+      char bytes[8];
+      for (int i = 0; i < 8; ++i) bytes[i] = (char)(value >> (8 * i));
+      file.write(bytes, 8);
+    };
+    u64((uint64_t)json.size()); u64(offset);
+    file.write(json.data(), (std::streamsize)json.size());
+    for (const auto& t : tensors)
+      if (!t.bytes.empty()) file.write((const char*)t.bytes.data(), (std::streamsize)t.bytes.size());
+    file.flush();
+    if (!file) throw std::runtime_error("[mtp-state-audit] write/flush failed: " + path);
   }
 
   // One full MTP draft step: appends (tap, tok) at mtp_pos. Greedy callers get
@@ -4625,6 +6838,8 @@ struct GpuModel {
       gemv(lm, d_x, d_logits, 0, (uint64_t)dvn);  // keeps that base intact
     else
       gemv(lm, d_x, d_logits);
+    mtp_state_audit(false, mtp_pos, 1, tok, d_tok_in != nullptr,
+                    dvn ? dvn : g_cfg.vocab);
     int id = -1;
     if (host_logits) {
       host_logits->resize(g_cfg.vocab);
@@ -4643,12 +6858,44 @@ struct GpuModel {
   // ---- batch ingest: build MTP KV over a token range (prompt/accepted) ----
   // Row j takes (tap[j] = trunk h_{base+j}, toks[j] = t_{base+j+1}) at MTP
   // position base+j. No mixer/lm_head: only the layer state (KV) is built.
-  void mtp_input_b(const float* taps, int P) {
+  void mtp_input_b(const float* taps, int P, const uint16_t* taps_bf16 = nullptr,
+                   bool normal_prompt = false) {
     embed_rows(wview(ckpt.at("embed_tokens.weight")), d_tokarr, P, d_eb, 2560);
     k_rmsnorm_zc_grouped<<<P, 1024, 0, g_str>>>(d_eb, d_mnorm_e, d_eb, 2560,
                                                 g_cfg.norm_eps, 1);
     gemm(wview(ckpt.at("mtp.fc_embedding.weight")), d_eb, d_qnb, P);
-    if (mtp_norm_mode == 0)
+    const uint16_t* norm_bf16_ready = nullptr;
+    if (taps_bf16) {
+      static const bool noted = [] {
+        fprintf(stderr, "[mtp-tap-norm] direct BF16 prompt norm active (FP32 output)\n");
+        return true;
+      }();
+      (void)noted;
+      const int groups = mtp_norm_mode == 0 ? 1 : 4;
+      const int width = mtp_norm_mode == 0 ? 10240 : 2560;
+      if (mtp_tap_norm_dual_enabled() &&
+          mtp_branch_strided_prepare(wview(ckpt.at("mtp.fc_hidden.weight")),
+                                    P, normal_prompt, d_xbf16,
+                                    (size_t)maxbatch_cap * 10240)) {
+        // Invalidate before the producer overwrites the shared BF16 buffer.
+        // Preserve FP32 for every fallback; validity is not carried to another
+        // ingest/slot or stored in the conversion-cache identity.
+        xf16_src = nullptr;
+        r15tap::norm_bf16_dual_output<<<groups * P, 1024, 0, g_str>>>(
+            taps_bf16, d_mnorm_h, d_mRhatb, d_xbf16,
+            width, g_cfg.norm_eps, groups);
+        norm_bf16_ready = d_xbf16;
+        static const bool dual_noted = [P, groups] {
+          fprintf(stderr, "[mtp-tap-norm-dual] P=%d groups=%d BF16-ready=1 "
+                          "FP32 fallback retained\n", P, groups);
+          return true;
+        }();
+        (void)dual_noted;
+      } else {
+        r13tap::norm_bf16_to_f32<<<groups * P, 1024, 0, g_str>>>(
+            taps_bf16, d_mnorm_h, d_mRhatb, width, g_cfg.norm_eps, groups);
+      }
+    } else if (mtp_norm_mode == 0)
       k_rmsnorm_zc_grouped<<<P, 1024, 0, g_str>>>(taps, d_mnorm_h, d_mRhatb,
                                                   10240, g_cfg.norm_eps, 1);
     else
@@ -4670,39 +6917,60 @@ struct GpuModel {
       k_repeat4_b<<<(unsigned)(((size_t)P * 2560 + 255) / 256), 256, 0, g_str>>>(
           d_mRb, d_mRb, g_cfg.d);
     } else {
-      for (int b = 0; b < 4; b++) {
-        gemm(wview(ckpt.at("mtp.fc_hidden.weight")), d_mRhatb + (size_t)b * 2560,
-             d_convoutb, P, 10240 /*xstride*/);
-        k_row_branch_copy<<<(unsigned)(((size_t)P * 2560 + 255) / 256), 256, 0,
-                            g_str>>>(d_convoutb, d_mRb, 2560, b);
+      // Main single-slot allocation is maxbatch_cap * 10240 BF16 elements;
+      // the helper rejects the swapped small/borrowed workspace explicitly.
+      if (!mtp_branch_strided(wview(ckpt.at("mtp.fc_hidden.weight")), P,
+                              normal_prompt, d_xbf16,
+                              (size_t)maxbatch_cap * 10240,
+                              norm_bf16_ready)) {
+        for (int b = 0; b < 4; b++) {
+          gemm(wview(ckpt.at("mtp.fc_hidden.weight")), d_mRhatb + (size_t)b * 2560,
+               d_convoutb, P, 10240 /*xstride*/);
+          k_row_branch_copy<<<(unsigned)(((size_t)P * 2560 + 255) / 256), 256, 0,
+                              g_str>>>(d_convoutb, d_mRb, 2560, b);
+        }
       }
       k_acc_broadcast4<<<(unsigned)(((size_t)P * 2560 + 255) / 256), 256, 0,
                          g_str>>>(d_qnb, d_mRb, 2560);
     }
   }
 
-  void mtp_gr_read_b(const std::string& prefix, int P) {
+  void mtp_gr_read_b(const std::string& prefix, int P, bool fuse_ingest = false) {
     char buf[128];
     float* hw = ensure_hcnorm(prefix);
-    k_rmsnorm_zc_grouped<<<4 * P, 1024, 0, g_str>>>(d_mRb, hw, d_mRhatb, 2560,
-                                                    g_cfg.norm_eps, 4);
-    // K=10240 gemms would overflow d_xbf16b (maxbatch*6144); convert into the
-    // 10240-wide d_xbf16 ourselves and pass it as xbf. (d_xbf16 is clobbered
-    // by later d_xb gemms, so gr_write_b reconverts.)
-    uint64_t tot = (uint64_t)P * 10240;
-    k_f32_to_bf16_v4<<<(unsigned)((tot / 4 + 255) / 256), 256, 0, g_str>>>(
-        d_mRhatb, d_xbf16, 10240, P, 10240);
+    // Keep the FP32 norm values and the 1024-lane reduction identical.
+    // The opt-in ingest path emits their BF16 conversion in the same launch.
+    if (fuse_ingest) {
+      k_rmsnorm_zc_grouped<true><<<4 * P, 1024, 0, g_str>>>(
+          d_mRb, hw, d_mRhatb, 2560, g_cfg.norm_eps, 4, d_xbf16);
+    } else {
+      k_rmsnorm_zc_grouped<<<4 * P, 1024, 0, g_str>>>(
+          d_mRb, hw, d_mRhatb, 2560, g_cfg.norm_eps, 4);
+      // K=10240 exceeds d_xbf16b's row width; use d_xbf16 explicitly.
+      const uint64_t tot = (uint64_t)P * 10240;
+      k_f32_to_bf16_v4<<<(unsigned)((tot / 4 + 255) / 256), 256, 0, g_str>>>(
+          d_mRhatb, d_xbf16, 10240, P, 10240);
+    }
     snprintf(buf, sizeof buf, "%s.input_mix_weight_down.weight", prefix.c_str());
     gemm(wview(ckpt.at(buf)), d_mRhatb, d_t320b, P, 0, d_xbf16);
     k_silu_scale<<<(P * 320 + 255) / 256, 256, 0, g_str>>>(d_t320b, 0.25f,
                                                            P * 320);
     snprintf(buf, sizeof buf, "%s.input_mix_weight_up.weight", prefix.c_str());
     gemm(wview(ckpt.at(buf)), d_t320b, d_Gb, P);
-    k_sigmoid_inplace<<<(unsigned)(((size_t)P * 10240 + 255) / 256), 256, 0,
-                        g_str>>>(d_Gb, P * 10240);
-    k_gr_combine_b<<<(P * 2560 + 255) / 256, 256, 0, g_str>>>(
-        d_Gb, d_mRhatb, d_xb, g_cfg.d, g_cfg.branches, P);
-    if (xf16_src == d_xb) xf16_src = nullptr;
+    if (fuse_ingest) {
+      // No later KV-only-ingest consumer reads d_Gb. Retain each FP32 gate
+      // expression and branch accumulation order; emit the same BF16 x.
+      k_gr_combine_b<true><<<(P * 2560 + 255) / 256, 256, 0, g_str>>>(
+          d_Gb, d_mRhatb, d_xb, g_cfg.d, g_cfg.branches, P, d_xbf16);
+      xf16_src = d_xb;
+      xf16_xs = xf16_K = g_cfg.d;
+      xf16_P = P;
+    } else {
+      k_sigmoid_inplace<<<(unsigned)(((size_t)P * 10240 + 255) / 256), 256, 0, g_str>>>(d_Gb, P * 10240);
+      k_gr_combine_b<<<(P * 2560 + 255) / 256, 256, 0, g_str>>>(
+          d_Gb, d_mRhatb, d_xb, g_cfg.d, g_cfg.branches, P);
+      if (xf16_src == d_xb) xf16_src = nullptr;
+    }
   }
   void mtp_gr_write_b(const std::string& prefix, int P) {
     char buf[128];
@@ -4734,19 +7002,28 @@ struct GpuModel {
       }
       k_index_q<<<dim3(P, 4), 128, 0, g_str>>>(d_iproj, d_minorm, d_iq, P,
                                                g_cfg.norm_eps, g_cfg.rope_theta,
-                                               nullptr, base, d_ropecs);
+                                               nullptr, base, d_ropecs, nullptr,
+                                               nullptr, d_iqh);
+      uint16_t* const mikh =
+          d_ikh ? d_ikh + (size_t)(g_cfg.layers / 4) * ik_layer_blocks * 128
+                : nullptr;
       int nb = (base + P) / 4, b0 = base / 4;
       if (nb > b0)
         k_index_pool<<<nb - b0, 128, 0, g_str>>>(d_iproj, d_minorm + 128, d_mik,
                                                  g_cfg.norm_eps,
                                                  g_cfg.rope_theta, base, d_miraw,
-                                                 d_ropecs, kvpt());
+                                                 d_ropecs, kvpt(), nullptr, mikh);
       k_index_ring<<<min(P, 4), 128, 0, g_str>>>(d_iproj, d_miraw, P, base);
       // paged: gather the keys contiguous for the scores (as trunk qsa_b)
       const float* skeys = d_mik;
+      const uint16_t* skeys16 = mikh;
       if (kv_paged && nb > 0 && std::max(2051, base) < base + P) {
         k_ik_gather<<<nb, 128, 0, g_str>>>(d_mik, d_ptab, d_ikg, nb);
         skeys = d_ikg;
+        if (mikh) {
+          k_ik_gather16<<<nb, 128, 0, g_str>>>(mikh, d_ptab, d_ikgh, nb);
+          skeys16 = d_ikgh;
+        }
       }
       const float one = 1.f, zero = 0.f;
       const int a0 = std::max(2051, base);
@@ -4763,13 +7040,28 @@ struct GpuModel {
         static const bool mtp_sgemm = getenv("GDEC_MTP_INDEX_SGEMM") != nullptr;
         if (index_fused2 && !mtp_sgemm && count >= 16 &&
             getenv("GDEC_INDEX_OLDSEL") == nullptr) {
+          int* const selrow = d_iselected + (size_t)(first - base) * 512;
+          if (index_f16()) {
+            uint16_t* const sc16 = (uint16_t*)d_iscores;
+            k_index_scores_wmma16<false>
+                <<<index_wmma16_grid(nb, count), 256, 0, g_str>>>(
+                    d_iqh + (size_t)(first - base) * 512, skeys16, sc16, nb,
+                    count, first);
+            if ((first + count) / 4 <= 8192)
+              k_index_select_rs<true, __half><<<count, 256, 0, g_str>>>(
+                  (const __half*)sc16, nb, selrow, first);
+            else
+              k_index_select_2p<__half><<<count, 256, 0, g_str>>>(
+                  (const __half*)sc16, nb, selrow, first);
+            first = nxt;
+            continue;
+          }
           if (index_score64)
             k_index_scores_t64<<<index_t64_grid(nb, count), 256, 0, g_str>>>(
                 d_iq + (size_t)(first - base) * 512, skeys, d_iscores, nb, count, first);
           else
             k_index_scores_tiled<<<dim3((nb + 31) / 32, (count + 15) / 16), 256, 0, g_str>>>(
                 d_iq + (size_t)(first - base) * 512, skeys, d_iscores, nb, count, first);
-          int* const selrow = d_iselected + (size_t)(first - base) * 512;
           if ((first + count) / 4 <= 8192)
             k_index_select_rs<true><<<count, 256, 0, g_str>>>(
                 d_iscores, nb, selrow, first);
@@ -4846,8 +7138,7 @@ struct GpuModel {
     snprintf(buf, sizeof buf, "%s.gate.weight", pfx);
     gemm(wview(ckpt.at(buf)), d_xb, d_routerb, P);
     int k = g_cfg.topk, E = g_cfg.experts, npairs = P * k;
-    k_router_topk<<<P, 512, 0, g_str>>>(d_routerb, d_topidsb, d_topwb,
-                                        g_cfg.experts, k);
+    router_topk(d_routerb, d_topidsb, d_topwb, P, k);
     if (gg_mtp_on()) {  // GGUF sidecar experts; overwrites d_moeaccb
       moe_gguf(g_ggx_mtp, d_xb, d_topidsb, d_topwb, d_moeaccb, P);
       mtp_moe_b_shared(P);
@@ -4867,7 +7158,7 @@ struct GpuModel {
     moe_routing.run(d_topidsb, d_topwb, d_tokidx, d_pweight, d_eoff, d_pairids,
                     P, k, E);
     int tasks = (npairs + 63) / 64 + E;
-    k_moe_tiles<<<1, 512, 0, g_str>>>(d_eoff, d_moetiles, d_moentiles, E);
+    k_moe_tiles<<<1, 512, 0, g_str>>>(d_eoff, d_moetiles, d_moentiles, E, 64);
     k_f32_to_bf16_v4<<<(unsigned)(((size_t)P * g_cfg.d / 4 + 255) / 256), 256, 0,
                        g_str>>>(d_xb, d_xbf16, g_cfg.d, P, g_cfg.d);
     k_moe_w4_up<true, true><<<dim3(g_cfg.moe_mid / MOE_CT, tasks), 256, 0,
@@ -4906,22 +7197,135 @@ struct GpuModel {
                       hipMemcpyDeviceToDevice, g_str));
   }
 
+  // An ingest needs only the single MTP layer's persistent K/V and indexer
+  // state. Query/attention outputs and the MLP stream have no consumer: the
+  // next mtp_input_1/b overwrites its input stream from committed trunk taps.
+  // Keep the retained projections, normalization, RoPE and stores identical
+  // to mtp_qsa_b; the real drafting step still runs the complete layer.
+  void mtp_qsa_kv_b(int P, int base) {
+    const char* pfx = "mtp.layers.0.self_attn";
+    char buf[128];
+    ensure_rope_tab(g_cfg.rope_theta, 64);
+    ensure_rope_cs(base, P);
+    if (!qsa_dense) {
+      if (index_f32) {
+        iproj_sgemm(d_miw, d_xb, d_iproj, P);
+      } else {
+        snprintf(buf, sizeof buf, "%s.indexer.index_qk_proj.weight", pfx);
+        gemm(wview(ckpt.at(buf)), d_xb, d_iproj, P);
+      }
+      int nb = (base + P) / 4, b0 = base / 4;
+      if (nb > b0)
+        k_index_pool<<<nb - b0, 128, 0, g_str>>>(d_iproj, d_minorm + 128, d_mik,
+                                                 g_cfg.norm_eps,
+                                                 g_cfg.rope_theta, base, d_miraw,
+                                                 d_ropecs, kvpt());
+      k_index_ring<<<min(P, 4), 128, 0, g_str>>>(d_iproj, d_miraw, P, base);
+    }
+    snprintf(buf, sizeof buf, "%s.k_proj.weight", pfx);
+    gemm(wview(ckpt.at(buf)), d_xb, d_kbb, P);
+    snprintf(buf, sizeof buf, "%s.v_proj.weight", pfx);
+    gemm(wview(ckpt.at(buf)), d_xb, d_vbb, P);
+    snprintf(buf, sizeof buf, "%s.k_norm.weight", pfx);
+    float* knw = ensure_norm256(buf);
+    k_qsa_kprep<false><<<dim3(2, P), 256, 0, g_str>>>(d_kbb, knw, d_kbb,
+                                                      nullptr, g_cfg.norm_eps,
+                                                      base, d_ropecs);
+    if (qsa_kv_fp32) {
+      kv_rows_store(d_mkcf, d_kbb, base, P);
+      kv_rows_store(d_mvcf, d_vbb, base, P);
+    } else {
+      kv_runs(base, base + P, KV_PAGE, [&](int lr, size_t pr, int n) {
+        const size_t so = (size_t)(lr - base) * 512;
+        const unsigned g = (unsigned)(((size_t)n * 128 + 255) / 256);
+        k_f32_to_bf16_v4<<<g, 256, 0, g_str>>>(d_kbb + so, d_mkcb + pr * 512, 512, n,
+                                               512);
+        k_f32_to_bf16_v4<<<g, 256, 0, g_str>>>(d_vbb + so, d_mvcb + pr * 512, 512, n,
+                                               512);
+      });
+    }
+  }
+
   void mtp_ingest_b(const float* taps, const std::vector<int>& toks, int P,
-                    int base) {
+                    int base, const uint16_t* taps_bf16 = nullptr,
+                    bool normal_prompt = false) {
     if (P < 1) return;
+    if (mtp_tail_begin > 0 && base < mtp_tail_begin)
+      throw std::runtime_error("[mtp-tail] ingest crosses missing prefix");
     kv_prepare(base, base + P);  // B0: MTP rows live in the shared pool
+    static const bool profile_ingest = [] {
+      const char* e = getenv("GDEC_MTP_INGEST_PROFILE");
+      return e && e[0] == '1';
+    }();
+    // Timing events also need release if a C++ allocation/validation throws
+    // between creation and the normal end-of-ingest cleanup. CK failures
+    // retain the existing process-exit policy. No HIP calls when disabled.
+    struct IngestEventOwner {
+      bool live;
+      hipEvent_t events[4] = {};
+      explicit IngestEventOwner(bool enabled) : live(enabled) {}
+      void release() noexcept {
+        if (!live) return;
+        for (auto& ev : events) {
+          if (!ev) continue;
+          CK(hipEventDestroy(ev));
+          ev = nullptr;
+        }
+        live = false;
+      }
+      ~IngestEventOwner() noexcept { release(); }
+      IngestEventOwner(const IngestEventOwner&) = delete;
+      IngestEventOwner& operator=(const IngestEventOwner&) = delete;
+    } ingest_events(profile_ingest);
+    auto& ingest_ev = ingest_events.events;
+    if (profile_ingest) {
+      for (auto& ev : ingest_ev) CK(hipEventCreate(&ev));
+      CK(hipEventRecord(ingest_ev[0], g_str));
+    }
     CK(hipMemcpyAsync(d_tokarr, toks.data(), P * 4, hipMemcpyHostToDevice,
                       g_str));
-    mtp_input_b(taps, P);
+    mtp_input_b(taps, P, taps_bf16, normal_prompt);
+    if (profile_ingest) CK(hipEventRecord(ingest_ev[1], g_str));
     xf16_src = nullptr;
-    mtp_gr_read_b("mtp.layers.0.attn_hyper_connection", P);
-    mtp_qsa_b(P, base);
-    mtp_gr_write_b("mtp.layers.0.attn_hyper_connection", P);
-    mtp_gr_read_b("mtp.layers.0.mlp_hyper_connection", P);
-    mtp_moe_b(P);
-    mtp_gr_write_b("mtp.layers.0.mlp_hyper_connection", P);
+    static const bool kv_only = [] {
+      const char* e = getenv("GDEC_MTP_INGEST_KV_ONLY");
+      return e && e[0] == '1';
+    }();
+    static const bool fused_ingest = [] {
+      const char* e = getenv("GDEC_MTP_INGEST_FUSED");
+      return e && e[0] == '1';
+    }();
+    mtp_gr_read_b("mtp.layers.0.attn_hyper_connection", P,
+                  kv_only && fused_ingest);
+    if (profile_ingest) CK(hipEventRecord(ingest_ev[2], g_str));
+    if (kv_only) {
+      mtp_qsa_kv_b(P, base);
+    } else {
+      mtp_qsa_b(P, base);
+      mtp_gr_write_b("mtp.layers.0.attn_hyper_connection", P);
+      mtp_gr_read_b("mtp.layers.0.mlp_hyper_connection", P);
+      mtp_moe_b(P);
+      mtp_gr_write_b("mtp.layers.0.mlp_hyper_connection", P);
+    }
     mtp_pos = base + P;
     CK(hipMemcpyAsync(d_mpos, &mtp_pos, 4, hipMemcpyHostToDevice, g_str));
+    if (profile_ingest) {
+      CK(hipEventRecord(ingest_ev[3], g_str));
+      // Diagnostic-only synchronization. Normal requests never enter this.
+      CK(hipEventSynchronize(ingest_ev[3]));
+      float input_ms = 0.f, gr_ms = 0.f, state_ms = 0.f, total_ms = 0.f;
+      CK(hipEventElapsedTime(&input_ms, ingest_ev[0], ingest_ev[1]));
+      CK(hipEventElapsedTime(&gr_ms, ingest_ev[1], ingest_ev[2]));
+      CK(hipEventElapsedTime(&state_ms, ingest_ev[2], ingest_ev[3]));
+      CK(hipEventElapsedTime(&total_ms, ingest_ev[0], ingest_ev[3]));
+      fprintf(stderr,
+              "[mtp-ingest-prof] base=%d P=%d kv_only=%d fused=%d "
+              "input_ms=%.6f gr_ms=%.6f state_ms=%.6f total_ms=%.6f\n",
+              base, P, (int)kv_only, (int)(kv_only && fused_ingest),
+              input_ms, gr_ms, state_ms, total_ms);
+      ingest_events.release();  // same successful-path cleanup point
+    }
+    mtp_state_audit(true, base, P, -1, false, 0, &toks);
   }
 
   // Acceptance-rate harness: after prefill_batch(prompt) with tap capture,
@@ -4959,19 +7363,19 @@ struct GpuModel {
   }
 
   // =================== MTP speculative loop (Phase B) ========================
-  // gr_bf16 shims: d_Rb rows are bf16 under GDEC_GR_BF16, but the MTP ingest
+  // batch_bf16() shims: d_Rb rows are bf16 under GDEC_GR_BF16, but the MTP ingest
   // path and the decode state d_R are fp32. spec_taps stages rows 0..P-1 as
   // fp32 in d_Rhatb (scratch outside prefill; consumed by mtp_input_b before
   // anything else touches it).
   const float* spec_taps(int P) {
-    if (!gr_bf16) return d_Rb;
+    if (!batch_bf16()) return d_Rb;
     uint64_t n = (uint64_t)P * 10240;
     k_bf16_to_f32<<<(unsigned)((n + 255) / 256), 256, 0, g_str>>>(
         (const uint16_t*)d_Rb, d_Rhatb, n);
     return d_Rhatb;
   }
   void restore_dR_row(int d) {
-    if (gr_bf16)
+    if (batch_bf16())
       k_bf16_to_f32<<<(10240 + 255) / 256, 256, 0, g_str>>>(
           (const uint16_t*)d_Rb + (size_t)d * 10240, d_R, 10240);
     else
@@ -4993,6 +7397,8 @@ struct GpuModel {
   void batch_logits_device(int P) {
     gr_read_b("hyper_connection_mixer", P);
     const WView& lw = wview(ckpt.at("lm_head.weight"));
+    if (ggd_dtype(lw.dtype) && P <= 48 &&
+        gemv_multi_q4cp(lw, d_xb, d_logits_b, P, 2560)) return;
     // The multi-row kernel is specialized for up to eight rows. Chunk larger
     // ngram proposals into groups of eight so lm_head weights are streamed
     // once per group instead of once per row.
@@ -5000,7 +7406,8 @@ struct GpuModel {
       const int q = std::min(8, P - off);
       const bool ok = gemv_multi_q4cp(
           lw, d_xb + (size_t)off * 2560,
-          d_logits_b + (size_t)off * g_cfg.vocab, q, 2560);
+          d_logits_b + (size_t)off * g_cfg.vocab, q, 2560, false,
+          serial_order_mr_active());
       if (!ok) {
         for (int r = 0; r < q; r++) {
           gemv(lw, d_xb + (size_t)(off + r) * 2560,
@@ -5031,7 +7438,7 @@ struct GpuModel {
         int count = std::min(8, rows - group);
         if (!gemv_multi_q4cp(lw, d_xb + (size_t)(off + group) * 2560,
                               d_logits_b + (size_t)group * g_cfg.vocab,
-                              count, 2560)) {
+                              count, 2560, false, serial_order_mr_active())) {
           for (int row = 0; row < count; row++)
             gemv(lw, d_xb + (size_t)(off + group + row) * 2560,
                  d_logits_b + (size_t)(group + row) * g_cfg.vocab);
@@ -5052,6 +7459,7 @@ struct GpuModel {
     host.resize((size_t)n * g_cfg.vocab);
     if (!n) return;
     gr_read_b("hyper_connection_mixer", P);
+    numerical_trace("head-in",g_cfg.layers,0,d_xb,P,g_cfg.d);
     const WView& lw = wview(ckpt.at("lm_head.weight"));
     for (int off = first; off < first + n; off += 64) {
       int rows = std::min(64, first + n - off);
@@ -5059,7 +7467,7 @@ struct GpuModel {
         int count = std::min(8, rows - group);
         if (!gemv_multi_q4cp(lw, d_xb + (size_t)(off + group) * 2560,
                               d_logits_b + (size_t)group * g_cfg.vocab,
-                              count, 2560)) {
+                              count, 2560, false, serial_order_mr_active())) {
           for (int row = 0; row < count; row++)
             gemv(lw, d_xb + (size_t)(off + group + row) * 2560,
                  d_logits_b + (size_t)(group + row) * g_cfg.vocab);
@@ -5075,15 +7483,68 @@ struct GpuModel {
     batch_logits_device(P);
     argmax_rows(d_logits_b, g_cfg.vocab, P, d_amx_cand, d_argmax_arr, g_str);
     CK(hipMemcpy(host, d_argmax_arr, P * 4, hipMemcpyDeviceToHost));
+    diag_logits(d_logits_b, P, pos - P + 1, "verify");
   }
+
+  // Read-only first-divergence probe. Position counts the predicted token in
+  // the full prompt+generation sequence, starting at zero.
+  void diag_logits(const float* logits, int rows, int base, const char* tag) {
+    static const int target = getenv("GDEC_DIAG_LOGITS") ? atoi(getenv("GDEC_DIAG_LOGITS")) : -1;
+    if(target < 0 || base > target + 2 || base + rows <= target - 2) return;
+    std::vector<float> values(g_cfg.vocab);
+    for(int r=0;r<rows;r++) {
+      if(base+r < target-2 || base+r > target+2) continue;
+      CK(hipMemcpy(values.data(), logits+(size_t)r*g_cfg.vocab,
+                   values.size()*sizeof(float), hipMemcpyDeviceToHost));
+      int a=0,b=1;
+      if(values[b]>values[a])std::swap(a,b);
+      for(int i=2;i<g_cfg.vocab;i++) {
+        if(values[i]>values[a]) { b=a; a=i; }
+        else if(values[i]>values[b]) b=i;
+      }
+      fprintf(stderr,"[diag-logits] %s predict=%d top1=%d %.8f top2=%d %.8f margin=%.8f\n",
+              tag,base+r,a,values[a],b,values[b],values[a]-values[b]);
+    }
+  }
+
+  // The complete verify/accept/replay transaction shares one residual layout.
+  // spec_fp32_active is swapped with the sequence at scheduler handoffs.
+  struct SpecFp32Guard {
+    GpuModel& m; bool saved; bool active; int slot;
+    explicit SpecFp32Guard(GpuModel& model):m(model),saved(model.spec_fp32_active),
+      active(model.spec_precision_aligned ||
+             (getenv("GDEC_SPEC_FP32") && !env_zero("GDEC_SPEC_FP32"))),
+      slot(model.bound_) {
+      if (!active) return;
+      m.spec_fp32_active=true; m.xf16_src=nullptr; m.injp_cur=-1;
+    }
+    ~SpecFp32Guard() {
+      if (!active) return;
+      if (m.bound_ == slot) {
+        m.spec_fp32_active=saved; m.xf16_src=nullptr; m.injp_cur=-1;
+      } else {
+        m.slots_[(size_t)slot].spec_fp32_active=saved;
+      }
+    }
+    SpecFp32Guard(const SpecFp32Guard&) = delete;
+    SpecFp32Guard& operator=(const SpecFp32Guard&) = delete;
+  };
+  // Exception-safe phase markers; shared snapshots may not outlive a phase.
+  struct VerifyPhase {
+    bool& flag; bool saved;
+    explicit VerifyPhase(bool& f):flag(f),saved(f) { flag=true; }
+    ~VerifyPhase() { flag=saved; }
+    VerifyPhase(const VerifyPhase&) = delete;
+    VerifyPhase& operator=(const VerifyPhase&) = delete;
+  };
 
   // ---- GPU sampling prep (spec sampling fast path) ----
   // Corrections (bias/penalties) and the top-k pre-filter of
   // HostSampler::prepare run on device; only k (id, logit) pairs per row come
   // back and the host replays the remaining filter chain on them. The
-  // distribution is unchanged; candidate order is (value desc, id asc)
-  // instead of nth_element's arbitrary order, so same-seed draws can differ
-  // from the dense path (allowed: nth_element never promised an order).
+  // top-k support/order matches HostSampler: corrected raw logit descending,
+  // token id ascending. Selection happens before expf rounding in both paths.
+  // Different forward kernels can still supply slightly different logits.
   template <typename Sampler>
   bool sms_gpu_active(const Sampler& s) const {
     static const bool off =
@@ -5126,6 +7587,13 @@ struct GpuModel {
       h_sm_ci.push_back(b.first);
       h_sm_cv.push_back(b.second);
     }
+    // Finish growing the staging vectors before enqueuing copies that read them.
+    if (sm_nh) {
+      for (auto& h : s.hist) {
+        h_sm_ci.push_back(h.first);
+        h_sm_cv.push_back(s.presence + s.frequency * (float)h.second);
+      }
+    }
     if (sm_nb) {
       CK(hipMemcpyAsync(d_sm_bids, h_sm_ci.data(), sm_nb * 4,
                         hipMemcpyHostToDevice, g_str));
@@ -5133,10 +7601,6 @@ struct GpuModel {
                         hipMemcpyHostToDevice, g_str));
     }
     if (sm_nh) {
-      for (auto& h : s.hist) {
-        h_sm_ci.push_back(h.first);
-        h_sm_cv.push_back(s.presence + s.frequency * (float)h.second);
-      }
       CK(hipMemcpyAsync(d_sm_hids, h_sm_ci.data() + sm_nb, sm_nh * 4,
                         hipMemcpyHostToDevice, g_str));
       CK(hipMemcpyAsync(d_sm_hvals, h_sm_cv.data() + sm_nb, sm_nh * 4,
@@ -5147,11 +7611,9 @@ struct GpuModel {
 
   // Per-row draft-prefix penalties. Walk row a (flat draft index base_off+a)
   // is only prepared when drafts[0..base_off+a) were all drawn before it, so
-  // its penalty hist counts include exactly those. An id already in the base
-  // hist gains only frequency * extra (presence came with the shared list);
-  // a new id costs presence + frequency * count. The shared+prefix split
-  // rounds differently from prepare()'s single merged subtraction by ~1 ulp;
-  // the sampling path is distribution-gated, not bit-gated.
+  // its penalty hist counts include exactly those. Store each prefix id's
+  // complete merged penalty, computed from integer counts as in prepare();
+  // k_corr_apply subtracts it once from the post-bias, pre-penalty logit.
   // Returns whether any prefix list is nonempty.
   template <typename Sampler>
   bool sms_prefix_upload(const Sampler& s, const int* drafts, int base_off,
@@ -5167,6 +7629,7 @@ struct GpuModel {
       int used = 0;
       int* rids = h_sm_pi.data() + (size_t)a * SMS_PCAP;
       float* rvals = h_sm_pv.data() + (size_t)a * SMS_PCAP;
+      int counts[SMS_PCAP] = {};
       for (int j = 0; j < nd; j++) {
         const int id = drafts[j];
         int slot = -1;
@@ -5175,9 +7638,13 @@ struct GpuModel {
         if (slot < 0) {
           slot = used++;
           rids[slot] = id;
-          rvals[slot] = s.hist.count(id) ? 0.0f : s.presence;
         }
-        rvals[slot] += s.frequency;
+        counts[slot]++;
+      }
+      for (int u = 0; u < used; u++) {
+        const auto h = s.hist.find(rids[u]);
+        const int count = counts[u] + (h == s.hist.end() ? 0 : h->second);
+        rvals[u] = s.presence + s.frequency * (float)count;
       }
       pn[a] = used;
       if (used) any = true;
@@ -5200,18 +7667,22 @@ struct GpuModel {
   // or read a pristine copy -- hence the scratch bounce when corrections
   // exist).
   bool sms_topk_rows(float* x, int stride, int rows, int k, bool use_pfx,
-                     int* out_ids, float* out_vals) {
+                     int* out_ids, float* out_vals, float* correction_scratch = nullptr) {
+    if (rows < 1 || rows > SMS_ROWS) return false;
     float* src = x;
     if (sm_nb > 0 || sm_nh > 0 || use_pfx) {
-      if (!d_sm_scratch)
-        DALLOC(&d_sm_scratch, (size_t)SMS_ROWS * g_cfg.vocab * 4);
-      CK(hipMemcpyAsync(d_sm_scratch, x, (size_t)rows * stride * 4,
+      if (!correction_scratch) {
+        if (!d_sm_scratch)
+          DALLOC(&d_sm_scratch, (size_t)SMS_ROWS * g_cfg.vocab * 4);
+        correction_scratch = d_sm_scratch;
+      }
+      CK(hipMemcpyAsync(correction_scratch, x, (size_t)rows * stride * 4,
                         hipMemcpyDeviceToDevice, g_str));
       k_corr_apply<<<dim3(1, rows), 256, 0, g_str>>>(
-          d_sm_scratch, stride, d_sm_bids, d_sm_bvals, sm_nb, d_sm_hids,
+          correction_scratch, stride, d_sm_bids, d_sm_bvals, sm_nb, d_sm_hids,
           d_sm_hvals, sm_nh, d_sm_pids, d_sm_pvals,
           use_pfx ? d_sm_pn : nullptr, SMS_PCAP);
-      src = d_sm_scratch;
+      src = correction_scratch;
     }
     k_tk_init<<<rows, 32, 0, g_str>>>(d_sm_ctrl, k);
     CK(hipMemsetAsync(d_sm_hist, 0, (size_t)rows * 4096 * sizeof(unsigned),
@@ -5229,19 +7700,39 @@ struct GpuModel {
     k_tk_collect<<<dim3(8, rows), 256, 0, g_str>>>(
         src, stride, stride, d_sm_ctrl, d_sm_cand_ids, d_sm_cand_vals,
         d_sm_cand_n, SMS_TCAP);
-    std::vector<int> cn(rows);
-    CK(hipMemcpy(cn.data(), d_sm_cand_n, rows * 4, hipMemcpyDeviceToHost));
+    int counts[SMS_ROWS];
+    const int* cn = counts;
+    const int* candidate_ids = nullptr;
+    const float* candidate_values = nullptr;
+#ifdef _WIN32
+    // The sampler owns the current slot until the readback and draw finish.
+    // g_str is non-null while building a decode graph.
+    if (h_sm_readback && !g_str) {
+      k_tk_readback<<<rows, 128, 0, g_str>>>(d_sm_cand_n, d_sm_cand_ids,
+                                             d_sm_cand_vals, d_sm_readback);
+      CK(hipGetLastError());
+      CK(hipStreamSynchronize(g_str));
+      cn = h_sm_readback->counts;
+      candidate_ids = h_sm_readback->ids;
+      candidate_values = h_sm_readback->values;
+    } else
+#endif
+      CK(hipMemcpy(counts, d_sm_cand_n, rows * sizeof(int), hipMemcpyDeviceToHost));
     for (int r = 0; r < rows; r++)
       if (cn[r] < k || cn[r] > SMS_TCAP) return false;
-    CK(hipMemcpy(h_sm_ids.data(), d_sm_cand_ids, (size_t)rows * SMS_TCAP * 4,
-                 hipMemcpyDeviceToHost));
-    CK(hipMemcpy(h_sm_vals.data(), d_sm_cand_vals,
-                 (size_t)rows * SMS_TCAP * 4, hipMemcpyDeviceToHost));
+    if (!candidate_ids) {
+      CK(hipMemcpy(h_sm_ids.data(), d_sm_cand_ids, (size_t)rows * SMS_TCAP * sizeof(int),
+                   hipMemcpyDeviceToHost));
+      CK(hipMemcpy(h_sm_vals.data(), d_sm_cand_vals, (size_t)rows * SMS_TCAP * sizeof(float),
+                   hipMemcpyDeviceToHost));
+      candidate_ids = h_sm_ids.data();
+      candidate_values = h_sm_vals.data();
+    }
     std::vector<int> ord;
     for (int r = 0; r < rows; r++) {
       const int m = cn[r];
-      const int* ids = h_sm_ids.data() + (size_t)r * SMS_TCAP;
-      const float* vals = h_sm_vals.data() + (size_t)r * SMS_TCAP;
+      const int* ids = candidate_ids + (size_t)r * SMS_TCAP;
+      const float* vals = candidate_values + (size_t)r * SMS_TCAP;
       ord.resize(m);
       for (int j = 0; j < m; j++) ord[j] = j;
       std::sort(ord.begin(), ord.end(), [&](int a, int b) {
@@ -5254,6 +7745,22 @@ struct GpuModel {
       }
     }
     return true;
+  }
+
+  // Serial decode has no live verify rows. Borrow the first d_logits_b row
+  // for corrections so a failed top-k can still sample pristine d_logits.
+  template <typename Sampler>
+  int sample_serial(Sampler& s, std::vector<float>& dense, float* lp) {
+    static const bool enabled = !env_zero("QWENOX_SMS_SERIAL");
+    if (enabled && sms_gpu_active(s) && sms_round_shared(s) &&
+        sms_topk_rows(d_logits, g_cfg.vocab, 1, s.top_k, false,
+                      sms_out_ids.data(), sms_out_vals.data(), d_logits_b)) {
+      typename Sampler::SDist dist;
+      sms_prep(s, 0, true, dist);
+      return s.draw_sparse(dist, lp, true);
+    }
+    get_logits(dense);
+    return s.sample(dense, lp);
   }
 
   // prepare_sparse on candidate row `row` (draft: row 0 of the d_logits
@@ -5297,6 +7804,7 @@ struct GpuModel {
 
   std::vector<int> spec_loop_ngram(int cur, int gen, int gamma,
       const std::function<bool(int)>& emit = nullptr) {
+    SpecFp32Guard precision(*this);
     last_spec_rounds = last_spec_commit = last_spec_rollbacks = last_spec_proposed = 0;
     live_spec_rounds = live_spec_commits = live_spec_proposed = 0;
     std::vector<int> out;
@@ -5315,13 +7823,13 @@ struct GpuModel {
       return nx;
     };
     auto verify = [&](const std::vector<int>& tokens, int base) {
-      ngram_verify_active = true;
+      { VerifyPhase phase(ngram_verify_active);
       prefill_batch(tokens, base, ngram_legacy_final, true);
-      ngram_verify_active = false;
+      }
       if (!ple_on) chist.insert(chist.end(), tokens.begin(), tokens.end());
     };
     while ((int)out.size() < gen && pos < maxctx) {
-      yield_point();  // round top: only persistent slot state is live
+      spec_round_yield(maxg + 1);  // round top: no shared checkpoint is live
       if (chist.size() != (size_t)pos)
         throw std::runtime_error("ngram: token history and trunk position disagree");
       ngram.observe(chist);
@@ -5385,10 +7893,10 @@ struct GpuModel {
       live_spec_proposed = last_spec_proposed;
       if (stop) break;
     }
-    last_spec_commit = (int)out.size();
+    last_spec_commit = accepted + last_spec_rounds;
     fprintf(stderr, "%s ngram: tokens=%d rounds=%d accepted=%d proposed=%d "
                     "fallback=%d rollbacks=%d verify=%.1fms replay=%.1fms\n",
-            log_ts(), last_spec_commit, last_spec_rounds, accepted,
+            log_ts(), (int)out.size(), last_spec_rounds, accepted,
             last_spec_proposed, fallback, last_spec_rollbacks, verify_ms,
             replay_ms);
     return out;
@@ -5532,6 +8040,58 @@ struct GpuModel {
     }
   };
 
+  static bool spec_skip_unused_final_enabled() {
+    static const bool enabled = [] {
+      const char* e = getenv("GDEC_SPEC_SKIP_UNUSED_FINAL");
+      return e && e[0] == '1';
+    }();
+    return enabled;
+  }
+
+  // The caller-owned verify token buffer must outlive its queued H2D even
+  // when host allocations or validation throw before the normal readback.
+  // Declared after vt at the four call sites, so unwinding drains the stream
+  // before vt is destroyed. The successful path performs no HIP operation.
+  struct SpecVerifyExceptionSync {
+    const bool enabled;
+    const int exceptions;
+    const hipStream_t stream;
+    explicit SpecVerifyExceptionSync(bool active)
+        : enabled(active), exceptions(std::uncaught_exceptions()), stream(g_str) {}
+    ~SpecVerifyExceptionSync() noexcept {
+      if (enabled && std::uncaught_exceptions() > exceptions)
+        CK(hipStreamSynchronize(stream));
+    }
+    SpecVerifyExceptionSync(const SpecVerifyExceptionSync&) = delete;
+    SpecVerifyExceptionSync& operator=(const SpecVerifyExceptionSync&) = delete;
+  };
+
+  // These callers consume batched logits immediately after verification.
+  // Avoid an unused single-row mixer/head/argmax and its D2H barrier, while
+  // retaining all trunk state writes. The caller-owned token vector MUST
+  // remain alive through the following batch argmax/logits/top-k readback.
+  void mtp_verify_prefill(const std::vector<int>& tokens, int base) {
+    const int P = (int)tokens.size();
+    if (spec_skip_unused_final_enabled() && spec_snap && !mtp_tap_capture &&
+        prog_total == 0 && P > 0 && P <= maxbatch && P <= maxbatch_cap) {
+      // The round's shared snapshot is already live. Never reschedule here:
+      // spec_round_yield must obtain an adequate workspace before saving it.
+      if (P > conc_rmax_ &&
+          g_borrow_light.load(std::memory_order_acquire))
+        throw std::runtime_error(
+            "MTP verify head-skip cannot use borrowed workspace: verify rows=" +
+            std::to_string(P) + " exceeds conc_rmax=" +
+            std::to_string(conc_rmax_) +
+            "; retry with head-skip disabled or increase GDEC_CONC_RMAX");
+      // Do not use prefill_batch(final=false) here: its temporary chunk
+      // vector would die before the async token H2D has necessarily drained.
+      // No inter-chunk yield or prompt MTP tap ingest is needed for this path.
+      prefill_chunk(tokens, base, false, true);
+    } else {
+      prefill_batch(tokens, base, true, true);
+    }
+  }
+
   // Speculative decode driver. cur = emitted token for position pos (trunk
   // state processed through pos-1, MTP KV covers 0..pos-2). Greedy accept:
   // draft j committed iff it equals the trunk argmax at its verify row; the
@@ -5540,6 +8100,7 @@ struct GpuModel {
   // false aborts the loop early (serve: eos/cancel/streaming).
   std::vector<int> spec_loop(int cur, int gen, int gamma,
                              const std::function<bool(int)>& emit = nullptr) {
+    SpecFp32Guard precision(*this);
     last_spec_rounds = last_spec_commit = last_spec_rollbacks = 0;
     live_spec_rounds = live_spec_commits = live_spec_proposed = 0;
     std::vector<int> out;
@@ -5547,14 +8108,14 @@ struct GpuModel {
     GammaCtl gctl(gamma, false);
     std::vector<int> drafts(8), v(9);
     int depth_hits[8] = {0}, depth_tot[8] = {0};
-    int rounds = 0, rollbacks = 0;
+    int rounds = 0, rollbacks = 0, spec_accepted = 0;
     double t_draft = 0, t_verify = 0, t_roll = 0, t_ingest = 0;
     auto ms = [](auto a, auto b) {
       return std::chrono::duration<double, std::milli>(b - a).count();
     };
     auto T0 = std::chrono::steady_clock::now();
     while ((int)out.size() < gen) {
-      yield_point();  // round top: mtp_pos == pos-1, d_R == h_{pos-1}
+      spec_round_yield(9);  // round top: mtp_pos == pos-1, d_R == h_{pos-1}
       int q = pos - 1;  // trunk processed through q
       int g = std::min(gctl.cur, gen - (int)out.size());
       size_t chist_sz = chist.size();
@@ -5582,9 +8143,11 @@ struct GpuModel {
       vt.reserve(g + 1);
       vt.push_back(cur);
       for (int j = 0; j < g; j++) vt.push_back(drafts[j]);
-      spec_snap = true;  // capture per-row rollback snapshots during verify
-      prefill_batch(vt, q + 1, true, true);
-      spec_snap = false;
+      SpecVerifyExceptionSync verify_exception_sync(
+          spec_skip_unused_final_enabled());
+      { VerifyPhase phase(spec_snap);
+      mtp_verify_prefill(vt, q + 1);
+      }
       batch_argmax(g + 1, v.data());
       if (!spec_force.empty())  // v[j] predicts out[out.size() + j]
         for (int j = 0; j <= g; j++)
@@ -5614,9 +8177,6 @@ struct GpuModel {
       }
       gctl.update(g, a);
       rounds++;
-      live_spec_rounds = rounds;
-      live_spec_proposed += g;
-      live_spec_commits = (int)out.size();  // pre-emit; one round of lag is fine
       // emit() streams each committed token as it lands; returning false
       // stops the round and leaves THIS token out of the trunk state (eos,
       // or cancel after it was streamed — the next turn re-ingests it via
@@ -5631,6 +8191,10 @@ struct GpuModel {
       }
       for (int j = 0; j < d; j++) out.push_back(drafts[j]);
       if (keep_v) out.push_back(v[a]);
+      spec_accepted += d;
+      live_spec_rounds = rounds;
+      live_spec_proposed += g;
+      live_spec_commits = spec_accepted + rounds;
       auto t3 = std::chrono::steady_clock::now();
       if (!stop && d == g) {
         cur = v[g];  // full accept; state already at q+1+g
@@ -5696,7 +8260,7 @@ struct GpuModel {
             "\nspec: %d tokens in %.2f s = %.1f tok/s | rounds=%d commit/round=%.2f "
             "rollbacks=%d\n",
             (int)out.size(), sec, out.size() / sec, rounds,
-            (double)out.size() / rounds, rollbacks);
+            rounds ? (double)(spec_accepted + rounds) / rounds : 0.0, rollbacks);
     fprintf(stderr, "spec depth acc:");
     for (int j = 0; j < 8 && depth_tot[j]; j++)
       fprintf(stderr, " %d:%.3f", j + 1, (double)depth_hits[j] / depth_tot[j]);
@@ -5706,7 +8270,7 @@ struct GpuModel {
             t_draft, t_verify, t_roll, t_ingest);
     gctl.report("spec");
     last_spec_rounds = rounds;
-    last_spec_commit = (int)out.size();
+    last_spec_commit = spec_accepted + rounds;
     last_spec_proposed = live_spec_proposed;
     last_spec_rollbacks = rollbacks;
     return out;
@@ -5720,6 +8284,7 @@ struct GpuModel {
   // MTP KV covers 0..pos-2, d_R = h_{pos-1} pending pairing with cur.
   std::vector<int> spec_loop_chain(int cur, int gen, int gamma,
       const std::function<bool(int)>& emit = nullptr) {
+    SpecFp32Guard precision(*this);
     last_spec_rounds = last_spec_commit = last_spec_rollbacks =
         last_spec_proposed = 0;
     live_spec_rounds = live_spec_commits = live_spec_proposed = 0;
@@ -5742,14 +8307,14 @@ struct GpuModel {
           std::chrono::steady_clock::now() - t).count();
     };
     auto verify_ng = [&](const std::vector<int>& tokens, int base) {
-      ngram_verify_active = true;
+      { VerifyPhase phase(ngram_verify_active);
       prefill_batch(tokens, base, ngram_legacy_final, true);
-      ngram_verify_active = false;
+      }
       if (!ple_on) chist.insert(chist.end(), tokens.begin(), tokens.end());
     };
     auto T0 = std::chrono::steady_clock::now();
     while ((int)out.size() < gen && pos < maxctx) {
-      yield_point();  // round top: only persistent slot state is live
+      spec_round_yield(std::max(maxg + 1, 9));  // ngram or up to 8 MTP drafts
       if (chist.size() != (size_t)pos)
         throw std::runtime_error(
             "chain: token history and trunk position disagree");
@@ -5947,9 +8512,11 @@ struct GpuModel {
         vt.reserve(g + 1);
         vt.push_back(cur);
         for (int j = 0; j < g; j++) vt.push_back(drafts[j]);
-        spec_snap = true;  // capture per-row rollback snapshots during verify
-        prefill_batch(vt, q + 1, true, true);
-        spec_snap = false;
+        SpecVerifyExceptionSync verify_exception_sync(
+            spec_skip_unused_final_enabled());
+        { VerifyPhase phase(spec_snap);
+        mtp_verify_prefill(vt, q + 1);
+        }
         batch_argmax(g + 1, v.data());
         verify_ms += elapsed(t0);
         int a = 0;
@@ -6020,21 +8587,21 @@ struct GpuModel {
       }
       ++last_spec_rounds;
       live_spec_rounds = last_spec_rounds;
-      live_spec_commits = (int)out.size();
+      live_spec_commits = accepted + last_spec_rounds;
       live_spec_proposed = last_spec_proposed;
       if (stop) break;
     }
     double sec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - T0)
             .count();
-    last_spec_commit = (int)out.size();
+    last_spec_commit = accepted + last_spec_rounds;
     last_spec_rollbacks = ng_roll + mtp_roll;
     fprintf(stderr,
             "%s chain: %d tokens in %.2f s = %.1f tok/s | rounds=%d (ngram=%d "
             "mtp=%d) commit/round=%.2f accepted=%d proposed=%d rollbacks=%d\n",
             log_ts(), (int)out.size(), sec, sec > 0 ? out.size() / sec : 0.0,
             last_spec_rounds, ng_rounds, mtp_rounds,
-            last_spec_rounds ? (double)out.size() / last_spec_rounds : 0.0,
+            last_spec_rounds ? (double)last_spec_commit / last_spec_rounds : 0.0,
             accepted, last_spec_proposed, last_spec_rollbacks);
     if (mtp_rounds) {
       fprintf(stderr, "chain mtp depth acc:");
@@ -6054,6 +8621,7 @@ struct GpuModel {
   std::vector<int> spec_loop_sample(
       int cur, int gen, int gamma, Sampler& sampler,
       const std::function<bool(int, float)>& emit = nullptr) {
+    SpecFp32Guard precision(*this);
     last_spec_rounds = last_spec_commit = last_spec_rollbacks = 0;
     live_spec_rounds = live_spec_commits = live_spec_proposed = 0;
     std::vector<int> out;
@@ -6063,14 +8631,14 @@ struct GpuModel {
     std::vector<float> draft_lps(8), verify_logits, p_row(g_cfg.vocab);
     std::vector<std::vector<float>> q_rows(8);
     int depth_hits[8] = {0}, depth_tot[8] = {0};
-    int rounds = 0, rollbacks = 0;
+    int rounds = 0, rollbacks = 0, spec_accepted = 0;
     double t_draft = 0, t_verify = 0, t_roll = 0, t_ingest = 0;
     auto ms = [](auto a, auto b) {
       return std::chrono::duration<double, std::milli>(b - a).count();
     };
     auto T0 = std::chrono::steady_clock::now();
     while ((int)out.size() < gen) {
-      yield_point();  // round top: mtp_pos == pos-1, d_R == h_{pos-1}
+      spec_round_yield(9);  // round top: mtp_pos == pos-1, d_R == h_{pos-1}
       int q = pos - 1;
       int g = std::min(gctl.cur, gen - (int)out.size());
       size_t chist_sz = chist.size();
@@ -6129,9 +8697,11 @@ struct GpuModel {
       vt.reserve(g + 1);
       vt.push_back(cur);
       for (int j = 0; j < g; j++) vt.push_back(drafts[j]);
-      spec_snap = true;
-      prefill_batch(vt, q + 1, true, true);
-      spec_snap = false;
+      SpecVerifyExceptionSync verify_exception_sync(
+          spec_skip_unused_final_enabled());
+      { VerifyPhase phase(spec_snap);
+      mtp_verify_prefill(vt, q + 1);
+      }
       bool smg_v = false;
       if (smg) {
         const bool pfx = sms_prefix_upload(sampler, drafts.data(), 0, g + 1);
@@ -6211,9 +8781,6 @@ struct GpuModel {
       }
       gctl.update(g, a);
       rounds++;
-      live_spec_rounds = rounds;
-      live_spec_proposed += g;
-      live_spec_commits = (int)out.size();  // pre-emit; one round of lag is fine
 
       int d = a, stopped_token = -1;
       bool stop = false, keep_next = true;
@@ -6239,6 +8806,10 @@ struct GpuModel {
         out.push_back(next);
         sampler.remember(next);
       }
+      spec_accepted += d;
+      live_spec_rounds = rounds;
+      live_spec_proposed += g;
+      live_spec_commits = spec_accepted + rounds;
 
       auto t3 = std::chrono::steady_clock::now();
       if (!stop && d == g) {
@@ -6296,7 +8867,7 @@ struct GpuModel {
             "\nspec-sample: %d tokens in %.2f s = %.1f tok/s | rounds=%d "
             "commit/round=%.2f rollbacks=%d\n",
             (int)out.size(), sec, out.size() / sec, rounds,
-            rounds ? (double)out.size() / rounds : 0.0, rollbacks);
+            rounds ? (double)(spec_accepted + rounds) / rounds : 0.0, rollbacks);
     fprintf(stderr, "spec-sample depth acc:");
     for (int j = 0; j < 8 && depth_tot[j]; j++)
       fprintf(stderr, " %d:%.3f", j + 1,
@@ -6307,7 +8878,7 @@ struct GpuModel {
             t_draft, t_verify, t_roll, t_ingest);
     gctl.report("spec-sample");
     last_spec_rounds = rounds;
-    last_spec_commit = (int)out.size();
+    last_spec_commit = spec_accepted + rounds;
     last_spec_proposed = live_spec_proposed;
     last_spec_rollbacks = rollbacks;
     return out;
@@ -6327,6 +8898,7 @@ struct GpuModel {
   std::vector<int> spec_loop_chain_sample(
       int cur, int gen, int gamma, Sampler& sampler, bool mtp_ok,
       const std::function<bool(int, float)>& emit = nullptr) {
+    SpecFp32Guard precision(*this);
     last_spec_rounds = last_spec_commit = last_spec_rollbacks =
         last_spec_proposed = 0;
     live_spec_rounds = live_spec_commits = live_spec_proposed = 0;
@@ -6349,14 +8921,14 @@ struct GpuModel {
           std::chrono::steady_clock::now() - t).count();
     };
     auto verify_ng = [&](const std::vector<int>& tokens, int base) {
-      ngram_verify_active = true;
+      { VerifyPhase phase(ngram_verify_active);
       prefill_batch(tokens, base, ngram_legacy_final, true);
-      ngram_verify_active = false;
+      }
       if (!ple_on) chist.insert(chist.end(), tokens.begin(), tokens.end());
     };
     auto T0 = std::chrono::steady_clock::now();
     while ((int)out.size() < gen && pos < maxctx) {
-      yield_point();  // round top: only persistent slot state is live
+      spec_round_yield(std::max(maxg + 1, 9));  // ngram or up to 8 MTP drafts
       if (chist.size() != (size_t)pos)
         throw std::runtime_error(
             "chain-sample: token history and trunk position disagree");
@@ -6657,9 +9229,11 @@ struct GpuModel {
         vt.reserve(g + 1);
         vt.push_back(cur);
         for (int j = 0; j < g; j++) vt.push_back(drafts[j]);
-        spec_snap = true;  // capture per-row rollback snapshots during verify
-        prefill_batch(vt, q + 1, true, true);
-        spec_snap = false;
+        SpecVerifyExceptionSync verify_exception_sync(
+            spec_skip_unused_final_enabled());
+        { VerifyPhase phase(spec_snap);
+        mtp_verify_prefill(vt, q + 1);
+        }
         bool smg_v = false;
         if (smg) {
           const bool pfx = sms_prefix_upload(sampler, drafts.data(), 0, g + 1);
@@ -6809,9 +9383,8 @@ struct GpuModel {
         forward(cur);
         if (!ple_on) chist.push_back(cur);
         ple_ringpos = pos % 9;  // graph advances the device scalar
-        get_logits(p_row);
         float lp_s = 0.0f;
-        int nx = sampler.sample(p_row, &lp_s);
+        int nx = sample_serial(sampler, p_row, &lp_s);
         if (emit && !emit(nx, lp_s)) break;
         out.push_back(nx);
         cur = nx;
@@ -6819,14 +9392,14 @@ struct GpuModel {
       }
       ++last_spec_rounds;
       live_spec_rounds = last_spec_rounds;
-      live_spec_commits = (int)out.size();
+      live_spec_commits = accepted + last_spec_rounds;
       live_spec_proposed = last_spec_proposed;
       if (stop) break;
     }
     double sec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - T0)
             .count();
-    last_spec_commit = (int)out.size();
+    last_spec_commit = accepted + last_spec_rounds;
     last_spec_rollbacks = ng_roll + mtp_roll;
     fprintf(stderr,
             "%s chain-sample: %d tokens in %.2f s = %.1f tok/s | rounds=%d "
@@ -6834,7 +9407,7 @@ struct GpuModel {
             "proposed=%d rollbacks=%d\n",
             log_ts(), (int)out.size(), sec, sec > 0 ? out.size() / sec : 0.0,
             last_spec_rounds, ng_rounds, mtp_rounds, fallback,
-            last_spec_rounds ? (double)out.size() / last_spec_rounds : 0.0,
+            last_spec_rounds ? (double)last_spec_commit / last_spec_rounds : 0.0,
             accepted, last_spec_proposed, last_spec_rollbacks);
     if (mtp_rounds) {
       fprintf(stderr, "chain-sample mtp depth acc:");
@@ -6870,6 +9443,7 @@ struct GpuModel {
     hipStream_t cap;
     CK(hipStreamCreate(&cap));
     g_str = cap;
+    g_kprof_mute = true;  // hipEventRecord 进捕获流会把 event 录进图里
     hipGraph_t g1, g2;
     CK(hipStreamBeginCapture(cap, hipStreamCaptureModeGlobal));
     CK(hipMemcpyAsync(d_token, p_token, 4, hipMemcpyHostToDevice, cap));
@@ -6883,6 +9457,7 @@ struct GpuModel {
     k_step_incr<<<1, 1, 0, cap>>>(d_pos, d_ringpos);
     CK(hipStreamEndCapture(cap, &g2));
     g_str = nullptr;
+    g_kprof_mute = false;
     CK(hipGraphInstantiate(&g1_exec, g1, nullptr, nullptr, 0));
     CK(hipGraphInstantiate(&g2_exec, g2, nullptr, nullptr, 0));
     CK(hipStreamDestroy(cap));
@@ -6904,10 +9479,11 @@ struct GpuModel {
   // cache key (bind also drops that cache).
 #define GDEC_SLOT_FIELDS(X)                                                    \
   X(pos) X(ple_ringpos) X(chist) X(ngram) X(mtp_pos) X(kv_seq) X(d_ptab)      \
+  X(mtp_tail_begin) X(mtp_tail_prompt_end)                                  \
   X(mrope_active_) X(rope_delta_) X(mrope_pos_) X(mrope_grids_) X(d_rdelta)   \
   X(img_inj) X(img_hash_) X(d_img_emb) X(img_emb_rows) X(img_emb_cap)         \
-  X(mtp_tap_capture) X(spec_snap) X(ngram_verify_active)                      \
-  X(prog_total) X(prog_base) X(prog_last_est) X(prog_req) X(prog_t0)          \
+  X(mtp_tap_capture) X(spec_snap) X(ngram_verify_active) X(spec_fp32_active)                      \
+  X(prog_ev) X(prog_total) X(prog_base) X(prog_last_est) X(prog_req) X(prog_t0)          \
   X(prog_last) X(last_spec_rounds) X(last_spec_commit) X(last_spec_rollbacks) \
   X(last_spec_proposed) X(live_spec_rounds) X(live_spec_commits)              \
   X(live_spec_proposed) X(g1_exec) X(g2_exec)                                 \
@@ -6950,13 +9526,14 @@ struct GpuModel {
   // d_moetiles/d_moentiles/moe_routing/moe_lt/qsa_union paths are never taken
   // at P <= conc_rmax_; conc_borrow_yield refuses to lend when they are on.
 #define GDEC_WS_FIELDS(X)                                                     \
-  X(d_Rb) X(d_Rhatb) X(d_Rhatbf16) X(d_xb) X(d_yb) X(d_Gb) X(d_t320b)        \
+  X(d_Rb) X(d_Rhatb) X(d_Rhatbf16) X(d_hcsc) X(d_xb) X(d_yb) X(d_Gb)          \
+  X(d_t320b)                                                                  \
   X(d_w4b) X(d_qkvb) X(d_zb) X(d_g48b) X(d_beta48b) X(d_qgb) X(d_qsb)        \
   X(d_gsb) X(d_kbb) X(d_vbb) X(d_ropecs) X(d_attnb) X(d_routerb)             \
   X(d_topidsb) X(d_topwb) X(d_slot_order) X(d_guvb) X(d_hidb) X(d_moeaccb)   \
   X(d_eyb) X(d_sgb) X(d_eb) X(d_xbf16) X(d_xbf16b) X(d_tokidx) X(d_pweight)  \
   X(d_pairids) X(d_convb) X(d_keysb) X(d_plevb) X(d_qnb) X(d_Ub) X(d_Unb)    \
-  X(d_convoutb) X(d_tokarr) X(d_img_inj) X(d_iproj) X(d_iq) X(d_iselected)   \
+  X(d_convoutb) X(d_tokarr) X(d_img_inj) X(d_iproj) X(d_iq) X(d_iqh) X(d_iselected)   \
   X(d_iscores) X(d_mRb) X(d_mRhatb) X(d_mtap)
   struct WsPtrs {
 #define GDEC_WS_DECL(f) decltype(GpuModel::f) f = nullptr;
@@ -6983,6 +9560,7 @@ struct GpuModel {
     GDEC_WS_DUP(d_Rb, B * 10240 * 4);
     GDEC_WS_DUP(d_Rhatb, B * 10240 * 4);
     GDEC_WS_DUP(d_Rhatbf16, B * 10240 * 2);
+    GDEC_WS_DUP(d_hcsc, B * 4 * 4);
     GDEC_WS_DUP(d_xb, B * 2560 * 4);
     GDEC_WS_DUP(d_yb, B * 2560 * 4);
     GDEC_WS_DUP(d_Gb, B * 10240 * 4);
@@ -7026,6 +9604,7 @@ struct GpuModel {
     if (d_iproj) {  // !qsa_dense indexer block
       DALLOC(&ws_small_.d_iproj, B * 640 * 4);
       DALLOC(&ws_small_.d_iq, B * 512 * 4);
+      if (d_iqh) DALLOC(&ws_small_.d_iqh, B * 512 * 2);
       DALLOC(&ws_small_.d_iselected, B * INDEX_BUDGET * 4);
       DALLOC(&ws_small_.d_iscores,
              (size_t)std::min(R, INDEX_BATCH) * 4 * index_blocks * 4);
@@ -7092,6 +9671,9 @@ struct GpuModel {
   // (residual stream in the big set, per-slot fields, KV pages) is untouched
   // by the borrower; chunk-level member state is restored explicitly.
   void conc_borrow_yield(int base, int P, int layer) {
+    // Verify/replay holds shared checkpoints and row snapshots. Lending here
+    // would let another sequence overwrite them even with slot-local flags.
+    if (spec_fp32_active || spec_snap || ngram_verify_active) return;
     if (!ws_ok_ || !borrow_query_fn || ws_lent_ || P <= conc_rmax_) return;
     if (moe_lt || qsa_union) return;  // paths with unduplicated scratch
     if (!borrow_query_fn()) return;
@@ -7205,7 +9787,7 @@ struct GpuModel {
   void slot_reset(int s, int back) {
     bind(s);
     reset_state();
-    mtp_tap_capture = spec_snap = ngram_verify_active = false;
+    mtp_tap_capture = spec_snap = ngram_verify_active = spec_fp32_active = false;
     prog_total = 0;
     bind(back);
   }
@@ -7214,6 +9796,7 @@ struct GpuModel {
   // process (the constructor memsets d_S/d_convst; hipMalloc's fresh zero
   // pages cover d_ring — reproduce both here).
   void reset_state() {
+    mtp_tail_begin = mtp_tail_prompt_end = 0;
     pos = 0;
     ple_ringpos = 0;
     chist.clear();
@@ -7262,6 +9845,7 @@ struct GpuModel {
                   t_enq / (t_n + 1), t_sync / (t_n + 1));
       }
       t_n++;
+      diag_logits(d_logits, 1, pos, "serial");
       return id;
     }
     // direct path (debug/perf): upload scalars, enqueue everything
@@ -7304,6 +9888,7 @@ struct GpuModel {
     }
     tock(4, t4);
     t_n++;
+    diag_logits(d_logits, 1, pos, "serial");
     return id;
   }
 
@@ -7382,11 +9967,12 @@ __global__ void k_qsa_qsplit(const float* __restrict__ qg, const float* __restri
 // (same f2bf as k_f32_to_bf16_v4). Bit-exact vs the rmsnorm + k_rope_b
 // [+ k_f32_to_bf16_v4] sequence.
 // grid = dim3(2, P); kc (when Bf16) already includes the base*512 offset.
-template <bool Bf16>
+template <bool Bf16, bool Paged>
 __global__ void k_qsa_kprep(const float* __restrict__ kb, const float* __restrict__ knw,
                             float* __restrict__ kout, uint16_t* __restrict__ kc,
                             float eps, int rope_base,
-                            const float2* __restrict__ ropecs) {
+                            const float2* __restrict__ ropecs, const int* __restrict__ ptab) {
+  const size_t cache_row = Paged ? kv_row(ptab, rope_base + (int)blockIdx.y) : blockIdx.y;
   int h = blockIdx.x;
   int t = threadIdx.x;
   const float* xg = kb + ((size_t)blockIdx.y * 2 + h) * 256;
@@ -7413,14 +9999,14 @@ __global__ void k_qsa_kprep(const float* __restrict__ kb, const float* __restric
     og[t] = r0;
     og[t + 32] = r1;
     if (Bf16) {
-      uint16_t* dst = kc + (size_t)blockIdx.y * 512 + h * 256;
+      uint16_t* dst = kc + cache_row * 512 + h * 256;
       dst[t] = f2bf(r0);
       dst[t + 32] = f2bf(r1);
     }
   } else if (t >= 64) {
     float o = v * inv * (1.f + wg[t]);
     og[t] = o;
-    if (Bf16) kc[(size_t)blockIdx.y * 512 + h * 256 + t] = f2bf(o);
+    if (Bf16) kc[cache_row * 512 + h * 256 + t] = f2bf(o);
   }
   (void)rope_base;
 }
@@ -7432,5 +10018,17 @@ __global__ void k_axpy_sg(float* __restrict__ acc, const float* __restrict__ y,
   if (i < total) {
     float s = 1.f / (1.f + expf(-sg[i / n]));
     acc[i] += s * y[i];
+  }
+}
+
+__global__ void k_axpy_sg_out(const float* __restrict__ acc, const float* __restrict__ y,
+                              const float* __restrict__ sg, float* __restrict__ out,
+                              int n, int total) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < total) {
+    float s = 1.f / (1.f + expf(-sg[i / n]));
+    float v = acc[i];
+    v += s * y[i];
+    out[i] = v;
   }
 }

@@ -113,6 +113,26 @@ __global__ void k_ple_iq4nl_dequant(const uint8_t* __restrict__ src,
   }
 }
 
+// PLE Q5_0 uses five 22-byte blocks per row. The high bits are not
+// necessarily four-byte aligned in a packed staging buffer.
+__global__ void k_ple_q50_dequant(const uint8_t* __restrict__ src,
+                                  float* __restrict__ dst, size_t nblk) {
+  const size_t b = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (b >= nblk) return;
+  const uint8_t* p = src + b * 22;
+  const float d = __half2float(__ushort_as_half((uint16_t)(p[0] | (p[1] << 8))));
+  uint32_t qh;
+  memcpy(&qh, p + 2, sizeof(qh));
+#pragma unroll
+  for (int j = 0; j < 16; j++) {
+    const uint8_t q = p[6 + j];
+    const int lo = (q & 15) | (((qh >> j) & 1) << 4);
+    const int hi = (q >> 4) | (((qh >> (j + 16)) & 1) << 4);
+    dst[b * 32 + j] = (lo - 16) * d;
+    dst[b * 32 + j + 16] = (hi - 16) * d;
+  }
+}
+
 // --- argmax over n floats -> writes int id
 __global__ void k_argmax(const float* __restrict__ x, int n, int* __restrict__ out) {
   __shared__ float bv[1024];
@@ -153,6 +173,7 @@ __device__ __forceinline__ unsigned long long amx_pack(float v, int id) {
   return ((unsigned long long)u << 32) | (unsigned)(0xFFFFFFFFu - (unsigned)id);
 }
 
+template <bool CheckFinite = false>
 __global__ void k_argmax_p1(const float* __restrict__ x, int n,
                             unsigned long long* __restrict__ cand) {
   const int chunk = (n + gridDim.x - 1) / gridDim.x;
@@ -160,7 +181,17 @@ __global__ void k_argmax_p1(const float* __restrict__ x, int n,
   const float* xr = x + (size_t)blockIdx.y * n;
   unsigned long long best = 0;  // packs below any finite/inf value
   for (int i = lo + threadIdx.x; i < hi; i += blockDim.x) {
-    unsigned long long k = amx_pack(xr[i], i);
+    float value = xr[i];
+    unsigned long long k;
+    if constexpr (CheckFinite) {
+      // A nonfinite anywhere wins the reduction and decodes to id -1.
+      // std::max_element considers -0 and +0 equal (first id wins).
+      const unsigned magnitude = __float_as_uint(value) & 0x7fffffffu;
+      k = magnitude >= 0x7f800000u ? 0xffffffff00000000ull
+                                   : amx_pack(magnitude ? value : 0.0f, i);
+    } else {
+      k = amx_pack(value, i);
+    }
     if (k > best) best = k;
   }
   for (int off = warpSize / 2; off > 0; off >>= 1) {
@@ -197,10 +228,11 @@ __global__ void k_argmax_p2(const unsigned long long* __restrict__ cand,
 
 // 40 blocks/row: one per CU on gfx1151; cand scratch is rows * 40 * 8 bytes.
 #define ARGMAX_B1 40
+template <bool CheckFinite = false>
 static void argmax_fast_rows(const float* x, int n, int rows,
                              unsigned long long* d_cand, int* out,
                              hipStream_t st) {
-  k_argmax_p1<<<dim3(ARGMAX_B1, rows), 256, 0, st>>>(x, n, d_cand);
+  k_argmax_p1<CheckFinite><<<dim3(ARGMAX_B1, rows), 256, 0, st>>>(x, n, d_cand);
   // p2 is a single-wave reduction (no cross-wave step): launch exactly one
   // wave. A 64-thread block on wave32 dropped candidates 32..39.
   k_argmax_p2<<<dim3(1, rows), 32, 0, st>>>(d_cand, ARGMAX_B1, out);
@@ -221,9 +253,9 @@ static void argmax_rows(const float* x, int n, int rows,
 
 // --- GPU sampling prep (spec sampling fast path) ---
 // k_corr_apply replays HostSampler::prepare's correction phases on device:
-// bias adds first, then penalty subtracts, then this row's draft-prefix
-// penalty subtracts. Each list has unique ids, so within a phase the adds are
-// independent; phases are ordered by __syncthreads (one block per row).
+// bias adds first, then one merged penalty subtraction per id. Prefix ids
+// preserve their post-bias value so the shared base penalty is not rounded
+// into their final result. Lists have unique ids; one block handles each row.
 __global__ void k_corr_apply(float* __restrict__ x, int stride,
                              const int* __restrict__ b_ids,
                              const float* __restrict__ b_vals, int nb,
@@ -232,24 +264,34 @@ __global__ void k_corr_apply(float* __restrict__ x, int stride,
                              const int* __restrict__ p_ids,
                              const float* __restrict__ p_vals,
                              const int* __restrict__ p_n, int pcap) {
+  __shared__ float prefix_raw[64];  // SMS_PCAP, capped by sms_prefix_upload.
   float* xr = x + (size_t)blockIdx.y * stride;
+  const int np = p_n ? p_n[blockIdx.y] : 0;
+  const int* pr_ids = np ? p_ids + (size_t)blockIdx.y * pcap : nullptr;
+  const float* pr_vals = np ? p_vals + (size_t)blockIdx.y * pcap : nullptr;
   for (int i = threadIdx.x; i < nb; i += blockDim.x) xr[b_ids[i]] += b_vals[i];
   __syncthreads();
+  if (np) {
+    for (int i = threadIdx.x; i < np; i += blockDim.x)
+      prefix_raw[i] = xr[pr_ids[i]];
+    __syncthreads();
+  }
   for (int i = threadIdx.x; i < nh; i += blockDim.x) xr[h_ids[i]] -= h_vals[i];
   __syncthreads();
-  const int np = p_n ? p_n[blockIdx.y] : 0;
-  const int* pr_ids = p_ids + (size_t)blockIdx.y * pcap;
-  const float* pr_vals = p_vals + (size_t)blockIdx.y * pcap;
-  for (int i = threadIdx.x; i < np; i += blockDim.x) xr[pr_ids[i]] -= pr_vals[i];
+  for (int i = threadIdx.x; i < np; i += blockDim.x)
+    xr[pr_ids[i]] = prefix_raw[i] - pr_vals[i];
 }
 
-// Radix top-k over fp32 logits via their monotonic u32 keys (same map as
-// amx_pack). Two 12-bit histogram passes narrow the k-th value to a 24-bit
+// Radix top-k over fp32 logits via monotonic u32 keys; numerically equal
+// signed zeros share a key. Two 12-bit passes narrow the k-th value to a 24-bit
 // prefix; collect then writes every key >= T (the true top-k is a subset).
 // ctrl per row (8 ints): 0=prefix, 1=strictly-in count, 2=k, 3=done, 4=T,
 // 5=expected collect count.
 __device__ __forceinline__ unsigned tk_key(float v) {
   unsigned u = __float_as_uint(v);
+  // Final top-k sorting treats +0 == -0 and breaks ties by token id. Keep
+  // both signs in the same radix bucket so collection cannot discard -0.
+  if ((u & 0x7FFFFFFFu) == 0) u = 0;
   return u ^ ((u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u);
 }
 
@@ -381,6 +423,32 @@ __global__ void k_tk_collect(const float* __restrict__ x, int n, int stride,
     }
   }
 }
+
+#ifdef _WIN32
+// One block publishes one row into coherent, mapped host memory. Preserve the
+// real count on overflow so the caller can repeat sampling on the dense logits.
+template <int Rows, int Cap>
+struct TopkReadback {
+  int counts[Rows];
+  int ids[Rows * Cap];
+  float values[Rows * Cap];
+};
+
+template <int Rows, int Cap>
+__global__ void k_tk_readback(const int* counts, const int* ids, const float* values,
+                              TopkReadback<Rows, Cap>* host) {
+  const int row = blockIdx.x, count = counts[row];
+  if (threadIdx.x == 0) host->counts[row] = count;
+  if (count <= Cap) {
+    for (int j = threadIdx.x; j < count; j += blockDim.x) {
+      const int i = row * Cap + j;
+      host->ids[i] = ids[i];
+      host->values[i] = values[i];
+    }
+  }
+  __threadfence_system();
+}
+#endif
 
 // [tgk-end]
 

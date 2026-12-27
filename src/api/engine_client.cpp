@@ -6,6 +6,7 @@
 #define poll WSAPoll
 #else
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -17,6 +18,7 @@
 #include <cerrno>
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -28,7 +30,8 @@ namespace {
 #ifdef _WIN32
 int sock_close_fd(sock_t fd) { return closesocket((SOCKET)fd); }
 bool sock_intr() { return WSAGetLastError() == WSAEINTR; }
-std::string sock_errstr() { return sock_strerror(WSAGetLastError()); }
+std::string sock_errstr(int error) { return sock_strerror(error); }
+std::string sock_errstr() { return sock_errstr(WSAGetLastError()); }
 ssize_t platform_send(sock_t fd, const void* p, size_t n) {
     return sock_send(fd, p, n);
 }
@@ -38,7 +41,8 @@ ssize_t platform_recv(sock_t fd, void* p, size_t n) {
 #else
 int sock_close_fd(sock_t fd) { return ::close(fd); }
 bool sock_intr() { return errno == EINTR; }
-std::string sock_errstr() { return std::strerror(errno); }
+std::string sock_errstr(int error) { return std::strerror(error); }
+std::string sock_errstr() { return sock_errstr(errno); }
 ssize_t platform_send(sock_t fd, const void* p, size_t n) {
     return ::send(fd, p, n, MSG_NOSIGNAL);
 }
@@ -103,7 +107,7 @@ void EngineClient::invalidate(sock_t bad_fd) {
     sock_close_fd(bad_fd);
 }
 
-bool EngineClient::connect(const std::string& host_port, std::string* err) {
+bool EngineClient::connect(const std::string& host_port, std::string* err, double timeout_s) {
     auto fail = [&](const std::string& m) {
         if (err) *err = m;
         return false;
@@ -120,16 +124,85 @@ bool EngineClient::connect(const std::string& host_port, std::string* err) {
     if (int rc = getaddrinfo(host.c_str(), port.c_str(), &hints, &res); rc != 0)
         return fail("getaddrinfo(" + host_port + "): " + gai_strerror(rc));
 
+    const double deadline = now_s() + timeout_s;
+    std::string connect_error = "no usable network address";
+    auto socket_failure = [&] {
+        connect_error = sock_errstr();
+        return false;
+    };
+    auto connect_timed = [&](sock_t fd, const addrinfo* ai) {
+#ifdef _WIN32
+        u_long mode = 1;
+        if (ioctlsocket((SOCKET)fd, FIONBIO, &mode) != 0) return socket_failure();
+#else
+        const int flags = fcntl(fd, F_GETFL, 0);
+        if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) return socket_failure();
+#endif
+        bool ok = ::connect(fd, ai->ai_addr, (int)ai->ai_addrlen) == 0;
+#ifdef _WIN32
+        const bool pending = !ok && WSAGetLastError() == WSAEWOULDBLOCK;
+#else
+        const bool pending = !ok && (errno == EINPROGRESS || errno == EINTR);
+#endif
+        if (!ok) connect_error = sock_errstr();
+        if (pending) {
+            connect_error = "connection timed out";
+            while (now_s() < deadline) {
+                const int ms = (int)std::min(2147483647.0,
+                                           std::max(1.0, (deadline - now_s()) * 1000.0));
+#ifdef _WIN32
+                // Winsock reports a failed nonblocking connect in exceptfds.
+                // Observe both sets so refusal is not mislabeled as a timeout.
+                fd_set writable, failed;
+                FD_ZERO(&writable); FD_ZERO(&failed);
+                FD_SET((SOCKET)fd, &writable); FD_SET((SOCKET)fd, &failed);
+                timeval timeout{ms / 1000, (ms % 1000) * 1000};
+                const int rc = ::select(0, nullptr, &writable, &failed, &timeout);
+                const bool invalid = false;
+#else
+                pollfd pfd{};
+                pfd.fd = fd;
+                pfd.events = POLLOUT;
+                const int rc = ::poll(&pfd, 1, ms);
+                const bool invalid = pfd.revents & POLLNVAL;
+#endif
+                if (rc < 0 && sock_intr()) continue;
+                if (rc > 0) {
+                    int error = 0;
+                    socklen_t length = sizeof error;
+                    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char*)&error, &length) != 0)
+                        socket_failure();
+                    else if (error != 0) connect_error = sock_errstr(error);
+                    else if (invalid) connect_error = "invalid socket";
+                    else ok = true;
+                } else if (rc < 0) {
+                    socket_failure();
+                }
+                break;
+            }
+        }
+        // generate/read_line expect blocking sockets after connection.
+#ifdef _WIN32
+        mode = 0;
+        if (ioctlsocket((SOCKET)fd, FIONBIO, &mode) != 0 && ok) ok = socket_failure();
+#else
+        if (fcntl(fd, F_SETFL, flags) != 0 && ok) ok = socket_failure();
+#endif
+        return ok;
+    };
     sock_t fd = -1;
     for (addrinfo* ai = res; ai != nullptr; ai = ai->ai_next) {
         fd = (sock_t)::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0) continue;
-        if (::connect(fd, ai->ai_addr, (int)ai->ai_addrlen) == 0) break;
+        if (fd < 0) { socket_failure(); continue; }
+        if (timeout_s > 0 ? connect_timed(fd, ai)
+                          : ::connect(fd, ai->ai_addr, (int)ai->ai_addrlen) == 0) break;
+        if (timeout_s <= 0) socket_failure();
         sock_close_fd(fd);
         fd = -1;
+        if (timeout_s > 0 && now_s() >= deadline) break;
     }
     freeaddrinfo(res);
-    if (fd < 0) return fail("connect(" + host_port + ") failed: " + sock_errstr());
+    if (fd < 0) return fail("connect(" + host_port + ") failed: " + connect_error);
 
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof one);
@@ -238,6 +311,10 @@ bool EngineClient::send_ping_pong_c(const char* verb, std::string* line, std::st
             *line = l;
             return true;
         }
+        if (verb[0] == 'K' && (l.rfind("KV ",0)==0 || (!l.empty() && l[0]=='E'))) {
+            *line = l;
+            return true;
+        }
         if (verb[0] == 'C' && !l.empty() && l[0] == 'C') {
             *line = l;
             return true;
@@ -253,6 +330,10 @@ bool EngineClient::info(std::string* line, std::string* err) {
 
 bool EngineClient::memory(std::string* line, std::string* err) {
     return send_ping_pong_c("MEM", line, err);
+}
+
+bool EngineClient::kv_stat(std::string* line, std::string* err) {
+    return send_ping_pong_c("KVSTAT", line, err);
 }
 
 bool EngineClient::cstat(std::string* line, std::string* err) {
@@ -288,6 +369,7 @@ std::string build_gen_request(const GenParams& p) {
         for (const auto& b : p.bias) s += " " + std::to_string(b.first) + " " + g9(b.second);
     }
     if (p.logprobs) s += " LOGPROBS";
+    if (p.progress) s += " PROGRESS";
     if (!p.mrope_grids.empty()) {
         s += " MROPE " + std::to_string(p.mrope_grids.size());
         for (const auto& g : p.mrope_grids)
@@ -310,7 +392,8 @@ std::string build_gen_request(const GenParams& p) {
 }
 
 GenResult EngineClient::generate(const GenParams& p, const TokenFn& on_token,
-                                 const WaitFn& on_wait) {
+                                 const WaitFn& on_wait, const ProgressFn& on_progress,
+                                 const PrefillFn& on_prefill) {
     GenResult out;
     std::lock_guard<std::mutex> lk(gen_mtx_);
     if (!valid_vision_payload(p)) {
@@ -337,8 +420,11 @@ GenResult EngineClient::generate(const GenParams& p, const TokenFn& on_token,
     }
 
     // --- read T lines until the D terminator ------------------------------
-    bool saw_any = false;
+    double token_deadline = now_s() + first_timeout_;
     bool cancelled = false;
+    bool has_prefill = false;
+    long long prefill_prompt = 0;
+    int prefill_cached = 0;
     bool heartbeat = static_cast<bool>(on_wait);
     double next_heartbeat = now_s() + 1.0;
     // Grace for the engine's D-ack after a cancel: a healthy engine answers
@@ -375,7 +461,7 @@ GenResult EngineClient::generate(const GenParams& p, const TokenFn& on_token,
     };
     for (;;) {
         std::string l;
-        if (!read_with_wait(&l, saw_any ? next_timeout_ : first_timeout_)) {
+        if (!read_with_wait(&l, std::max(0.0, token_deadline - now_s()))) {
             out.timed_out = read_timed_out_;
             if (out.timed_out && !cancelled) cancel(p.req);
             close();
@@ -385,14 +471,23 @@ GenResult EngineClient::generate(const GenParams& p, const TokenFn& on_token,
         std::istringstream ss(l);
         std::string kind;
         ss >> kind;
-        if (kind == "T") {
+        if (kind == "C") {
+            long long req = 0, n_prompt = 0;
+            int n_cached = 0;
+            if (!(ss >> req >> n_prompt >> n_cached)) continue;
+            if (req != p.req) continue;
+            has_prefill = true;
+            prefill_prompt = n_prompt;
+            prefill_cached = n_cached;
+            if (!cancelled && on_prefill) on_prefill(n_prompt, n_cached);
+        } else if (kind == "T") {
             long long req = 0;
             int tok = 0;
             if (!(ss >> req >> tok)) continue;
             if (req != p.req) continue;
             float lp = 0.0f;
             bool has_lp = (bool)(ss >> lp);
-            saw_any = true;
+            token_deadline = now_s() + next_timeout_;
             out.tokens.push_back(tok);
             out.logprobs.push_back(has_lp ? lp : 0.0f);
             if (!cancelled && on_token && !on_token(tok, has_lp ? lp : 0.0f)) {
@@ -401,6 +496,20 @@ GenResult EngineClient::generate(const GenParams& p, const TokenFn& on_token,
                 cancel(p.req);  // engine acknowledges with its own D line
                 cancel_deadline = now_s() + 10.0;
             }
+        } else if (kind == "P") {
+            long long req = 0;
+            int done = 0;
+            GenProgress v;
+            if (!(ss >> req >> done >> v.completed >> v.estimated >> v.total >>
+                  v.cached >> v.prefill_ms) || req != p.req || (done != 0 && done != 1) ||
+                v.completed < 0 || v.estimated < v.completed || v.total < v.estimated ||
+                v.cached < 0 || v.total > (long long)p.ids.size() ||
+                v.cached != (long long)p.ids.size() - v.total ||
+                !std::isfinite(v.prefill_ms) || v.prefill_ms < 0 ||
+                (done && v.completed != v.total)) continue;
+            v.prefill_done = done != 0;
+            if (!cancelled && on_progress) on_progress(v);
+            // Telemetry must not extend first-token or idle-token deadlines.
         } else if (kind == "D") {
             long long req = 0;
             if (!(ss >> req) || req != p.req) continue;
@@ -424,9 +533,13 @@ GenResult EngineClient::generate(const GenParams& p, const TokenFn& on_token,
             out.commit = (int)num(7, 0);
             out.n_cached = (int)num(8, 0);
             out.proposed = (int)num(9, 0);
+            if (has_prefill && out.n_prompt == 0) {
+                out.n_prompt = prefill_prompt;
+                out.n_cached = prefill_cached;
+            }
             return out;
         }
-        // PONG / I / C / anything else: not ours, drop.
+        // PONG / I / anything else: not ours, drop.
     }
 }
 

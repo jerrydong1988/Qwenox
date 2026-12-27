@@ -7,12 +7,12 @@
 // falls back to the old path at runtime.
 // Windows: IOCP（I/O completion port）批量 overlapped ReadFile，语义与
 // io_uring 路径逐字节一致：同样的 (addrs, staging, table_va) 接口、同样的
-// "失败即 fatal"约定。缓冲句柄（不加 NO_BUFFERING——160B 行不对齐扇区），
+// 行读取错误从映射表补齐。缓冲句柄（不加 NO_BUFFERING——160B 行不对齐扇区），
 // 热行走缓存、冷行高队列深度下 NVMe 随机读（QD=512）。
 static uint64_t g_ple_foff = 0;  // file offset of the PLE table in that file
 static bool g_ple_off_ok = false;
-// bytes per PLE row (160 codes): 160 = hgn fp8 (dtype 10), 90 = GGUF IQ4_NL
-// (dtype 11, 5 x 18 B blocks). Staging holds 16 raw rows per token back to back.
+// Bytes per 160-value PLE row: HGN FP8 160, GGUF IQ4_NL 90 or Q5_0 110.
+// Staging holds 16 raw rows per token back to back.
 static unsigned g_ple_rb = 160;
 
 #ifndef _WIN32
@@ -105,8 +105,8 @@ struct PleUring {
 
   // Pump n preads of g_ple_rb B each: row i -> staging + i*rb, file offset
   // g_ple_foff + (addrs[i] - table_va). Keeps the ring full; CQE order is
-  // irrelevant (distinct destinations). Any failed or short read is fatal —
-  // no silent mid-batch fallback onto half-written staging.
+  // irrelevant (distinct destinations). Failed or short reads are copied from the mapping —
+  // only after the corresponding completion releases the staging row.
   void run(const uint64_t* addrs, uint8_t* staging, uint64_t table_va,
            size_t n) {
     size_t sub = 0, done = 0;
@@ -114,6 +114,10 @@ struct PleUring {
     while (done < n) {
       unsigned shead = __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
       unsigned fill = 0, space = entries - (ltail - shead);
+      // The kernel may free SQ slots before completing reads. Bound all
+      // queued/in-flight requests so cold I/O cannot overflow the CQ.
+      const size_t inflight = sub - done;
+      space = inflight >= entries ? 0 : std::min<size_t>(space, entries - inflight);
       while (sub < n && fill < space) {
         unsigned idx = ltail & *sq_mask;
         io_uring_sqe* s = &sqes[idx];
@@ -130,8 +134,11 @@ struct PleUring {
         fill++;
       }
       if (fill) __atomic_store_n(sq_tail, ltail, __ATOMIC_RELEASE);
-      if ((int)syscall(__NR_io_uring_enter, fd, fill, 1,
-                       IORING_ENTER_GETEVENTS, nullptr, 0) < 0) {
+      // Include requests left in the SQ by a short or interrupted submission.
+      const unsigned pending = ltail - __atomic_load_n(sq_head, __ATOMIC_ACQUIRE);
+      if ((int)syscall(__NR_io_uring_enter, fd, pending, 1,
+                       IORING_ENTER_GETEVENTS, nullptr, 0) < 0 &&
+          errno != EINTR) {
         fprintf(stderr, "ple_uring: io_uring_enter failed: %s\n",
                 strerror(errno));
         abort();
@@ -141,10 +148,17 @@ struct PleUring {
       for (; ch != ct; ch++) {
         const io_uring_cqe* c = &cqes[ch & *cq_mask];
         if (c->res != (int)g_ple_rb) {
-          fprintf(stderr, "ple_uring: read for row %llu failed: res=%d (%s)\n",
-                  (unsigned long long)c->user_data, c->res,
+          const uint64_t row = c->user_data;
+          if (row >= n) {
+            fprintf(stderr, "ple_uring: completion outside active batch (row=%llu)\n",
+                    (unsigned long long)row);
+            abort();
+          }
+          fprintf(stderr, "ple_uring: read for row %llu failed: res=%d (%s); "
+                          "using mapped read\n",
+                  (unsigned long long)row, c->res,
                   c->res < 0 ? strerror(-c->res) : "short read");
-          abort();
+          memcpy(staging + row * g_ple_rb, (const void*)(uintptr_t)addrs[row], g_ple_rb);
         }
         done++;
       }
@@ -169,17 +183,24 @@ static bool ple_uring_ready() {
   return g_ple_ring.fd >= 0;
 }
 #define PLE_PUMP g_ple_ring
+#define PLE_PUMP_I(i) g_ple_ring
+static int ple_pump_count() { return 1; }
 
 #else  // _WIN32 ------------------------------------------------------------
 
+#include "../ple_page_plan.h"
+
 // IOCP 批量读：与 PleUring::run 相同语义——n 个 160B 行从文件偏移
-// g_ple_foff + (addrs[i] - table_va) 读入 staging + i*g_ple_rb；任何失败/短读
-// 立即 fatal，不做半途回退。
+// g_ple_foff + (addrs[i] - table_va) 读入 staging + i*g_ple_rb；失败或短读从
+// 映射表补齐。超时先取消并排空，再复用缓冲区。
 struct PleWin {
+  std::mutex run_mu;
+  std::unique_lock<std::mutex> batch_lk;
   HANDLE fh = INVALID_HANDLE_VALUE;
   HANDLE iocp = nullptr;
   static constexpr size_t DEPTH = 512;
   std::string path;
+  uint64_t file_bytes = 0;
 
   PleWin() = default;
   PleWin(const PleWin&) = delete;
@@ -195,6 +216,25 @@ struct PleWin {
 
   bool ok() const { return iocp != nullptr && g_ple_off_ok; }
 
+  // Do not subtract or dereference an untrusted completion pointer. Check its
+  // address and alignment against the active OVERLAPPED array first.
+  static size_t completion_slot(const OVERLAPPED* pov, const OVERLAPPED* first,
+                                size_t count, DWORD got, DWORD error) {
+    const uintptr_t address = reinterpret_cast<uintptr_t>(pov);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(first);
+    if (pov && address >= base) {
+      const uintptr_t offset = address - base;
+      if (offset % sizeof(OVERLAPPED) == 0 && offset / sizeof(OVERLAPPED) < count)
+        return static_cast<size_t>(offset / sizeof(OVERLAPPED));
+    }
+    fprintf(stderr,
+            "ple_win: completion outside active batch (ov=%p, count=%zu, got=%lu, err=%lu)\n",
+            static_cast<const void*>(pov), count, (unsigned long)got,
+            (unsigned long)error);
+    abort();
+  }
+
+
   bool setup(const char* filename) {
     close();
     fh = CreateFileA(filename, GENERIC_READ,
@@ -202,6 +242,9 @@ struct PleWin {
                      nullptr, OPEN_EXISTING,
                      FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (fh == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER length;
+    if (!GetFileSizeEx(fh, &length) || length.QuadPart < 0) { close(); return false; }
+    file_bytes = (uint64_t)length.QuadPart;
     iocp = CreateIoCompletionPort(fh, nullptr, 0, 0);
     if (!iocp) {
       CloseHandle(fh);
@@ -212,18 +255,169 @@ struct PleWin {
     return true;
   }
 
+  void run_pages(const uint64_t* addrs, uint8_t* staging, uint64_t table_va,
+                 size_t n) {
+    const auto started = std::chrono::steady_clock::now();
+    std::vector<uint64_t> offsets(n);
+    for (size_t i = 0; i < n; ++i) {
+      if (addrs[i] < table_va || addrs[i] - table_va > UINT64_MAX - g_ple_foff)
+        throw std::out_of_range("PLE row offset overflow");
+      offsets[i] = g_ple_foff + (addrs[i] - table_va);
+    }
+    const auto plan = ple_page::make(offsets.data(), n, g_ple_rb, file_bytes);
+    const auto planned = std::chrono::steady_clock::now();
+    const size_t depth = std::min(DEPTH, plan.pages.size());
+    std::vector<OVERLAPPED> ovs(depth);
+    std::vector<uint8_t> scratch(depth * ple_page::page_bytes);
+    std::vector<size_t> jobs(depth), free_(depth);
+    for (size_t i = 0; i < depth; ++i) free_[i] = depth - i - 1;
+    size_t available = depth, submitted = 0, completed = 0;
+    std::vector<char> active(depth, 0);
+    bool recover = false;
+    while (completed < plan.pages.size()) {
+      while (!recover && submitted < plan.pages.size() && available) {
+        const size_t slot = free_[--available];
+        jobs[slot] = submitted;
+        const auto& pg = plan.pages[submitted];
+        auto& ov = ovs[slot];
+        std::memset(&ov, 0, sizeof ov);
+        ov.Offset = (DWORD)pg.file; ov.OffsetHigh = (DWORD)(pg.file >> 32);
+        const BOOL ok = ReadFile(fh, scratch.data() + slot * ple_page::page_bytes,
+                                 pg.bytes, nullptr, &ov);
+        if (!ok && GetLastError() != ERROR_IO_PENDING) {
+          recover = true;
+          break;
+        }
+        active[slot] = 1;
+        ++submitted;
+      }
+      if (recover && completed == submitted) break;
+      DWORD got = 0; ULONG_PTR key = 0; OVERLAPPED* pov = nullptr;
+      const BOOL ok = GetQueuedCompletionStatus(iocp, &got, &key, &pov, io_timeout_ms());
+      const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+      if (!ok && !pov && error == WAIT_TIMEOUT) {
+        recover = true;
+        for (size_t i = 0; i < depth; ++i)
+          if (active[i]) cancel_one(&ovs[i]);
+        continue;
+      }
+      const size_t slot = completion_slot(pov, ovs.data(), depth, got, error);
+      if (!active[slot]) {
+        fprintf(stderr, "ple_page: duplicate completion for slot %zu\n", slot);
+        abort();
+      }
+      active[slot] = 0;
+      const auto& page = plan.pages[jobs[slot]];
+      if (!ok || got != page.bytes) recover = true;
+      if (!recover)
+        ple_page::scatter(plan, page, scratch.data() + slot * ple_page::page_bytes, staging);
+      free_[available++] = slot;
+      ++completed;
+    }
+    if (recover) {
+      // Every submitted read has completed and released its OVERLAPPED/scratch.
+      fprintf(stderr, "ple_page: page I/O failed or timed out; using mapped rows\n");
+      for (size_t row = 0; row < n; ++row) mapped_row(addrs, staging, row);
+    }
+    const auto end = std::chrono::steady_clock::now();
+    fprintf(stderr, "[ple-page-io] rows=%zu pages=%zu plan_ms=%.3f read_scatter_ms=%.3f total_ms=%.3f\n",
+            n, plan.pages.size(), std::chrono::duration<double, std::milli>(planned-started).count(),
+            std::chrono::duration<double, std::milli>(end-planned).count(),
+            std::chrono::duration<double, std::milli>(end-started).count());
+  }
+
   void run(const uint64_t* addrs, uint8_t* staging, uint64_t table_va,
            size_t n) {
+    std::lock_guard<std::mutex> lock(run_mu);
+    static const bool pages = [] {
+      const char* value = getenv("GDEC_PLE_PAGE_IO");
+      return value && !strcmp(value, "1");
+    }();
+    if (pages && n >= 512) {
+      run_pages(addrs, staging, table_va, n);
+      static const bool verify = [] {
+        const char* value = getenv("GDEC_PLE_PAGE_VERIFY");
+        return value && !strcmp(value, "1");
+      }();
+      if (verify) {
+        std::vector<uint8_t> reference(n * g_ple_rb);
+        run_rows(addrs, reference.data(), table_va, n);
+        if (memcmp(staging, reference.data(), reference.size())) {
+          fprintf(stderr, "ple_page: byte verification FAILED\n"); abort();
+        }
+        fprintf(stderr, "[ple-page-verify] rows=%zu bytes=%zu match=1\n", n, reference.size());
+      }
+      return;
+    }
+    const auto started = std::chrono::steady_clock::now();
+    static const bool use_mapping = [] {
+      const char* value = getenv("QWENOX_PLE_MAP");
+      return !(value && !strcmp(value, "0"));
+    }();
+    size_t mapped = 0;
+    if (use_mapping && n >= DEPTH)
+      mapped = run_mapped<std::chrono::steady_clock>(addrs, staging, table_va, n);
+    else
+      run_rows(addrs, staging, table_va, n);
+    if (n >= 512)
+      fprintf(stderr, "[ple-row-io] rows=%zu bytes=%zu total_ms=%.3f mapped_rows=%zu\n", n,
+              n * (size_t)g_ple_rb, std::chrono::duration<double, std::milli>(
+                  std::chrono::steady_clock::now() - started).count(), mapped);
+  }
+
+  // Warm batches avoid one kernel I/O request per row. After two consecutive
+  // cold batches give only the unread suffix back to the queued reader.
+  template <typename Clock>
+  size_t run_mapped(const uint64_t* addrs, uint8_t* staging, uint64_t table_va, size_t n) {
+    size_t copied = 0;
+    unsigned cold_batches = 0;
+    while (copied < n) {
+      const size_t count = std::min(DEPTH, n - copied);
+      const auto start = Clock::now();
+      for (size_t i = 0; i < count; ++i) mapped_row(addrs, staging, copied + i);
+      copied += count;
+      const auto elapsed = Clock::now() - start;
+      cold_batches = elapsed > std::chrono::microseconds(100 * count) ? cold_batches + 1 : 0;
+      if (cold_batches == 2) break;
+    }
+    if (copied < n) run_rows(addrs + copied, staging + copied * g_ple_rb, table_va, n - copied);
+    return copied;
+  }
+
+  static void mapped_row(const uint64_t* addrs, uint8_t* staging, size_t row) {
+    memcpy(staging + row * g_ple_rb, (const void*)(uintptr_t)addrs[row], g_ple_rb);
+  }
+  static DWORD io_timeout_ms() {
+    static const DWORD ms = [] {
+      const char* e = getenv("QWENOX_PLE_IO_TIMEOUT_MS");
+      if (e && !strcmp(e, "0")) return (DWORD)INFINITE;
+      return (DWORD)std::min(600000, std::max(100, e ? atoi(e) : 5000));
+    }();
+    return ms;
+  }
+  void cancel_one(OVERLAPPED* ov) {
+    if (!CancelIoEx(fh, ov) && GetLastError() != ERROR_NOT_FOUND)
+      fprintf(stderr, "ple_win: CancelIoEx failed: %lu\n", (unsigned long)GetLastError());
+  }
+
+  void run_rows(const uint64_t* addrs, uint8_t* staging, uint64_t table_va,
+                size_t n) {
     // decode 每 token 只读 16 行：槽位数按需收缩，避免每 token 分配 512 槽
     const size_t depth = std::min(DEPTH, n);
     std::vector<OVERLAPPED> ovs(depth);
-    std::vector<size_t> rows(depth);  // slot -> row（报错定位）
+    std::vector<size_t> rows(depth);  // slot -> row（报错定位与映射回退）
+    std::vector<char> active(depth, 0);
     // 自由槽位队列：槽位只有在自己的 completion 到达后才能复用
     // （完成顺序任意，不能用 sub%DEPTH 环形推断）。
     std::vector<size_t> free_(depth);
     for (size_t i = 0; i < depth; i++) free_[i] = depth - 1 - i;
     size_t nfree = depth;
     size_t sub = 0, done = 0;
+    // GetTickCount64 is deliberately coarse/cheap: diagnose multi-second
+    // stalls without a high-resolution clock call for each tiny row.
+    const char* timing_env = getenv("GDEC_REQUEST_TIMING");
+    const bool timing = n >= 512 && timing_env && atoi(timing_env) != 0;
+    uint64_t submit_ms = 0, wait_ms = 0, max_submit_ms = 0, max_wait_ms = 0;
     while (done < n) {
       while (sub < n && nfree > 0) {
         size_t slot = free_[--nfree];
@@ -233,41 +427,237 @@ struct PleWin {
         uint64_t off = g_ple_foff + (addrs[sub] - table_va);
         ov->Offset = (DWORD)(off & 0xffffffffu);
         ov->OffsetHigh = (DWORD)(off >> 32);
+        active[slot] = 1;
+        const uint64_t before_submit = timing ? GetTickCount64() : 0;
         BOOL r = ReadFile(fh, staging + sub * g_ple_rb, g_ple_rb, nullptr, ov);
-        if (!r && GetLastError() != ERROR_IO_PENDING) {
-          fprintf(stderr, "ple_win: ReadFile row %zu failed: %lu\n", sub,
-                  GetLastError());
-          abort();
+        const DWORD error = r ? ERROR_SUCCESS : GetLastError();
+        if (timing) {
+          const uint64_t elapsed = GetTickCount64() - before_submit;
+          submit_ms += elapsed; max_submit_ms = std::max(max_submit_ms, elapsed);
+        }
+        if (!r && error != ERROR_IO_PENDING) {
+          fprintf(stderr, "ple_win: ReadFile row %zu failed: %lu; using mapped read\n", sub,
+                  (unsigned long)error);
+          mapped_row(addrs, staging, sub);
+          active[slot] = 0;
+          free_[nfree++] = slot;
+          sub++;
+          done++;
+          continue;
         }
         sub++;
       }
+      if (done == n) break;
       DWORD got = 0;
       ULONG_PTR key = 0;
       OVERLAPPED* pov = nullptr;
-      BOOL okr = GetQueuedCompletionStatus(iocp, &got, &key, &pov, INFINITE);
-      size_t slot = (size_t)(pov - ovs.data());
+      const uint64_t before_wait = timing ? GetTickCount64() : 0;
+      BOOL okr = GetQueuedCompletionStatus(iocp, &got, &key, &pov, io_timeout_ms());
+      const DWORD error = okr ? ERROR_SUCCESS : GetLastError();
+      if (timing) {
+        const uint64_t elapsed = GetTickCount64() - before_wait;
+        wait_ms += elapsed; max_wait_ms = std::max(max_wait_ms, elapsed);
+      }
+      if (!okr && !pov && error == WAIT_TIMEOUT) {
+        fprintf(stderr, "ple_win: IO timeout after %lu ms; cancelling %zu/%zu rows\n",
+                (unsigned long)io_timeout_ms(), sub - done, n);
+        size_t pending = 0;
+        for (size_t i = 0; i < depth; i++)
+          if (active[i]) {
+            pending++;
+            cancel_one(&ovs[i]);
+          }
+        if (pending != sub - done) {
+          fprintf(stderr, "ple_win: inconsistent active batch (%zu != %zu)\n", pending,
+                  sub - done);
+          abort();
+        }
+        // Rows never submitted have no kernel writer and are safe to copy now.
+        for (size_t row = sub; row < n; row++) mapped_row(addrs, staging, row);
+        // A cancelled ReadFile still owns its OVERLAPPED/staging until its
+        // completion arrives. Drain all of them before returning to the caller.
+        while (pending) {
+          got = 0;
+          key = 0;
+          pov = nullptr;
+          okr = GetQueuedCompletionStatus(iocp, &got, &key, &pov, io_timeout_ms());
+          const DWORD cancel_error = okr ? ERROR_SUCCESS : GetLastError();
+          if (!okr && !pov && cancel_error == WAIT_TIMEOUT) {
+            fprintf(stderr, "ple_win: cancelled IO still pending; retrying cancel\n");
+            for (size_t i = 0; i < depth; i++)
+              if (active[i]) cancel_one(&ovs[i]);
+            continue;
+          }
+          const size_t slot = completion_slot(pov, ovs.data(), depth, got, cancel_error);
+          if (!active[slot]) {
+            fprintf(stderr, "ple_win: duplicate completion for slot %zu\n", slot);
+            abort();
+          }
+          active[slot] = 0;
+          if (!okr || got != g_ple_rb) mapped_row(addrs, staging, rows[slot]);
+          pending--;
+        }
+        done = n;
+        break;
+      }
+      const size_t slot = completion_slot(pov, ovs.data(), depth, got, error);
+      if (!active[slot]) {
+        fprintf(stderr, "ple_win: duplicate completion for slot %zu\n", slot);
+        abort();
+      }
+      active[slot] = 0;
       if (!okr || got != g_ple_rb) {
         fprintf(stderr,
-                "ple_win: read completion failed (row=%zu, got=%lu, err=%lu)\n",
-                pov ? rows[slot] : (size_t)-1, (unsigned long)got,
-                (unsigned long)GetLastError());
-        abort();
+                "ple_win: read completion failed (row=%zu, got=%lu, err=%lu); "
+                "using mapped read\n",
+                rows[slot], (unsigned long)got, (unsigned long)error);
+        mapped_row(addrs, staging, rows[slot]);
       }
       free_[nfree++] = slot;
       done++;
     }
+    if (timing)
+      fprintf(stderr, "[ple-row-wait] rows=%zu submit_ms=%llu completion_wait_ms=%llu "
+                      "max_submit_ms=%llu max_completion_wait_ms=%llu\n", n,
+              (unsigned long long)submit_ms, (unsigned long long)wait_ms,
+              (unsigned long long)max_submit_ms, (unsigned long long)max_wait_ms);
+  }
+
+  // Split form of run() for one small batch (n <= DEPTH): issue() posts reads
+  // now, wait_all() collects every submitted completion later. Rows that could
+  // not be submitted are copied from the mapped table immediately. Same bytes
+  // as run(). Lets the caller post the reads, enqueue GPU work, then wait, with
+  // no helper thread (10-12: spawning threads per verify cost ~2 ms under
+  // serving load). One batch in flight at a time.
+  std::vector<OVERLAPPED> b_ovs;
+  std::vector<char> b_active;
+  size_t b_sub = 0;
+  const uint64_t* b_addrs = nullptr;
+  uint8_t* b_staging = nullptr;
+  void issue(const uint64_t* addrs, uint8_t* staging, uint64_t table_va, size_t n) {
+    std::unique_lock<std::mutex> lk(run_mu);
+    b_ovs.assign(n, OVERLAPPED{});  // never reallocated while reads are pending
+    b_active.assign(n, 0);
+    b_sub = 0;
+    b_addrs = addrs;
+    b_staging = staging;
+    for (size_t i = 0; i < n; i++) {
+      OVERLAPPED* ov = &b_ovs[i];
+      const uint64_t off = g_ple_foff + (addrs[i] - table_va);
+      ov->Offset = (DWORD)(off & 0xffffffffu);
+      ov->OffsetHigh = (DWORD)(off >> 32);
+      BOOL r = ReadFile(fh, staging + i * g_ple_rb, g_ple_rb, nullptr, ov);
+      const DWORD error = r ? ERROR_SUCCESS : GetLastError();
+      if (!r && error != ERROR_IO_PENDING) {
+        fprintf(stderr, "ple_win: ReadFile row %zu failed: %lu; using mapped read\n", i,
+                (unsigned long)error);
+        for (size_t j = i; j < n; j++) mapped_row(addrs, staging, j);
+        break;
+      }
+      b_active[i] = 1;
+      b_sub++;
+    }
+    batch_lk = std::move(lk);
+  }
+  void wait_all() {
+    size_t done = 0;
+    while (done < b_sub) {
+      DWORD got = 0;
+      ULONG_PTR key = 0;
+      OVERLAPPED* pov = nullptr;
+      BOOL okr = GetQueuedCompletionStatus(iocp, &got, &key, &pov, io_timeout_ms());
+      const DWORD error = okr ? ERROR_SUCCESS : GetLastError();
+      if (!okr && !pov && error == WAIT_TIMEOUT) {
+        fprintf(stderr, "ple_win: split IO timeout after %lu ms; cancelling %zu rows\n",
+                (unsigned long)io_timeout_ms(), b_sub - done);
+        for (size_t i = 0; i < b_sub; i++)
+          if (b_active[i]) cancel_one(&b_ovs[i]);
+        continue;
+      }
+      const size_t slot = completion_slot(pov, b_ovs.data(), b_sub, got, error);
+      if (!b_active[slot]) {
+        fprintf(stderr, "ple_win: duplicate split completion for slot %zu\n", slot);
+        abort();
+      }
+      b_active[slot] = 0;
+      if (!okr || got != g_ple_rb) {
+        fprintf(stderr, "ple_win: read completion failed (row=%zu, got=%lu, err=%lu); "
+                        "using mapped read\n",
+                slot, (unsigned long)got, (unsigned long)error);
+        mapped_row(b_addrs, b_staging, slot);
+      }
+      done++;
+    }
+    b_active.clear();
+    b_sub = 0;
+    b_addrs = nullptr;
+    b_staging = nullptr;
+    if (batch_lk.owns_lock()) batch_lk.unlock();
   }
 };
 
+// 读取器，各自独立的句柄与 IOCP：
+//   g_ple_win    同步小批量（decode 每 token 16 行、NOSORT 调试路径），绑定槽的线程调用；
+//   g_ple_win_fls PLE flight（prefill gather：pump 线程 run / 小批 issue+wait_all）。
+// flight 会在 chunk 结束时发起、在后台线程跑到下一个 chunk 的 L0，期间 GPU 可能已
+// 交给另一个槽做 decode。两者共用一个 IOCP 时会互相取走对方的完成包（槽位按
+// OVERLAPPED 地址回推，取错即越界写堆 / 栈上 OVERLAPPED 被提前释放），并发服务下
+// 进程 0xC0000005。flight 同一时刻只有一个（新 flight 前必先 join 旧的），故
+// flight 实例集合天然独占；集合内每个实例只被一个 pump 线程使用（run() 还有
+// run_mu 兜底）。
+// A2：flight 实例数 = GDEC_PLE_RINGS（默认 8，对齐 Linux io_uring 多环）。
+// 单实例单泵实测只有 ~23K IOPS（90B 随机读 47.7 GiB 表，page cache 装不下），
+// 多实例多线程把完成循环的 syscall 开销也并行掉。
+static constexpr int kPleWinFlMax = 16;
 static PleWin g_ple_win;
+static PleWin g_ple_win_fls[kPleWinFlMax];
+static int g_ple_win_nfl = 0;
 
 static void ple_uring_open(const char* path) {
   // 名字沿用 Linux 版本；Windows 下建立 IOCP 句柄
-  g_ple_win.setup(path);
+  g_ple_win_nfl = 0;
+  if (!g_ple_win.setup(path)) return;
+  int want = 8;
+  if (const char* e = getenv("GDEC_PLE_RINGS"))
+    want = std::max(1, std::min(kPleWinFlMax, atoi(e)));
+  for (int i = 0; i < want; i++) {
+    if (!g_ple_win_fls[i].setup(path)) break;
+    g_ple_win_nfl = i + 1;
+  }
+  fprintf(stderr, "ple_win: %d shared flight IOCP pumps, separate synchronous reader\n", g_ple_win_nfl);
 }
 
-static bool ple_uring_ready() { return g_ple_win.ok(); }
-#define PLE_PUMP g_ple_win
+static bool ple_uring_ready() { return g_ple_win.ok() && g_ple_win_nfl > 0; }
+static int ple_pump_count() { return g_ple_win_nfl; }
+#define PLE_PUMP g_ple_win_fls[0]
+#define PLE_PUMP_I(i) g_ple_win_fls[i]
+
+// Queue-backed lookahead already computes addresses on a host worker.
+// Dispatch its reads through the same upstream global readers as inline
+// gather; no request-owned reader pools or duplicate IOCP sets are created.
+static void ple_read_flight_rows(const uint64_t* addresses, uint8_t* staging,
+                                 uint64_t table, size_t rows) {
+  if (!ple_uring_ready()) throw std::runtime_error("PLE flight readers unavailable");
+  const size_t count = rows >= 64 * 16 ? (size_t)ple_pump_count() : 1;
+  if (count == 1) return PLE_PUMP_I(0).run(addresses, staging, table, rows);
+  std::vector<std::thread> workers;
+  std::vector<std::exception_ptr> errors(count);
+  workers.reserve(count);
+  try {
+    for (size_t i = 0; i < count; ++i) workers.emplace_back([&, i] {
+      try {
+        const size_t begin = rows * i / count, end = rows * (i + 1) / count;
+        PLE_PUMP_I(i).run(addresses + begin, staging + begin * g_ple_rb,
+                         table, end - begin);
+      } catch (...) { errors[i] = std::current_exception(); }
+    });
+  } catch (...) {
+    for (auto& worker : workers) worker.join();
+    throw;
+  }
+  for (auto& worker : workers) worker.join();
+  for (const auto& error : errors) if (error) std::rethrow_exception(error);
+}
 
 struct PleWinPrefetch {
   struct Buffer {
@@ -276,7 +666,6 @@ struct PleWinPrefetch {
     hipEvent_t consumed = nullptr;
     bool used = false;
   };
-  PleWin reader;
   std::array<Buffer, 2> buffers;
   std::unique_ptr<ple_prefetch::Queue> queue;
   size_t slot = 0;
@@ -293,7 +682,7 @@ struct PleWinPrefetch {
 
   bool setup(int capacity, const std::vector<int64_t>& history,
              const std::vector<int>& tokens, ple_prefetch::Hash hash) {
-    if (!reader.setup(g_ple_win.path.c_str())) return false;
+    if (!ple_uring_ready()) return false;
     for (auto& buffer : buffers) {
       CK(hipHostMalloc((void**)&buffer.host,
                        (size_t)capacity * 16 * hash.row_bytes,
@@ -304,14 +693,14 @@ struct PleWinPrefetch {
     queue = std::make_unique<ple_prefetch::Queue>(
         history, tokens, hash,
         std::array<uint8_t*, 2>{buffers[0].host, buffers[1].host},
-        [this, hash](const uint64_t* addrs, uint8_t* staging, size_t rows) {
-          reader.run(addrs, staging, hash.table, rows);
+        [hash](const uint64_t* addrs, uint8_t* staging, size_t rows) {
+          ple_read_flight_rows(addrs, staging, hash.table, rows);
         },
         [this](size_t buffer_index) {
           Buffer& buffer = buffers[buffer_index];
           if (buffer.used) CK(hipEventSynchronize(buffer.consumed));
         });
-    fprintf(stderr, "ple_prefetch: enabled (2 x %.1f MiB pinned staging)\n",
+    fprintf(stderr, "ple_prefetch: enabled (2 x %.1f MiB pinned staging, shared global IOCP pumps)\n",
             (double)capacity * 16 * hash.row_bytes / (1024 * 1024));
     return true;
   }
@@ -341,6 +730,13 @@ struct PleWinPrefetch {
 
 #endif  // _WIN32
 
+#ifndef _WIN32
+static void ple_read_flight_rows(const uint64_t* addresses, uint8_t* staging,
+                                 uint64_t table, size_t rows) {
+  PLE_PUMP.run(addresses, staging, table, rows);
+}
+#endif
+
 struct PleWinPrefetch;
 
 constexpr int INDEX_BUDGET = 512;
@@ -361,19 +757,8 @@ __device__ __forceinline__ int qsa_source_pos(int slot, int visible,
 // contiguous layout (identity), so every kernel below keeps its old addressing
 // bit-for-bit when paging is off. Only addresses change, never values or
 // accumulation order, so paged runs are bitwise identical to contiguous ones.
-constexpr int KV_PAGE_SHIFT = 8;
-constexpr int KV_PAGE = 1 << KV_PAGE_SHIFT;          // 256 tokens
-constexpr int KV_PAGE_BLOCKS = KV_PAGE / 4;          // 64 indexer blocks
-constexpr int KV_PAGE_BLOCK_SHIFT = KV_PAGE_SHIFT - 2;
-__device__ __forceinline__ int kv_row(const int* __restrict__ ptab, int t) {
-  return ptab ? (ptab[t >> KV_PAGE_SHIFT] << KV_PAGE_SHIFT) | (t & (KV_PAGE - 1))
-              : t;
-}
-__device__ __forceinline__ int ik_blk(const int* __restrict__ ptab, int b) {
-  return ptab ? (ptab[b >> KV_PAGE_BLOCK_SHIFT] << KV_PAGE_BLOCK_SHIFT) |
-                    (b & (KV_PAGE_BLOCKS - 1))
-              : b;
-}
+// Shared page constants / kv_row / ik_blk precede the index kernels in
+// 09_kernels_index.inc (included earlier by gdec.cpp).
 
 // ---- A2: host-side page allocator + per-sequence page table ----
 // KvPagePool hands out physical pages [0, npages). Physical page `npages` is
@@ -451,6 +836,15 @@ struct KvSeqTable {
     mapped = 0;
   }
   int rows() const { return mapped * KV_PAGE; }
+  // Additional physical pages needed to write [start, end): unmapped tail
+  // pages plus a private replacement for every shared page in the range.
+  int prepare_need(const KvPagePool& pool, int start, int end) const {
+    const int last = (end + KV_PAGE - 1) / KV_PAGE;
+    int need = std::max(0, last - mapped);
+    for (int lp = std::max(0, start) / KV_PAGE; lp < std::min(last, mapped); lp++)
+      if (pool.ref[(size_t)tab[(size_t)lp]] > 1) need++;
+    return need;
+  }
   // Back rows [0, end). false: end beyond the table or pool exhausted (pages
   // mapped so far stay mapped; a later trim releases them).
   bool reserve(KvPagePool& pool, int end) {
@@ -544,7 +938,8 @@ __device__ __forceinline__ float4 kv_ld4(const uint16_t* __restrict__ p) {
 // table's left edge (position < tab_base).
 __device__ void index_norm_rope(float value, const float* weight, float* out,
                                 int position, float eps, double theta,
-                                const float2* cs_tab = nullptr, int tab_base = 0) {
+                                const float2* cs_tab = nullptr, int tab_base = 0,
+                                uint16_t* out16 = nullptr) {
   __shared__ float values[128], sums[128];
   int d = threadIdx.x;
   sums[d] = value * value;
@@ -571,6 +966,7 @@ __device__ void index_norm_rope(float value, const float* weight, float* out,
                 : values[d] * cs + values[d - 32] * sn;
   }
   out[d] = v;
+  if (out16) out16[d] = __half_as_ushort(__float2half_rn(v));  // C1 f16 twin (RNE)
   (void)theta;
 }
 
@@ -578,7 +974,8 @@ __global__ void k_index_q(const float* proj, const float* norm, float* queries,
                            int P, float eps, double theta, const int* pos = nullptr,
                            int base = 0, const float2* cs_tab = nullptr,
                            const int* __restrict__ d_rdelta = nullptr,
-                           const int* __restrict__ d_vb = nullptr) {
+                           const int* __restrict__ d_vb = nullptr,
+                           uint16_t* queries16 = nullptr) {
   int t = blockIdx.x, h = blockIdx.y;
   if (d_vb) base = *d_vb;  // P3-A: device-mirrored base (graph-replayable)
   // d_rdelta (M-RoPE decode): rope angle position += request rope_delta.
@@ -588,7 +985,8 @@ __global__ void k_index_q(const float* proj, const float* norm, float* queries,
   if (d_rdelta) position += *d_rdelta;
   index_norm_rope(proj[(size_t)t * 640 + h * 128 + threadIdx.x], norm,
                   queries + (size_t)t * 512 + h * 128, position, eps,
-                  theta, cs_tab, base);
+                  theta, cs_tab, base,
+                  queries16 ? queries16 + (size_t)t * 512 + h * 128 : nullptr);
 }
 
 // Pooled indexer keys: absolute 4-token blocks. base = absolute position of
@@ -600,7 +998,8 @@ __global__ void k_index_pool(const float* proj, const float* norm, float* keys,
                               const float* ring = nullptr,
                               const float2* cs_tab = nullptr,
                               const int* __restrict__ ptab = nullptr,
-                              const int* __restrict__ d_vb = nullptr) {
+                              const int* __restrict__ d_vb = nullptr,
+                              uint16_t* keys16 = nullptr) {
   if (d_vb) base = *d_vb;  // P3-A: device-mirrored base (graph-replayable)
   int b = blockIdx.x + (base / 4), d = threadIdx.x;  // absolute block id
   float v = 0.f;
@@ -609,8 +1008,9 @@ __global__ void k_index_pool(const float* proj, const float* norm, float* keys,
     v += lt >= 0 ? proj[(size_t)lt * 640 + 512 + d]
                  : ring[(size_t)((b * 4 + j) % 4) * 128 + d];
   }
-  index_norm_rope(v * 0.25f, norm, keys + (size_t)ik_blk(ptab, b) * 128, b * 4,
-                  eps, theta, cs_tab, base);
+  const size_t blk = (size_t)ik_blk(ptab, b) * 128;
+  index_norm_rope(v * 0.25f, norm, keys + blk, b * 4,
+                  eps, theta, cs_tab, base, keys16 ? keys16 + blk : nullptr);
 }
 
 __global__ void k_index_ring(const float* proj, float* ring, int P, int base = 0,
@@ -624,7 +1024,8 @@ __global__ void k_index_ring(const float* proj, float* ring, int P, int base = 0
 __global__ void k_index_append(const float* proj, const float* norm, float* ring,
                                 float* keys, const int* pos, float eps, double theta,
                                 const int* __restrict__ d_rdelta = nullptr,
-                                const int* __restrict__ ptab = nullptr) {
+                                const int* __restrict__ ptab = nullptr,
+                                uint16_t* keys16 = nullptr) {
   int t = *pos, d = threadIdx.x;
   ring[(t % 4) * 128 + d] = proj[512 + d];
   __syncthreads();
@@ -635,12 +1036,22 @@ __global__ void k_index_append(const float* proj, const float* norm, float* ring
   // cache position + request rope_delta (zero for text-only).
   int position = t - 3 + (d_rdelta ? *d_rdelta : 0);
   index_norm_rope(v * 0.25f, norm, keys + (size_t)ik_blk(ptab, t / 4) * 128,
-                  position, eps, theta);
+                  position, eps, theta, nullptr, 0,
+                  keys16 ? keys16 + (size_t)ik_blk(ptab, t / 4) * 128 : nullptr);
 }
 
+template <bool BatchRows = false>
 __global__ void k_index_scores(const float* queries, const float* keys, float* scores,
                                 int stride, const int* pos,
                                 const int* __restrict__ ptab = nullptr) {
+  if constexpr (BatchRows) {
+    // Same per-query block shape and dot-product tree as decode. Each row
+    // gets its own four full-stride score planes and absolute-position slot.
+    const size_t row = blockIdx.y;
+    queries += row * 512;
+    scores += row * 4 * stride;
+    pos += row;
+  }
   int b = blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
   int lane = threadIdx.x % warpSize;
   if (*pos < 2051 || b >= (*pos + 1) / 4) return;
@@ -654,6 +1065,33 @@ __global__ void k_index_scores(const float* queries, const float* keys, float* s
   }
 }
 
+// Tail-only MTP proposal context: score only initialized absolute blocks.
+// Compact score ids are relative to begin_block; selected ids are translated
+// back before attention. The trunk always uses k_index_scores unchanged.
+__global__ void k_mtp_index_scores_tail(
+    const float* queries, const float* keys, float* scores, int stride,
+    int begin_block, const int* pos, const int* __restrict__ ptab) {
+  const int b = blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
+  const int absolute_block = begin_block + b;
+  if (absolute_block >= (*pos + 1) / 4) return;
+  const int lane = threadIdx.x % warpSize;
+  const float* kb = keys + (size_t)ik_blk(ptab, absolute_block) * 128;
+  for (int h = 0; h < 4; h++) {
+    float sum = 0.f;
+    for (int d = lane; d < 128; d += warpSize)
+      sum += queries[h * 128 + d] * kb[d];
+    for (int s = warpSize / 2; s; s >>= 1)
+      sum += __shfl_down_sync(~0ull, sum, s);
+    if (!lane) scores[h * stride + b] = sum;
+  }
+}
+
+__global__ void k_mtp_index_absolute(int* selected, int begin_block) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  // Host requires at least 512 complete valid blocks, so every id is valid.
+  if (i < 512) selected[i] += begin_block;
+}
+
 // Paged prefill: gather logical blocks [0, nb) of one layer's indexer keys
 // into a contiguous scratch so the score sgemm / tiled kernel keep their
 // exact shape (bit-identical to the unpaged layout). grid = nb, block = 128.
@@ -665,6 +1103,25 @@ __global__ void k_ik_gather(const float* __restrict__ src,
   dst[(size_t)b * 128 + threadIdx.x] =
       src[(size_t)ik_blk(ptab, b) * 128 + threadIdx.x];
 }
+// C1 f16 twin gather (same layout, 16-bit elements)
+__global__ void k_ik_gather16(const uint16_t* __restrict__ src,
+                              const int* __restrict__ ptab,
+                              uint16_t* __restrict__ dst, int nb) {
+  int b = blockIdx.x;
+  if (b >= nb) return;
+  dst[(size_t)b * 128 + threadIdx.x] =
+      src[(size_t)ik_blk(ptab, b) * 128 + threadIdx.x];
+}
+// C1: rebuild f16 twin blocks [0, nb) from the fp32 indexer keys (kvsnap
+// restore writes only fp32 pages; twins are derived state, not saved).
+__global__ void k_ik_twin_build(const float* __restrict__ src,
+                                const int* __restrict__ ptab,
+                                uint16_t* __restrict__ dst, int nb) {
+  int b = blockIdx.x;
+  if (b >= nb) return;
+  const size_t blk = (size_t)ik_blk(ptab, b) * 128 + threadIdx.x;
+  dst[blk] = __half_as_ushort(__float2half_rn(src[blk]));
+}
 
 // Exact top-512 via bounded merges, using rocPRIM radix sort. Float scores are
 // nonnegative; low bits break equal-score ties by smaller block id.
@@ -673,7 +1130,7 @@ __global__ void k_index_select(const float* scores, int stride, int* selected,
                                 int first, const int* pos = nullptr) {
   using TopSort = rocprim::block_radix_sort<uint64_t, 256, Items>;
   using IdSort = rocprim::block_radix_sort<int, 256, 2>;
-  __shared__ union { typename TopSort::storage_type top; IdSort::storage_type ids; } storage;
+  __shared__ union { typename TopSort::storage_type top; typename IdSort::storage_type ids; } storage;
   __shared__ uint64_t best[512];
   int q = blockIdx.x, t = pos ? *pos : first + q, n = (t + 1) / 4;
   int tid = threadIdx.x;
@@ -735,6 +1192,24 @@ static void index_select(const float* scores, int stride, int* selected,
     k_index_select<16><<<count, 256, 0, g_str>>>(scores, stride, selected, first, pos);
 }
 
+// Match index_select(..., pos != nullptr)'s decode dispatch while the existing
+// kernels' query dimension handles consecutive absolute positions. Dispatch
+// must use stride, not the current visible count, to retain the serial template.
+static void index_select_serial_rows(const float* scores, int stride, int* selected,
+                                     int first, int count) {
+  static bool old_sel = getenv("GDEC_INDEX_OLDSEL") != nullptr;
+  if (!old_sel && stride > 512 && stride <= 8192) {
+    k_index_select_rs<<<count, 256, 0, g_str>>>(scores, stride, selected, first);
+    return;
+  }
+  if (stride <= 1024)
+    k_index_select<4><<<count, 256, 0, g_str>>>(scores, stride, selected, first);
+  else if (stride <= 2048)
+    k_index_select<8><<<count, 256, 0, g_str>>>(scores, stride, selected, first);
+  else
+    k_index_select<16><<<count, 256, 0, g_str>>>(scores, stride, selected, first);
+}
+
 __global__ void k_moe_route_pack(const int* ids, int* keys, int* values, int pairs, int k) {
   int p = blockIdx.x * blockDim.x + threadIdx.x;
   if (p >= pairs) return;
@@ -766,16 +1241,16 @@ __global__ void k_moe_route_unpack(const int* keys, const int* values,
 
 struct MoeTile { int expert, first, count; };
 
-__global__ void k_moe_tiles(const int* eoff, MoeTile* tiles, int* total, int experts) {
+__global__ void k_moe_tiles(const int* eoff, MoeTile* tiles, int* total, int experts, int cap) {
   using Scan = rocprim::block_scan<int, 512>;
   __shared__ Scan::storage_type storage;
   int e = threadIdx.x;
   int first = e < experts ? eoff[e] : 0;
   int ne = e < experts ? eoff[e + 1] - first : 0;
-  int count = (ne + 63) / 64, begin;
+  int count = (ne + cap - 1) / cap, begin;
   Scan().exclusive_scan(count, begin, 0, storage);
   if (e == 511) *total = begin + count;
-  for (int j = 0; j < count; j++) tiles[begin + j] = {e, first + j * 64, min(64, ne - j * 64)};
+  for (int j = 0; j < count; j++) tiles[begin + j] = {e, first + j * cap, min(cap, ne - j * cap)};
 }
 
 struct GpuMoeRouting {

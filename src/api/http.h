@@ -18,6 +18,8 @@
 #include <string>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #include "sockt.h"
 
 namespace http {
@@ -30,11 +32,13 @@ struct Error {
     std::string message;
     std::string type;  // "invalid_request_error" | "server_error" | ...
     std::string code;  // "null" => JSON null
+    nlohmann::ordered_json details = nullptr;
 };
 
 [[noreturn]] void fail(int status, std::string message,
                        std::string type = "invalid_request_error",
-                       std::string code = "null");
+                       std::string code = "null",
+                       nlohmann::ordered_json details = nullptr);
 
 struct Request {
     std::string method;
@@ -83,8 +87,9 @@ class Server {
     ~Server();
 
     bool listen(const std::string& host_port, std::string* err);
-    void on(const std::string& method, const std::string& path, Handler h);
+    void on(const std::string& method, const std::string& path, Handler h, bool cors = false);
     void set_not_found(Handler h);
+    void set_request_filter(Handler h) { request_filter_ = std::move(h); }
     void run();  // blocks until stop()
 
     void stop() { running_ = false; }
@@ -101,9 +106,11 @@ class Server {
     struct Route {
         std::string method, path;
         Handler handler;
+        bool cors;
     };
     std::vector<Route> routes_;
     Handler not_found_;
+    Handler request_filter_;
     sock_t lfd_ = -1;
     int port_ = 0;
     std::atomic<bool> running_{false};
@@ -113,6 +120,7 @@ class Server {
 // {"error":{"message":...,"type":...,"param":null,"code":null}}
 std::string error_json(const std::string& message,
                        const std::string& type = "invalid_request_error",
-                       const std::string& code = "null");
+                       const std::string& code = "null",
+                       const nlohmann::ordered_json& details = nullptr);
 
 }  // namespace http

@@ -4,15 +4,15 @@
 # 用法:
 #   bash build.sh                 # all:引擎 + benchmark + API(服务器+CLI工具),并行
 #   bash build.sh --bundle        # 同上，并打包分发所需的全部运行库
-#   bash build.sh engine [名字]   # 只编引擎 → build/<名字>(默认 gdec)
-#   bash build.sh bench           # 编译独立性能测试工具 → build/gdec-bench
+#   bash build.sh engine [名字]   # 只编引擎 → build/<名字>(默认 qwenox-engine)
+#   bash build.sh bench           # 编译独立性能测试工具 → build/qwenox-bench
 #   bash build.sh api             # 只编 API 服务器 + CLI 工具
 #   bash build.sh test            # 编 ktest 并运行
 #
 # 产物:
-#   build/gdec    引擎(src/gpu/gdec.cpp)
-#   build/gdec-bench    独立性能测试工具(src/gpu/bench_main.cpp)
-#   build/gdec-api      API 服务器(src/api/*.cpp)
+#   build/qwenox-engine    引擎(src/gpu/qwenox.cpp)
+#   build/qwenox-bench    独立性能测试工具(src/gpu/bench_main.cpp)
+#   build/qwenox-api      API 服务器(src/api/*.cpp)
 #   build/{tok_cli,tpl_cli,eng_cli,http_selftest,toolparse_test,vision_test}
 #   build/ktest         引擎内核测试
 #   build/lib/          --bundle 时生成的运行库与 gfx1151 kernel db
@@ -34,13 +34,14 @@ done
 set -- "${POSITIONAL[@]}"
 [[ $# -le 2 ]] || { usage >&2; exit 2; }
 TARGET="${1:-all}"
-ENGINE_NAME="${2:-gdec}"
+ENGINE_NAME="${2:-qwenox-engine}"
 case "$TARGET" in
   all|engine|api|bench|test) ;;
   *) usage >&2; exit 2 ;;
 esac
 command -v flock >/dev/null || { echo '缺少 flock，请安装 util-linux' >&2; exit 1; }
-if processes="$(pgrep -af '(^|/)(gdec[^/[:space:]]*|flash_serve|serve_api\.py)([[:space:]]|$)')"; then
+source "$ROOT/tools/service_processes.sh"
+if processes="$(running_service_processes)"; then
   echo "已有引擎或 API 在运行，请先在原终端停止服务：$processes" >&2
   exit 1
 fi
@@ -48,7 +49,7 @@ mkdir -p build
 exec 9>build/.build.lock
 flock -n 9 || { echo '本目录已有编译任务在运行' >&2; exit 1; }
 exec 8>"${XDG_RUNTIME_DIR:-/run/user/$UID}/hgn-work.lock"
-flock -n 8 || { echo '另一个 gfx1151-engine 编译或启动任务正在运行' >&2; exit 1; }
+flock -n 8 || { echo '另一个 Qwenox 编译或启动任务正在运行' >&2; exit 1; }
 
 GPU_ARCH="${GPU_ARCH:-gfx1151}"
 if [[ "$TARGET" != api ]]; then
@@ -219,14 +220,18 @@ bundle_api_runtime() {
 
 build_engine() {
   compile "build/$ENGINE_NAME" 8 600 "$HIPCC" -O3 -Werror \
-    --offload-arch="$GPU_ARCH" src/gpu/gdec.cpp -lrocblas -lhipblaslt \
+    --offload-arch="$GPU_ARCH" src/gpu/qwenox.cpp -lrocblas -lhipblaslt \
     "${BUNDLE_RPATH[@]}"
 }
 
 build_bench() {
-  compile build/gdec-bench 8 600 "$HIPCC" -O3 -Werror -std=c++17 \
+  local objdir=build/.bench-obj
+  mkdir -p "$objdir"
+  "$CXX" -O2 -std=c++17 -Isrc/api -Ithird_party -Ithird_party/miniz \
+    -c src/api/tokenizer.cpp -o "$objdir/tokenizer.o" || return 1
+  compile build/qwenox-bench 8 600 "$HIPCC" -O3 -Werror -std=c++17 \
     --offload-arch="$GPU_ARCH" -Ithird_party src/gpu/bench_main.cpp \
-    -lrocblas -lhipblaslt "${BUNDLE_RPATH[@]}"
+    -Xlinker "$objdir/tokenizer.o" -lrocblas -lhipblaslt "${BUNDLE_RPATH[@]}"
 }
 
 API_FLAGS=(-O2 -std=c++17 -Isrc/api -Ithird_party -Wall -Wextra -Wpedantic
@@ -234,11 +239,11 @@ API_FLAGS=(-O2 -std=c++17 -Isrc/api -Ithird_party -Wall -Wextra -Wpedantic
 # tokenizer/chat_template 由 CLI 与服务器共用,每个目标须显式列出源文件
 # (否则 main.cpp 会与 CLI 的 main 冲突)。
 build_api() {
-  compile build/gdec-api 8 120 "$CXX" "${API_FLAGS[@]}" \
+  compile build/qwenox-api 8 120 "$CXX" "${API_FLAGS[@]}" \
     src/api/http.cpp src/api/engine_client.cpp src/api/tokenizer.cpp \
     src/api/chat_template.cpp src/api/json_py.cpp src/api/toolparse.cpp \
     src/api/vision.cpp src/api/reqstat.cpp src/api/reqstat_read.cpp \
-    src/api/main.cpp -lpng -ljpeg -lwebp -lpthread || return 1
+    src/api/snap_cuts.cpp src/api/main.cpp -lpng -ljpeg -lwebp -lpthread || return 1
   compile build/tok_cli 8 120 "$CXX" "${API_FLAGS[@]}" \
     src/api/tokenizer.cpp src/api/tok_cli.cpp || return 1
   compile build/tpl_cli 8 120 "$CXX" "${API_FLAGS[@]}" \
@@ -254,10 +259,18 @@ build_api() {
   compile build/vision_test 8 120 "$CXX" "${API_FLAGS[@]}" \
     src/api/vision.cpp src/api/tokenizer.cpp src/api/vision_test.cpp \
     -lpng -ljpeg -lwebp -lpthread || return 1
+  compile build/snap_cuts_test 8 120 "$CXX" "${API_FLAGS[@]}" \
+    src/api/snap_cuts.cpp src/api/snap_cuts_test.cpp src/api/chat_template.cpp \
+    src/api/tokenizer.cpp src/api/json_py.cpp src/api/vision.cpp \
+    -lpng -ljpeg -lwebp -lpthread || return 1
 }
 
 build_test() {
+  run 1 30 bash tools/linux_runtime_test.sh || return 1
+  run 1 120 python3 tools/ple_table_test.py --cxx "$CXX" || return 1
   run 8 180 python3 tools/kv_admission_test.py --cxx "$CXX" || return 1
+  run 8 180 python3 tools/kv_page_test.py --cxx "$CXX" || return 1
+  run 8 180 python3 tools/kvsnap_writer_test.py --cxx "$CXX" || return 1
   compile build/ktest 8 600 "$HIPCC" -O3 -Werror --offload-arch="$GPU_ARCH" \
     -I src/gpu tools/ktest.cu -lrocblas -lhipblaslt \
     "${BUNDLE_RPATH[@]}" || return 1
@@ -270,21 +283,19 @@ case "$TARGET" in
     ;;
   bench)
     build_bench
-    (( ! BUNDLE_RUNTIME )) || bundle_gpu_runtime build/gdec-bench
+    (( ! BUNDLE_RUNTIME )) || bundle_gpu_runtime build/qwenox-bench
     ;;
   api)
     build_api
-    (( ! BUNDLE_RUNTIME )) || bundle_api_runtime build/gdec-api
+    (( ! BUNDLE_RUNTIME )) || bundle_api_runtime build/qwenox-api
     ;;
   test)
     build_test
     if (( BUNDLE_RUNTIME )); then
       bundle_gpu_runtime build/ktest
-      run 8 600 env \
-        "LD_LIBRARY_PATH=$ROOT/build/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-        "ROCBLAS_TENSILE_LIBPATH=$ROOT/build/lib/rocblas/library" \
-        "HIPBLASLT_TENSILE_LIBPATH=$ROOT/build/lib/hipblaslt/library" \
-        build/ktest
+      source "$ROOT/tools/bundled_runtime.sh"
+      use_bundled_runtime "$ROOT/build/lib" "$GPU_ARCH"
+      run 8 600 build/ktest
     else
       run 8 600 build/ktest
     fi
@@ -299,7 +310,7 @@ case "$TARGET" in
     [[ "$fail" == 0 ]] || { echo '[失败] 见上方编译输出' >&2; exit 1; }
     if (( BUNDLE_RUNTIME )); then
       bundle_gpu_runtime "build/$ENGINE_NAME"
-      bundle_api_runtime build/gdec-api
+      bundle_api_runtime build/qwenox-api
     fi
     ;;
 esac

@@ -2,7 +2,10 @@
 #include "gdec.cpp"
 
 #include "../api/tokenizer.h"
-#include "../api/tokenizer.cpp"
+#include "../service_conf.h"
+// Compile tokenizer.cpp as a separate host object. Including it in this HIP
+// translation unit makes the device pass parse nlohmann/json unnecessarily
+// and fails with some Linux clang/libstdc++ combinations.
 
 #include <cctype>
 #include <cerrno>
@@ -270,6 +273,9 @@ static std::string choose_format(const BenchConfig& config) {
     if (format == "hgn" || format == "gguf") return format;
     throw std::runtime_error("GDEC_BENCH_FORMAT must be hgn or gguf");
   }
+  const auto saved = svcconf::conf_marker((config.root / "service.conf").string(), "# start_win: weights=");
+  if (saved == "gguf") return "gguf";
+  if (saved == "v1" || saved == "v2") return "hgn";
   const auto hgn = rooted_path(config, config_value(config, "MODEL_FILE"));
   const auto gguf = rooted_path(config, config_value(config, "GGUF_FILE"));
   std::error_code ec;
@@ -326,6 +332,10 @@ static void configure_runtime(const BenchConfig& config) {
   set_if_configured("GDEC_ROPE_BETA_FAST", "ROPE_BETA_FAST");
   set_if_configured("GDEC_ROPE_BETA_SLOW", "ROPE_BETA_SLOW");
   set_if_configured("GDEC_ROPE_ATTN_SCALE", "ROPE_ATTN_SCALE");
+  for (const char* key : {"SPEC_PRECISION", "SPEC_SERIAL_ORDER_MR", "V2_MOE",
+                         "V2_NATIVE_HT", "V2_DENSE_BACKEND", "V2_EXPERT_BACKEND",
+                         "V2_HT_ORDERED"})
+    set_if_configured((std::string("GDEC_") + key).c_str(), key);
   const std::string gamma = config_value(config, "MTP_GAMMA");
   if (!gamma.empty() && gamma != "0") set_env_value("GDEC_SPEC_GAMMA", gamma);
   else unset_env_value("GDEC_SPEC_GAMMA");
@@ -401,6 +411,7 @@ static LoadedModel load_model(const ModelPaths& paths, int maxctx) {
   memstats_capture_hip_baseline();
   devarena_init(checkpoint, maxctx);
   load_arena(checkpoint);
+  load_v2_weights(checkpoint);  // fork dense/rotation views, or native-only registration
   v2_init(checkpoint);  // hgn v2 sidecars / codebook (no-op for v1 and GGUF)
   loaded.model = std::make_unique<GpuModel>(checkpoint, maxctx);
   loaded.model->setup_draft_lmhead(g_lmhead_base_ok ? &g_lmhead_base : nullptr);
@@ -458,7 +469,7 @@ static std::vector<int> encode_case(const gdec::Tokenizer& tokenizer, const char
   return tokenizer.encode(formatted);
 }
 
-static int run_decode(GpuModel& model, const BenchConfig& config, int maxctx) {
+static int run_decode(GpuModel& model, const BenchConfig& config, const ModelPaths& paths, int maxctx) {
   if (!model.mtp_avail) {
     fprintf(stderr, "MTP decode benchmark skipped: no usable MTP weights are loaded.\n");
     return 1;
@@ -467,9 +478,11 @@ static int run_decode(GpuModel& model, const BenchConfig& config, int maxctx) {
       rooted_path(config, config_value(config, "TOKENIZER_DIR"));
   gdec::Tokenizer tokenizer;
   std::string tokenizer_error;
-  if (tokenizer_dir.empty() || !tokenizer.load(tokenizer_dir.string(), &tokenizer_error)) {
+  const auto source = paths.format == "gguf" ? paths.base : tokenizer_dir;
+  if (source.empty() || !tokenizer.load_preferred(source.string(), tokenizer_dir.string(),
+          (config.root / "data" / "tokenizer").string(), &tokenizer_error)) {
     fprintf(stderr, "MTP decode benchmark skipped: cannot load tokenizer from %s: %s\n",
-            tokenizer_dir.string().c_str(), tokenizer_error.c_str());
+            source.string().c_str(), tokenizer_error.c_str());
     return 1;
   }
   const DecodeCase cases[] = {
@@ -557,7 +570,7 @@ int main(int argc, char** argv) {
     printf("Model load: PASS (%s)\n", paths.base.string().c_str());
     printf("\nPrefill benchmark\n");
     run_prefill(model, config, maxctx);
-    const int decode_result = run_decode(model, config, maxctx);
+    const int decode_result = run_decode(model, config, paths, maxctx);
     if (decode_result != 0) return decode_result;
     printf("\nBenchmark complete: PASS\n");
     return 0;

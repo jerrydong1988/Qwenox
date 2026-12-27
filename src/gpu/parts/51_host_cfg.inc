@@ -218,8 +218,13 @@ static void buf_put(HBuf&& b) {
   if (!b.p) return;
   std::lock_guard<std::mutex> lk(g_pool_mtx);
   if (g_pool_bytes + b.cap > g_pool_max) return;  // freed on scope exit
-  g_pool_bytes += b.cap;
-  g_pool.push_back(std::move(b));
+  const size_t cap = b.cap;
+  try {
+    g_pool.push_back(std::move(b));
+    g_pool_bytes += cap;
+  } catch (const std::bad_alloc&) {
+    // Pooling is optional; the caller still owns the buffer on failure.
+  }
 }
 
 // ---- files -------------------------------------------------------------------
@@ -256,21 +261,24 @@ __attribute__((format(printf, 1, 2))) static void logf_locked(const char* fmt, .
   va_start(ap, fmt);
   const int k = vsnprintf(b, sizeof b, fmt, ap);
   va_end(ap);
-  if (k > 0) tl_log.append(b, std::min((size_t)k, sizeof b - 1));
+  if (k > 0) {
+    try { tl_log.append(b, std::min((size_t)k, sizeof b - 1)); }
+    catch (const std::bad_alloc&) {}  // Logging cannot interrupt an index update.
+  }
 }
 static void flush_log() {  // call with g_mtx NOT held
   if (tl_log.empty()) return;
   fputs(tl_log.c_str(), stderr);
   tl_log.clear();
 }
-static void rm_file(const std::string& name) {
-  std::error_code ec;
-  std::filesystem::remove(path_of(name), ec);
-  // Windows: a sharing violation (antivirus scan, indexer, an open handle)
-  // leaves the file on disk although the index already dropped its bytes
-  if (ec)
-    logf_locked("kvsnap: cannot delete %s (error %d); the file stays on disk\n",
-                name.c_str(), ec.value());
+static void rm_file(const std::string& name) noexcept {
+  try {
+    std::error_code ec;
+    std::filesystem::remove(path_of(name), ec);
+    if (ec) logf_locked("kvsnap: cannot delete %s (error %d)\n", name.c_str(), ec.value());
+  } catch (const std::exception&) {
+    // Startup indexing can collect the unreferenced file later.
+  }
 }
 static bool wr_all(int fd, const char* p, size_t n) {
   while (n) {
@@ -293,17 +301,28 @@ static bool rd_all(int fd, char* p, size_t n) {
 // tmp_<name>, fdatasync, rename: a crash never publishes a torn file.
 static bool write_file(const std::string& name, const char* p, size_t n) {
   const std::string tmp = path_of("tmp_" + name);
+  const std::filesystem::path temporary(tmp), destination(path_of(name));
   int fd = os_open_wr(tmp.c_str());
   if (fd < 0) return false;
+  struct TempFile {
+    const std::filesystem::path& path;
+    bool published = false;
+    ~TempFile() {
+      if (!published) {
+        try { std::error_code ec; std::filesystem::remove(path, ec); }
+        catch (const std::exception&) {}
+      }
+    }
+  } cleanup{temporary};
   bool ok = wr_all(fd, p, n) && os_sync(fd) == 0;
   if (ok) os_drop_cache(fd);  // clean now: don't let the page cache keep it
   if (os_close(fd)) ok = false;
   std::error_code ec;
   if (ok) {
-    std::filesystem::rename(tmp, path_of(name), ec);
+    std::filesystem::rename(temporary, destination, ec);
     ok = !ec;
   }
-  if (!ok) std::filesystem::remove(tmp, ec);
+  cleanup.published = ok;
   return ok;
 }
 // Whole file into a pooled buffer; `want` = exact expected size (0 = any,
@@ -361,7 +380,8 @@ static void unref_locked(std::unordered_map<uint64_t, Blk>& mp, uint64_t key, bo
   if (it == mp.end() || --it->second.refs > 0) return;
   if (it->second.st == ST_PEND) return;  // the writer deletes it on publish
   if (it->second.st == ST_PUB) {
-    rm_file(mtp ? mt_name(key) : ch_name(key));
+    try { rm_file(mtp ? mt_name(key) : ch_name(key)); }
+    catch (const std::bad_alloc&) {}  // Name allocation may fail; retire the index anyway.
     g_total -= it->second.bytes;
   }
   mp.erase(it);
@@ -392,8 +412,10 @@ static void evict_locked(const CkEnt* keep) {
 static void touch_locked(const std::shared_ptr<CkEnt>& e) {
   e->t = now_t();
   std::error_code ec;  // the file mtime carries the LRU order across restarts
-  std::filesystem::last_write_time(path_of(e->name),
-                                   std::filesystem::file_time_type::clock::now(), ec);
+  try {
+    std::filesystem::last_write_time(path_of(e->name),
+                                    std::filesystem::file_time_type::clock::now(), ec);
+  } catch (const std::exception&) {}  // In-memory LRU time is sufficient.
 }
 
 // ---- background writer -------------------------------------------------------
@@ -427,21 +449,26 @@ static void writer() {
     char* p = it.buf.data();
     std::string name;
     bool go = true;
-    if (it.kind == 2) {
-      std::lock_guard<std::mutex> lk(g_mtx);
-      for (uint64_t k : it.ck->chunks) {
-        auto f = g_ch.find(k);
-        if (f == g_ch.end() || f->second.st != ST_PUB) go = false;
-      }
-      name = it.ck->name;
-    } else {
-      name = it.kind ? mt_name(it.key) : ch_name(it.key);
-    }
-    const size_t hb = it.kind == 2 ? sizeof(CkHdr) : sizeof(ChHdr);
-    const uint64_t sum = sum64(p + hb, len - hb);
-    memcpy(p + (it.kind == 2 ? offsetof(CkHdr, sum) : offsetof(ChHdr, sum)), &sum, 8);
     const auto w0 = std::chrono::steady_clock::now();
-    const bool ok = go && write_file(name, p, len);
+    bool ok = false;
+    try {
+      if (it.kind == 2) {
+        std::lock_guard<std::mutex> lk(g_mtx);
+        for (uint64_t k : it.ck->chunks) {
+          auto f = g_ch.find(k);
+          if (f == g_ch.end() || f->second.st != ST_PUB) go = false;
+        }
+        name = it.ck->name;
+      } else {
+        name = it.kind ? mt_name(it.key) : ch_name(it.key);
+      }
+      const size_t hb = it.kind == 2 ? sizeof(CkHdr) : sizeof(ChHdr);
+      const uint64_t sum = sum64(p + hb, len - hb);
+      memcpy(p + (it.kind == 2 ? offsetof(CkHdr, sum) : offsetof(ChHdr, sum)), &sum, 8);
+      ok = go && write_file(name, p, len);
+    } catch (const std::exception& e) {
+      fprintf(stderr, "kvsnap: writer I/O failed: %s\n", e.what());
+    }
     const double ws =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count();
     {
@@ -470,7 +497,7 @@ static void writer() {
         } else {
           // same state saved before without MTP state: this file replaced it
           for (auto& o : g_ck)
-            if (o != e && o->name == e->name) {
+            if (o != e && o->pub && o->name == e->name) {
               drop_ck_locked(o, false);
               break;
             }
@@ -497,8 +524,23 @@ static void enqueue(Item&& it) {
   std::unique_lock<std::mutex> lk(g_mtx);
   // bounded: the GPU thread waits for the disk rather than hoard host memory
   g_cv.wait(lk, [&] { return g_q_bytes == 0 || g_q_bytes + it.buf.n <= g_qcap; });
-  g_q_bytes += it.buf.n;
-  g_q.push_back(std::move(it));
+  const size_t len = it.buf.n;
+  try {
+    g_q.push_back(std::move(it));
+  } catch (const std::bad_alloc&) {
+    if (it.kind == 2) {
+      drop_ck_locked(it.ck, false);
+    } else {
+      auto& blocks = it.kind ? g_mt : g_ch;
+      auto block = blocks.find(it.key);
+      if (block != blocks.end()) {
+        if (block->second.refs) block->second.st = ST_FAIL;
+        else blocks.erase(block);
+      }
+    }
+    return;
+  }
+  g_q_bytes += len;
   lk.unlock();
   g_cv.notify_all();
 }
@@ -983,6 +1025,20 @@ static int restore_body(GpuModel& m, const CkEnt& e, const std::vector<int>& pro
     CK(hipGetLastError());
     CK(hipStreamSynchronize(g_str));
   }
+  // C1 f16 twins: derived state (not saved); rebuild the complete blocks
+  // [0, n/4) from the restored fp32 indexer keys, or f16 scoring in a later
+  // prefill would read stale twins for the prefix. The straddling block is
+  // re-pooled from the raw ring by the continuation prefill.
+  if (m.d_ikh && G.has_ik && n / 4 > 0) {
+    const int nb = n / 4;
+    for (int qi = 0; qi < m.kv_nl; qi++)
+      k_ik_twin_build<<<nb, 128, 0, g_str>>>(
+          m.d_ik + (size_t)qi * m.ik_layer_blocks * 128,
+          m.kv_paged ? m.d_ptab : nullptr,
+          m.d_ikh + (size_t)qi * m.ik_layer_blocks * 128, nb);
+    CK(hipGetLastError());
+    CK(hipStreamSynchronize(g_str));
+  }
   // host-side and scalar state: pos/ringpos (both mirrors), PLE token history
   m.pos = n;
   m.ple_ringpos = h.ringpos;
@@ -1003,7 +1059,15 @@ static bool restore(GpuModel& m, const std::shared_ptr<CkEnt>& e,
   const auto t0 = std::chrono::steady_clock::now();
   uint64_t bad = 0;
   int npages = 0;
-  const int rc = restore_body(m, *e, prompt, mtp_out, &bad, &npages);
+  // match() pins the entry before any host allocation or KV eviction in restore.
+  int rc;
+  try {
+    rc = restore_body(m, *e, prompt, mtp_out, &bad, &npages);
+  } catch (...) {
+    std::lock_guard<std::mutex> lk(g_mtx);
+    --e->busy;
+    throw;
+  }
   {
     std::lock_guard<std::mutex> lk(g_mtx);
     e->busy--;
@@ -1013,11 +1077,12 @@ static bool restore(GpuModel& m, const std::shared_ptr<CkEnt>& e,
       drop_ck_locked(e, true);
     } else if (rc == RS_PAGE) {
       // a damaged page invalidates every checkpoint built on it
-      std::vector<std::shared_ptr<CkEnt>> v;
-      for (auto& o : g_ck)
-        if (o->pub && !o->busy && std::count(o->chunks.begin(), o->chunks.end(), bad))
-          v.push_back(o);
-      for (auto& o : v) drop_ck_locked(o, true);
+      for (size_t i = g_ck.size(); i > 0; --i) {
+        const auto& entry = g_ck[i - 1];
+        if (entry->pub && !entry->busy &&
+            std::count(entry->chunks.begin(), entry->chunks.end(), bad))
+          drop_ck_locked(entry, true);
+      }
     }
   }
   flush_log();
@@ -1046,6 +1111,98 @@ static uint64_t fingerprint(const GpuModel& m) {
     return u;
   };
   for (const auto& f : g_model_files) add(file_id(f));
+  // Prefill changes alter cached numerical history, even for the same weights.
+  add(0x7570323032363130ULL);
+  add((uint64_t)m.index_f16());
+  add((uint64_t)GpuModel::gemm_splitk_on());
+  add((uint64_t)!GpuModel::env_zero("GDEC_QSA_DENSE_WMMA"));
+  add((uint64_t)!GpuModel::env_zero("GDEC_V2_PAIRS_F16"));
+  add((uint64_t)w4b_pairs_f16_env());
+  add((uint64_t)!GpuModel::env_zero("GDEC_MOE_MT"));
+  add((uint64_t)(getenv("GDEC_HC_FUSE_WRITE") && !GpuModel::env_zero("GDEC_HC_FUSE_WRITE")));
+  add((uint64_t)(getenv("GDEC_HC_NORHAT") && !GpuModel::env_zero("GDEC_HC_NORHAT")));
+
+  // R19: a checkpoint's numerical history belongs to its arithmetic policy.
+  // Never restore a native-HT/FP16 expert state into the fork's exact path (or
+  // vice versa). The v1 namespace is unchanged by these v2-only switches.
+  if (g_hgn_v2) {
+    add(0x7632706f6c696301ULL);
+    add((uint64_t)v2_moe_mode());
+    add((uint64_t)g_v2_ht_native);
+    add((uint64_t)v2_upstream_dense());
+    add((uint64_t)v2_upstream_experts(1));
+    add((uint64_t)v2_upstream_experts(17));
+    add((uint64_t)v2_ht_ordered());
+    const char* rank_env=getenv("GDEC_V2_GROUPED_RANK_ORDERED");
+    const bool rank_ordered=rank_env && !strcmp(rank_env,"1");
+    if(v2_exact_dense_decode() || v2_reference_head() || rank_ordered) {
+      add(0x7632723230706f6cULL);
+      add((uint64_t)v2_exact_dense_decode());
+      add((uint64_t)v2_reference_head());
+      add((uint64_t)rank_ordered);
+    }
+  }
+  // A forced runtime solution can change FP32 reduction order. Keep it out
+  // of automatic-policy checkpoints, even when that policy happens to pick it.
+  const int pinned_iproj = GpuModel::iproj_solution_override();
+  if (pinned_iproj != INT_MIN) {
+    add(0x6970726f6a706901ULL);
+    add((uint64_t)(uint32_t)pinned_iproj);
+  }
+  // Namespace the bounded tail-proposer policy even when a particular
+  // request falls back to full initialization. Tail-enabled requests require
+  // RAM/SSD caches disabled; existing checkpoint formats cannot encode a hole.
+  if (GpuModel::mtp_prefill_tail_tokens() > 0) {
+    add(0x6d74707461696c01ULL);
+    add((uint64_t)GpuModel::mtp_prefill_tail_tokens());
+  }
+  // Isolate the opt-in synchronization candidate until its device-level
+  // equivalence is established. The default-off cache identity is unchanged.
+  if (GpuModel::v2_moe_lds_sync_enabled()) add(0x76326c6473737901ULL);
+  // Isolate the opt-in scale-load scheduling candidate; default identity stays unchanged.
+  if (GpuModel::v2_moe_defer_scale_enabled()) add(0x7632646566736301ULL);
+  // Isolate the integer Q4 byte-permute candidate; default identity stays unchanged.
+  if (GpuModel::v2_moe_permute_q4_enabled()) add(0x76327065726d7101ULL);
+  // Isolate the combined reduce/inverse-Hadamard candidate while validated.
+  if (GpuModel::v2_moe_reduce_had_enabled()) add(0x7632726564686401ULL);
+  // Preserve GU=1's R12b identity; GU=2 has its own namespace.
+  if (GpuModel::v2_moe_fused_gu_mode() == 1) add(0x7632667573677501ULL);
+  else if (GpuModel::v2_moe_fused_gu_mode() == 2) add(0x7632667573677502ULL);
+  // Keep the experimental double-buffer schedule separate; off is unchanged.
+  if (GpuModel::v2_moe_gu_double_buffer_enabled()) add(0x7632677564626601ULL);
+  if (GpuModel::v2_moe_down_group4_enabled()) add(0x763264776e677401ULL);
+  // Keep the reduction experiment separate until device equivalence is checked.
+  if (GpuModel::hc_norm_wave_enabled()) add(0x68636e7761766501ULL);
+  // Isolate the raw PLE lookahead experiment while its lifecycle is validated.
+  if (GpuModel::ple_lookahead_enabled()) add(0x706c656168656101ULL);
+  // Isolate the opt-in verify-head scheduling change while it is validated.
+  if (GpuModel::spec_skip_unused_final_enabled()) add(0x6d74706e6f666901ULL);
+  // Aligned verify changes the numerical history in saved KV/GDN states.
+  // Keep legacy cache identity unchanged and namespace each aligned revision.
+  if (m.spec_precision_aligned) {
+    add(0x73706563616c0002ULL);
+    // The BF16 MR repair changes verify's numerical history; isolate opt-in
+    // caches while preserving the old aligned identity when disabled.
+    if (m.spec_serial_order_mr) add(0x737065636d726f01ULL);
+    add(!GpuModel::env_zero("GDEC_SPEC_INDEX_SERIAL"));
+    add(!GpuModel::env_zero("GDEC_SPEC_ATTN_SERIAL"));
+    // Isolate the opt-in row-batched experiment without changing the existing
+    // aligned-v2 identity when it is off.
+    if (m.spec_qsa_batch) add(0x717361726f777301ULL);
+  }
+  // R13 descriptor-stride experiment has its own opt-in identity.
+  if (GpuModel::mtp_branch_strided_enabled()) add(0x6d74706273743101ULL);
+  // R13 opt-in tap source; isolate checkpoints until fully validated.
+  if (GpuModel::mtp_tap_norm_fused_enabled()) add(0x6d7470746e663101ULL);
+  // R15 is still experimental: namespace saved states when explicitly enabled,
+  // while retaining the existing checkpoint identity for the default-off path.
+  if (GpuModel::mtp_tap_norm_dual_enabled()) add(0x6d7470746e643101ULL);
+  const char* kv_only_ingest = getenv("GDEC_MTP_INGEST_KV_ONLY");
+  if (kv_only_ingest && kv_only_ingest[0] == '1') {
+    add(0x6d74706b766f0001ULL);
+    const char* fused_ingest = getenv("GDEC_MTP_INGEST_FUSED");
+    if (fused_ingest && fused_ingest[0] == '1') add(0x6d7470696e676601ULL);
+  }
   for (uint64_t v : {(uint64_t)m.ple_on, (uint64_t)G.kvb, (uint64_t)G.has_ik,
                      (uint64_t)G.nqsa, (uint64_t)g_cfg.layers, (uint64_t)g_cfg.d,
                      (uint64_t)g_cfg.branches, (uint64_t)KV_PAGE,
@@ -1055,6 +1212,14 @@ static uint64_t fingerprint(const GpuModel& m) {
                      bits(g_cfg.rope.beta_fast), bits(g_cfg.rope.beta_slow),
                      bits(g_cfg.rope.attention_factor)})
     add(v);
+  // GGUF native dense weights (not the q8g32 requant): different numerics,
+  // so snapshots of the two layouts never mix. Other setups keep their hash.
+  if (g_gguf_dense && gguf_map::g_native_dense) {
+    add(0x4e41544956453031ULL);
+    // The selectable verifier changes floating-point accumulation. Never load
+    // a persistent KV snapshot produced under the other verification policy.
+    add(dense_wmma_gg_on() ? 1 : 0);
+  }
   return h;
 }
 static bool ends_with(const std::string& s, const char* suf) {
@@ -1266,7 +1431,7 @@ static bool send_all(sockfd_t fd, const std::string& s) {
 // drain that many binary frames before replying — a reject that skips the
 // drain leaves frame bytes to be misread as protocol lines and silently
 // wedges the connection. src/api/vision.cpp clamps its image cap to this.
-constexpr int kVimgMax = 16;
+constexpr int kVimgMax = gdec_vision_limits::kMaxImages;
 
 struct GenReq {
   int64_t req = 0;
@@ -1284,6 +1449,7 @@ struct GenReq {
   float presence = 0.0f, frequency = 0.0f;
   std::vector<std::pair<int, float>> bias;
   bool logprobs = false;
+  bool progress = false;
   // SNAP / SNAP2: frontend-hinted prefix lengths worth an SSD snapshot (the
   // next turn repeats them verbatim; see serve_api.py render_prompt).
   // SNAPS: same idea as a counted list (semantic message boundaries); the
@@ -1359,20 +1525,28 @@ struct HostSampler {
           logits[h.first] -= presence + frequency * (float)h.second;
     float lmax = -INFINITY;
     for (int i = 0; i < n; i++) lmax = fmaxf(lmax, logits[i]);
-    // unnormalized probs after temperature
-    for (int i = 0; i < n; i++) logits[i] = expf((logits[i] - lmax) / temp);
     cand.clear();
     if (top_k > 0 && top_k < n) {
+      // Match sms_topk_rows: select on corrected raw logits, then order by
+      // (logit descending, token id ascending). Selecting after expf can
+      // turn distinct logits into a rounded tie and change the top-k support.
       cand.resize(n);
       for (int i = 0; i < n; i++) cand[i] = i;
+      auto better = [&](int a, int b) {
+        if (logits[a] != logits[b]) return logits[a] > logits[b];
+        return a < b;
+      };
       std::nth_element(cand.begin(), cand.begin() + top_k, cand.end(),
-                       [&](int a, int b) { return logits[a] > logits[b]; });
+                       better);
       cand.resize(top_k);
+      std::sort(cand.begin(), cand.end(), better);
       work.resize(cand.size());
-      for (size_t j = 0; j < cand.size(); j++) work[j] = logits[cand[j]];
+      for (size_t j = 0; j < cand.size(); j++)
+        work[j] = expf((logits[cand[j]] - lmax) / temp);
       std::fill(logits.begin(), logits.end(), 0.0f);
       for (size_t j = 0; j < cand.size(); j++) logits[cand[j]] = work[j];
     } else {
+      for (int i = 0; i < n; i++) logits[i] = expf((logits[i] - lmax) / temp);
       cand.reserve(n);
       for (int i = 0; i < n; i++)
         if (logits[i] > 0.0f) cand.push_back(i);
@@ -1416,8 +1590,8 @@ struct HostSampler {
     for (int i : cand) logits[i] = (float)(logits[i] / z);
   }
 
-  // Draw from a distribution produced by prepare(). Candidate order is kept
-  // stable with the serial sampler so existing seeded behavior is unchanged.
+  // Draw from prepare()'s distribution. With top-k, candidate order matches
+  // the sparse GPU path; without top-k it remains ascending token id.
   int draw_prepared(const std::vector<float>& probs, float* lp,
                     bool add_hist) {
     double z = 0;
@@ -1666,6 +1840,8 @@ static GenReq parse_gen(std::istringstream& ss) {
           return g;
         }
       }
+    } else if (tok == "PROGRESS") {
+      g.progress = true;
     } else if (tok == "LOGPROBS") {
       g.logprobs = true;
     } else if (tok == "MROPE") {
@@ -1772,6 +1948,8 @@ struct Turnstile {
 };
 
 struct Slot {
+  long long req_id = 0;
+  int prompt_tokens = 0, stage = 0;
   bool busy = false;
   bool abort = false;  // pool-overflow victim: fail at the next GPU acquire
   // MTP KV continuity: true after a spec-enabled turn (prefill tap capture
@@ -1798,12 +1976,82 @@ static std::atomic<uint64_t> g_conn_id{0};
 static thread_local int tl_slot = -1;  // slot of the GPU-owning worker
 static int g_reserve_decode = 4096;
 
+// Only the GPU owner reads mutable page tables. Control sockets read the copy.
+static void publish_kvstat_locked(const GpuModel& m) {
+  KvPoolSnap snap;
+  snap.nslots = m.nslots;
+  snap.slot_ctx = m.maxctx;
+  snap.page_tokens = KV_PAGE;
+  snap.cow_count = m.kv_cow_count;
+  snap.kv_type = m.qsa_kv_fp32 ? "fp32" : "bf16";
+  if (m.mtp_avail) snap.mtp_kv_type = snap.kv_type;
+  snap.rckpt_enabled = rckpt::g_on;
+  snap.rckpt_states = (int)rckpt::g_list.size();
+  snap.rckpt_cap = (int)rckpt::g_cap;
+  const int n = std::min(m.nslots, (int)g_slots.size());
+  snap.slots.resize((size_t)n);
+  std::vector<kvstat::SlotPagesView> views((size_t)n);
+  for (int i = 0; i < n; i++) {
+    const Slot& sl = g_slots[(size_t)i];
+    KvSlotSnap& dst = snap.slots[(size_t)i];
+    dst.slot = i;
+    dst.busy = sl.busy;
+    dst.req_id = sl.req_id;
+    dst.prompt_tokens = sl.prompt_tokens;
+    dst.max_tokens = m.maxctx;
+    dst.mtp_live = sl.mtp_live;
+    const int pos = (m.bound_ == i ? m.pos : m.slots_[(size_t)i].pos);
+    dst.tokens = sl.busy ? std::max(0, pos) : (int)sl.hist.size();
+    if (sl.busy) {
+      dst.stage = sl.stage == 1 ? "prefill" : (sl.stage == 2 ? "decode" : "busy");
+    } else {
+      const int mp = m.kv_paged ? m.slot_pages(i) : 0;
+      dst.stage = (mp > 0 || dst.tokens > 0) ? "cached" : "empty";
+    }
+    if (m.kv_paged) {
+      const KvSeqTable& kt = (m.bound_ == i ? m.kv_seq : m.slots_[(size_t)i].kv_seq);
+      views[(size_t)i] = {sl.busy, sl.reserved, kt.tab.data(), kt.mapped};
+    }
+  }
+
+  if (m.kv_paged) {
+    kvstat::compute_paged_breakdown(
+        m.kv_pool_pages, KV_PAGE,
+        m.kv_pool.ref.empty() ? nullptr : m.kv_pool.ref.data(),
+        views, &snap);
+  } else {
+    snap.paged = false;
+    snap.pool_pages = 0;
+    snap.pool_tokens = m.nslots * m.maxctx;
+    int used = 0;
+    for (int i = 0; i < n; i++) {
+      snap.slots[(size_t)i].mapped_tokens = snap.slots[(size_t)i].tokens;
+      used += snap.slots[(size_t)i].tokens;
+    }
+    snap.used_tokens = std::min(snap.pool_tokens, used);
+    snap.free_tokens = std::max(0, snap.pool_tokens - snap.used_tokens);
+  }
+  kvstat::publish(std::move(snap));
+}
+
+
+static void refresh_kvstat(const GpuModel& m, int slot, int stage) {
+  static thread_local auto last = std::chrono::steady_clock::time_point{};
+  const auto now = std::chrono::steady_clock::now();
+  if (now - last < std::chrono::milliseconds(50)) return;
+  last = now;
+  std::lock_guard<std::mutex> lock(g_sm);
+  g_slots[(size_t)slot].stage = stage;
+  publish_kvstat_locked(m);
+}
+
 // Idle slot for a prompt: the longest hist that is a strict prefix (live
 // continuation), else an empty slot, else the least recently used one whose
-// connection is gone (owner 0), else the least recently used one.
+// connection is gone (owner 0). If a client rewrote the tail of its history,
+// prefer that conversation's stale slot before falling back to ordinary LRU.
 static int pick_slot(const std::vector<int>& ids) {
-  int best = -1, empty = -1, lru = -1, orphan = -1;
-  size_t bestn = 0;
+  int best = -1, empty = -1, lru = -1, orphan = -1, same = -1;
+  size_t bestn = 0, same_prefix = 0;
   for (int i = 0; i < (int)g_slots.size(); i++) {
     const Slot& s = g_slots[(size_t)i];
     if (s.busy) continue;
@@ -1812,16 +2060,26 @@ static int pick_slot(const std::vector<int>& ids) {
       if (empty < 0) empty = i;
       continue;
     }
-    if (n < ids.size() && n > bestn &&
-        std::equal(s.hist.begin(), s.hist.end(), ids.begin())) {
+    const size_t prefix = std::mismatch(s.hist.begin(), s.hist.end(), ids.begin(), ids.end()).first
+                          - s.hist.begin();
+    if (prefix == n && n < ids.size() && n > bestn) {
       best = i;
       bestn = n;
+    }
+    if (prefix >= 256 && prefix * 4 >= n * 3 &&
+        (same < 0 || prefix > same_prefix ||
+         (prefix == same_prefix && s.last_use < g_slots[(size_t)same].last_use))) {
+      same = i;
+      same_prefix = prefix;
     }
     if (lru < 0 || s.last_use < g_slots[(size_t)lru].last_use) lru = i;
     if (s.owner == 0 && (orphan < 0 || s.last_use < g_slots[(size_t)orphan].last_use))
       orphan = i;
   }
-  return best >= 0 ? best : empty >= 0 ? empty : orphan >= 0 ? orphan : lru;
+  if (best >= 0) return best;
+  if (empty >= 0) return empty;
+  if (orphan >= 0) return orphan;
+  return same >= 0 ? same : lru;
 }
 
 // Admission miss diagnostic (under g_sm, before claiming `chosen`): when no
@@ -1871,12 +2129,16 @@ static void log_prefix_miss(long long req, const std::vector<int>& ids, int chos
 
 // Wait (FIFO) for an idle slot and claim it; -1 if cancelled while queued,
 // -2 if the shared KV pool cannot fit the request alongside the reservations
-// of the requests already running.
+// of the requests already running, -3 if a vision request cannot fit even
+// after all other requests have left.
 static int slot_admit(GpuModel& m, const std::vector<int>& ids, int max_tokens,
-                      const std::atomic<bool>& cancel, long long req) {
+                      const std::atomic<bool>& cancel, long long req,
+                      const VisionMemDemand& vision = VisionMemDemand{}) {
   std::unique_lock<std::mutex> lk(g_sm);
   const uint64_t t = g_ticket++;
   g_wait.push_back(t);
+  bool vision_waiting = false;
+  std::chrono::steady_clock::time_point vision_wait_start;
   for (;;) {
     if (cancel) {
       g_wait.remove(t);
@@ -1896,6 +2158,61 @@ static int slot_admit(GpuModel& m, const std::vector<int>& ids, int max_tokens,
       }
       const int s = pick_slot(ids);
       if (s >= 0) {
+        const size_t vision_need =
+            vision.max_p > 0 ? m.vision_memory_need(s, vision) : 0;
+        EngineMemStats vision_ms;
+        if (vision_need || vision_waiting) vision_ms = memstats_snapshot();
+        static std::atomic<bool> test_low_fired{false};
+        const char* test_low = getenv("QWENOX_VISION_TEST_LOW_ONCE");
+        if (vision_need && test_low && atoi(test_low) != 0 &&
+            !test_low_fired.exchange(true)) {
+          vision_ms.hip_free = 0;
+          fprintf(stderr, "%s req %lld: injected low vision memory once\n", log_ts(), req);
+        }
+        if (vision_need && vision_ms.hip_total && vision_ms.hip_free < vision_need) {
+          bool peers = false;
+          for (size_t i = 0; i < g_slots.size(); i++)
+            if ((int)i != s && g_slots[i].busy) peers = true;
+          if (!peers) {
+            fprintf(stderr,
+                    "%s req %lld rejected at admission: vision memory needs %.2f GiB "
+                    "(P=%d rows=%zu), only %.2f GiB free with no active peer to wait for\n",
+                    log_ts(), req, vision_need / 1073741824.0, vision.max_p,
+                    vision.rows, vision_ms.hip_free / 1073741824.0);
+            g_wait.pop_front();
+            g_scv.notify_all();
+            lk.unlock();
+            g_turn.release();
+            return -3;
+          }
+          if (!vision_waiting) {
+            vision_waiting = true;
+            vision_wait_start = std::chrono::steady_clock::now();
+            fprintf(stderr,
+                    "%s req %lld waiting for vision memory: need %.2f GiB, free %.2f GiB "
+                    "(P=%d rows=%zu)\n",
+                    log_ts(), req, vision_need / 1073741824.0,
+                    vision_ms.hip_free / 1073741824.0, vision.max_p, vision.rows);
+          }
+          // Keep the FIFO ticket, but never hold the GPU while sleeping: the
+          // active peer must be able to finish and release its temporary memory.
+          lk.unlock();
+          g_turn.release();
+          lk.lock();
+          g_scv.wait_for(lk, std::chrono::milliseconds(50));
+          continue;
+        }
+        if (vision_waiting) {
+          const double waited = std::chrono::duration<double>(
+                                    std::chrono::steady_clock::now() - vision_wait_start)
+                                    .count();
+          fprintf(stderr,
+                  "%s req %lld vision memory ready after %.1f s: need %.2f GiB, "
+                  "free %.2f GiB\n",
+                  log_ts(), req, waited, vision_need / 1073741824.0,
+                  vision_ms.hip_free / 1073741824.0);
+          vision_waiting = false;
+        }
         if (m.nslots > 1 && m.kv_paged) {
           const Slot& sl = g_slots[(size_t)s];
           size_t lcp = 0;
@@ -1936,6 +2253,10 @@ static int slot_admit(GpuModel& m, const std::vector<int>& ids, int max_tokens,
         sl.busy = true;
         sl.abort = false;
         sl.seq = ++g_seq;
+        sl.req_id = req;
+        sl.prompt_tokens = (int)ids.size();
+        sl.stage = 1;
+        publish_kvstat_locked(m);
         g_scv.notify_all();
         return s;
       }
@@ -1947,12 +2268,13 @@ static int slot_admit(GpuModel& m, const std::vector<int>& ids, int max_tokens,
   }
 }
 
-static void slot_leave(int s) {
+static void slot_leave(GpuModel& m, int s) {
   {
     std::lock_guard<std::mutex> lk(g_sm);
     g_slots[(size_t)s].busy = false;
     g_slots[(size_t)s].reserved = 0;
     g_slots[(size_t)s].last_use = ++g_use;
+    publish_kvstat_locked(m);
   }
   g_scv.notify_all();
 }
@@ -2059,6 +2381,9 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
                     std::vector<std::vector<float>> vpatches,
                     const kvsnap::Cfg& kvs) {
   kvsnap::Turn kv_turn;  // KVSYNC waits for this turn's SSD commit
+  struct ProgressLease {
+    ~ProgressLease() { GpuModel::prefill_progress_sink() = {}; }
+  } progress_lease;
   const std::atomic<bool>& cancel = c.cancel;
   char db[192];
   auto err_line = [&]() {
@@ -2105,13 +2430,25 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
         break;
       }
     if (bad < g.ids.size()) {
-      fprintf(stderr, "vision: req %lld rejected: image placeholder at "
-              "prompt pos %zu without MROPE/VIMG\n", (long long)g.req, bad);
+      fprintf(stderr, "vision: req %lld rejected: image placeholder id %d at "
+              "prompt pos %zu without MROPE/VIMG\n", (long long)g.req,
+              g.ids[bad], bad);
       finish(err_line());
       return;
     }
   }
-  const int s = slot_admit(m, g.ids, g.max_tokens, cancel, (long long)g.req);
+  VisionMemDemand vision_demand;
+  for (int i = 0; i < g.vimg; i++) {
+    const int p = (int)(vpatches[i].size() / 1536);
+    vision_demand.max_p = std::max(vision_demand.max_p, p);
+    vision_demand.rows = vision_mem_add(vision_demand.rows, (size_t)p / 4);
+  }
+  const int s =
+      slot_admit(m, g.ids, g.max_tokens, cancel, (long long)g.req, vision_demand);
+  if (s == -3) {
+    finish(err_line());
+    return;
+  }
   if (s == -2) {
     fprintf(stderr, "%s serve: req %lld failed: KV pool cannot fit it "
             "alongside the running request(s)\n", log_ts(), (long long)g.req);
@@ -2128,13 +2465,14 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
   // Leaving: the slot turns idle while this worker still owns the GPU, so a
   // starving peer never sees a finished request as busy.
   struct Lease {
+    GpuModel& model;
     int s;
     ~Lease() {
       tl_slot = -1;
-      slot_leave(s);
+      slot_leave(model, s);
       g_turn.release();
     }
-  } lease{s};
+  } lease{m, s};
   Slot& sl = g_slots[(size_t)s];
   std::vector<int>& hist = sl.hist;
   bool& mtp_live = sl.mtp_live;
@@ -2169,6 +2507,19 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
       mcp++;
     bool cont = !hist.empty() && mcp == hist.size() && mcp < g.ids.size();
     int n_cached = cont ? (int)mcp : 0;
+    bool mtp_tail_warm_recompute = false;
+    if (cont && m.mtp_tail_begin > 0) {
+      // The previous cold request did not populate the old MTP prefix. Merely
+      // clearing its lower bound would expose stale/uninitialized rows. This
+      // first version gives warm requests a full target+MTP recompute instead.
+      fprintf(stderr, "[mtp-tail] warm continuation requires full recompute; "
+                      "cached=%d previous_begin=%d\n", n_cached, m.mtp_tail_begin);
+      mtp_tail_warm_recompute = true;
+      cont = false;
+      mcp = 0;
+      n_cached = 0;
+      mtp_live = false;
+    }
     // M-RoPE restrictions, decided before any state mutation:
     // KV reuse (cont) IS sound for M-RoPE — prefix positions are
     // suffix-independent and RoPE is applied before K is cached, so the
@@ -2360,6 +2711,26 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
                           (!g.sample ||
                            getenv("GDEC_NOSPEC_SAMPLE") == nullptr) &&
                           getenv("GDEC_NOSPEC") == nullptr;
+    // Tail-only initialization is an explicit serve-only cold experiment.
+    // Do not silently apply it to checkpoint, dense, concurrent, chain or
+    // multimodal paths that this candidate has not validated.
+    const int tail_requested = GpuModel::mtp_prefill_tail_tokens();
+    if (tail_requested > 0) {
+      const char* kv_only = getenv("GDEC_MTP_INGEST_KV_ONLY");
+      const char* why = nullptr;
+      if (mtp_tail_warm_recompute) why = "previous-tail-warm-full-recompute";
+      else if (cont) why = "warm-or-checkpoint";
+      else if (rckpt::enabled() || !kvs.dir.empty()) why = "checkpoint-cache-enabled";
+      else if (!use_spec) why = "not-pure-mtp";
+      else if (m.nslots != 1) why = "multiple-slots";
+      else if (m.qsa_dense) why = "dense-qsa";
+      else if (!kv_only || kv_only[0] != '1') why = "kv-only-required";
+      else if (m.mrope_active_) why = "multimodal";
+      else if (!m.mtp_start_tail((int)g.ids.size())) why = "short-or-unaligned-chunks";
+      if (why)
+        fprintf(stderr, "[mtp-tail] full-prefill fallback requested=%d reason=%s\n",
+                tail_requested, why);
+    }
     m.last_spec_rounds = m.last_spec_commit = m.last_spec_rollbacks = 0;
     // Prompt ingest. A failure here (or a KvOverflow anywhere below) lands
     // in the catch at the end: the slot is reset, the client gets D error.
@@ -2382,13 +2753,34 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     // of the turn together with the final state, where only the pages no
     // cached file holds yet are written (content-addressed, shared).
     std::vector<size_t> cuts;
+    // A full recompute starts at zero; its old LCP must not filter out
+    // restart points in the newly ingested prefix.
+    const size_t prefill_base = cont ? mcp : 0;
+    // Keep one chunk-aligned restart point for a retry of the same prompt.
+    // A prompt-end checkpoint cannot itself be matched (no saved logits).
+    // Alignment preserves the ordinary bulk prefill chunk boundaries; the
+    // cached tail is recomputed through the usual path, including GDN/MTP.
+    const char* retry_ckpt = getenv("GDEC_RETRY_CHECKPOINT");
+    if (rckpt::enabled() && retry_ckpt && atoi(retry_ckpt) != 0 &&
+        g.ids.size() > 8192) {
+      const char* chunk_env = getenv("GDEC_PREFILL_CHUNK");
+      const size_t chunk = chunk_env ? (size_t)std::max(1, atoi(chunk_env)) : 8192;
+      const size_t cut = ((g.ids.size() - 1) / chunk) * chunk;
+      if (cut > prefill_base && cut >= 4096) cuts.push_back(cut);
+    }
     if (!kvs.dir.empty() || rckpt::enabled()) {
+      const size_t first_boundary = cuts.size();  // keep any chunk-aligned retry checkpoint
       for (size_t cc : g.snaps)
-        if (cc > mcp && cc < g.ids.size() && cc >= kvs.min_tokens)
+        if (cc > prefill_base && cc < g.ids.size() && cc >= kvs.min_tokens)
           cuts.push_back(cc);
       for (size_t cc : {g.snap2, g.snap})
-        if (cc > mcp && cc < g.ids.size() && cc >= kvs.min_tokens)
+        if (cc > prefill_base && cc < g.ids.size() && cc >= kvs.min_tokens)
           cuts.push_back(cc);
+      if (kvs.dir.empty() && m.nslots > 1 && cuts.size() > first_boundary + 1) {
+        // The RAM cache is shared: keep the latest message boundary for this turn.
+        cuts[first_boundary] = *std::max_element(cuts.begin() + first_boundary, cuts.end());
+        cuts.resize(first_boundary + 1);
+      }
     }
     std::sort(cuts.begin(), cuts.end());
     cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
@@ -2402,13 +2794,39 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     m.prog_last_est = 0;
     m.prog_req = g.req;
     m.prog_t0 = m.prog_last = std::chrono::steady_clock::now();
+    const int64_t progress_total = m.prog_total;
+    auto progress_last = std::chrono::steady_clock::time_point{};
+    auto report_progress = [&](int64_t completed, int64_t estimated, bool done,
+                               double elapsed_ms) {
+      refresh_kvstat(m, s, 1);
+      if (!g.progress) return;
+      const auto now = std::chrono::steady_clock::now();
+      if (!done && completed != 0 &&
+          std::chrono::duration<double>(now - progress_last).count() < 0.25) return;
+      progress_last = now;
+      char pb[192];
+      snprintf(pb, sizeof pb, "P %lld %d %lld %lld %lld %lld %.3f\n",
+               (long long)g.req, done ? 1 : 0, (long long)completed,
+               (long long)estimated, (long long)progress_total,
+               (long long)g.ids.size() - (long long)progress_total, elapsed_ms);
+      c.send(pb);
+    };
+    {
+      GpuModel::prefill_progress_sink() = [&](int64_t completed, int64_t estimated) {
+        report_progress(completed, estimated, false,
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count());
+      };
+      GpuModel::prefill_progress_sink()(0, 0);
+    }
     // live spec counters reset per request, or a serial decode after a
     // speculative one would report the previous request's acceptance
     m.live_spec_rounds = m.live_spec_commits = m.live_spec_proposed = 0;
     std::vector<kvsnap::Pending> pend;  // SSD captures, committed at turn end
+    const auto pre_ingest_started = std::chrono::steady_clock::now();
     for (size_t cc : cuts) {
       std::vector<int> seg(g.ids.begin() + done_upto, g.ids.begin() + cc);
-      cur = m.prefill_batch(seg, (int)done_upto);
+      cur = m.prefill_batch(seg, (int)done_upto, true, false, &cancel);
       hist.assign(g.ids.begin(), g.ids.begin() + cc);
       // The segment leaves MTP position cc-1 pending (mtp_pos == pos-1,
       // d_R == h_{cc-1}): checkpoint that lockstep state, then pair h_{cc-1}
@@ -2423,18 +2841,37 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
       m.yield_point();  // consistent state between segments
     }
     std::vector<int> seg(g.ids.begin() + done_upto, g.ids.end());
-    cur = m.prefill_batch(seg, (int)done_upto);
+    cur = m.prefill_batch(seg, (int)done_upto, true, false, &cancel);
+    const auto pre_ingest_finished = std::chrono::steady_clock::now();
     m.prog_total = 0;
     m.mtp_tap_capture = false;  // decode/verify must not capture taps
     hist = g.ids;  // prompt fully ingested on both paths
-    if (use_spec || chain_mtp) mtp_live = true;  // MTP KV complete & in lockstep
-    if (g.sample) {  // d_logits still holds the last position's logits
-      m.get_logits(lbuf);
-      cur = smp.sample(lbuf, &cur_lp);
+    if (m.mtp_tail_begin > 0) {
+      if (m.mtp_pos != m.mtp_tail_prompt_end || m.pos != m.mtp_tail_prompt_end + 1)
+        throw std::runtime_error("[mtp-tail] incomplete prompt initialization");
+      fprintf(stderr, "[mtp-tail] ready valid_rows=[%d,%d) pooled_blocks=[%d,%d)\n",
+              m.mtp_tail_begin, m.mtp_pos, m.mtp_tail_begin / 4, m.mtp_pos / 4);
     }
+    // Tail state is valid for this request, but is never persisted/restored;
+    // the next warm request above forces a full recompute.
+    if (use_spec || chain_mtp) mtp_live = true;
+    if (g.sample)  // d_logits still holds the last position's logits
+      cur = m.sample_serial(smp, lbuf, &cur_lp);
     double pre_ms = std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - t0)
                         .count();
+    GpuModel::prefill_progress_sink() = {};
+    report_progress(progress_total, progress_total, true, pre_ms);
+    if (GpuModel::request_timing_enabled()) {
+      const double setup_ms = std::chrono::duration<double, std::milli>(
+          pre_ingest_started - t0).count();
+      const double ingest_ms = std::chrono::duration<double, std::milli>(
+          pre_ingest_finished - pre_ingest_started).count();
+      fprintf(stderr, "[request-prefill-wall] req=%lld prompt=%zu cached=%zu "
+                      "setup_ms=%.3f ingest_ms=%.3f first_token_ms=%.3f total_ms=%.3f\n",
+              (long long)g.req, g.ids.size(), cont ? mcp : (size_t)0,
+              setup_ms, ingest_ms, pre_ms - setup_ms - ingest_ms, pre_ms);
+    }
     // Phase 1: snapshot only at end-of-turn. This removes the first-token
     // stall while the full asynchronous capture path is being designed.
     // prompt-end RAM checkpoint (cheap, deduped)
@@ -2456,7 +2893,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
       if (iv < 1.0) return;
       double el = std::chrono::duration<double>(now - dl_t0).count();
       if (m.live_spec_rounds > 0) {
-        int acc_n = m.live_spec_commits - m.live_spec_rounds;
+        int acc_n = std::max(0, m.live_spec_commits - m.live_spec_rounds);
         fprintf(stderr,
                 "%s req %lld | n_decoded = %d | t = %.0f s | tg = %.1f "
                 "tok/s (avg %.1f) | accept %.1f%% (%d/%d)\n",
@@ -2517,10 +2954,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
       }
       cur = m.forward(pause_tok);
       hist.push_back(pause_tok);
-      if (g.sample) {
-        m.get_logits(lbuf);
-        cur = smp.sample(lbuf, &cur_lp);
-      }
+      if (g.sample) cur = m.sample_serial(smp, lbuf, &cur_lp);
       m.yield_point();
       if (eos.count(cur)) {
         reason = "done";
@@ -2650,13 +3084,11 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
               rckpt::save(m, hist, false))
             fprintf(stderr, "%s ckpt: saved %zu tokens (after token %d, req %lld)\n",
                     log_ts(), hist.size(), fed, (long long)g.req);
-          if (g.sample) {
-            m.get_logits(lbuf);
-            cur = smp.sample(lbuf, &cur_lp);
-          }
+          if (g.sample) cur = m.sample_serial(smp, lbuf, &cur_lp);
         }
         dl_tick();
         if (cancel) break;
+        refresh_kvstat(m, s, 2);
         m.yield_point();
       }
     if (dead) {  // client gone: no D line, no end-of-turn snapshot
@@ -2710,17 +3142,17 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
                 log_ts(), (long long)g.req,
                 cancel ? "cancel" : reason.c_str());
       if ((use_spec || use_ngram || use_chain) && m.last_spec_rounds > 0) {
-        int acc_n = m.live_spec_commits - m.live_spec_rounds;
+        int acc_n = std::max(0, m.last_spec_commit - m.last_spec_rounds);
         fprintf(stderr,
                 "%s req %lld | draft acceptance = %.3f (%d accepted / %d "
                 "proposed), mean len = %.2f, drafter %s\n",
                 log_ts(), (long long)g.req,
-                m.live_spec_proposed
-                    ? (double)acc_n / m.live_spec_proposed
+                m.last_spec_proposed
+                    ? (double)acc_n / m.last_spec_proposed
                     : 0.0,
-                acc_n, m.live_spec_proposed,
+                acc_n, m.last_spec_proposed,
                 m.last_spec_rounds
-                    ? (double)m.live_spec_commits / m.last_spec_rounds
+                    ? (double)m.last_spec_commit / m.last_spec_rounds
                     : 0.0,
                 use_chain ? (chain_mtp ? "chain" : "ngram")
                           : (use_ngram ? "ngram" : "mtp"));
@@ -2730,10 +3162,22 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     // the cut captures (new pages + MTP sections + checkpoints go to the
     // background writer). Cancelled turns are valid too -- hist tracks
     // exactly the ingested tokens. The MTP layer is saved only when live.
+    if (kvs.dir.empty() && m.nslots > 1 && m.kv_paged && rckpt::enabled())
+      rckpt::save(m, hist, mtp_live);
     if (!kvs.dir.empty()) {
       if (hist.size() >= kvs.min_tokens) kvsnap::capture(m, hist, mtp_live, pend);
       kvsnap::commit(m, hist, pend);
     }
+  } catch (const ReqCancelled& e) {
+    fprintf(stderr, "%s serve: req %lld %s\n", log_ts(), (long long)g.req,
+            e.what());
+    m.prog_total = 0;
+    m.mtp_tap_capture = m.spec_snap = m.ngram_verify_active = false;
+    m.reset_state();
+    hist.clear();
+    mtp_live = false;
+    snprintf(db, sizeof db, "D %lld cancel 0 0 0.0 0.0\n", (long long)g.req);
+    finish(db);
   } catch (const std::exception& e) {
     // prefill/decode failure, or KvOverflow (pool exhausted by concurrent
     // requests: this one is the later): the partial state is unknown, so
@@ -2770,15 +3214,23 @@ static void conn_main(GpuModel& m, sockfd_t cfd, const kvsnap::Cfg& kvs) {
       char ib[160];
       // fields: mtp draft_head ctx spec_rows default drafter_weights dflash2
       //         cache_mb cache_align kv_slots slot_ctx cache_mode sampling
+      //         kv_pool_tokens
       // The default drafter is the chain (ngram first, MTP fallback) unless
       // GDEC_DRAFTER overrides; draft_head is a separate shortlist readout
       // and is not part of this checkpoint. kv_slots: concurrent sequences.
-      snprintf(ib, sizeof ib, "I %d 0 %d 8 %d %d 0 0 0 %d %d 1 1\n",
+      // kv_pool_tokens: KV total shared by all slots (paged mode); without
+      // paging each sequence owns slot_ctx, so report nslots * slot_ctx.
+      const long long kv_pool_tokens =
+          m.kv_paged ? (long long)m.kv_pool_pages * KV_PAGE
+                     : (long long)m.nslots * m.maxctx;
+      snprintf(ib, sizeof ib, "I %d 0 %d 8 %d %d 0 0 0 %d %d 1 1 %lld\n",
                m.mtp_avail ? 1 : 0, m.maxctx,
                env_default_drafter() >= 0 ? env_default_drafter()
                                           : (m.mtp_avail ? 1 : 0),
-               m.mtp_avail ? 1 : 0, m.nslots, m.maxctx);
+               m.mtp_avail ? 1 : 0, m.nslots, m.maxctx, kv_pool_tokens);
       alive = c.send(ib);
+    } else if (verb == "KVSTAT") {
+      alive = c.send("KV " + kvstat::to_json(kvstat::snapshot()) + "\n");
     } else if (verb == "MEM") {
       EngineMemStats ms = memstats_snapshot();
       char mb[512];
@@ -2814,7 +3266,7 @@ static void conn_main(GpuModel& m, sockfd_t cfd, const kvsnap::Cfg& kvs) {
       }
     } else if (verb == "GEN") {
       GenReq g = parse_gen(ss);
-      const bool rejected =
+      bool rejected =
           g.reject || (int)g.ids.size() + g.max_tokens > m.maxctx;
       if (rejected) {
         const char* why = !g.reject ? "prompt + max_tokens exceeds maxctx"
@@ -2838,6 +3290,7 @@ static void conn_main(GpuModel& m, sockfd_t cfd, const kvsnap::Cfg& kvs) {
       std::vector<std::vector<float>> vpatches;
       if (g.vimg > 0) {
         bool ok = true;
+        uint64_t used_patches = 0;
         sock_rcvtimeo(cfd, 120);
         if (!rejected) vpatches.resize(g.vimg);
         for (int i = 0; i < g.vimg && ok; i++) {
@@ -2849,6 +3302,16 @@ static void conn_main(GpuModel& m, sockfd_t cfd, const kvsnap::Cfg& kvs) {
                fh.P > 0 && fh.P <= 65536 &&
                fh.nbytes == (uint64_t)fh.P * 1536 * 4;
           if (!ok) break;
+          if (!rejected && !gdec_vision_limits::admit_patches(fh.P, &used_patches)) {
+            rejected = true;
+            fprintf(stderr, "%s vision: req %lld rejected: total patch budget "
+                    "exceeded (maximum %llu patches)\n", log_ts(),
+                    (long long)g.req,
+                    (unsigned long long)gdec_vision_limits::kMaxPatches);
+            // Free accepted frames, then drain this and all remaining frames
+            // before replying so the connection remains reusable.
+            std::vector<std::vector<float>>().swap(vpatches);
+          }
           if (rejected) {
             char scratch[65536];
             uint64_t left = fh.nbytes;
@@ -2961,6 +3424,7 @@ static int run(GpuModel& m, const std::string& host, int port) {
   m.slots_init(eff_parallel());
   if (m.nslots > 1) memstats_log("slots");  // per-slot state allocated
   g_slots.assign((size_t)m.nslots, Slot{});
+  publish_kvstat_locked(m);
   if (m.nslots > 1) {
     m.kv_starve_fn = &starve;
     m.yield_fn = &yield_hook;
@@ -2989,6 +3453,7 @@ static int run(GpuModel& m, const std::string& host, int port) {
   for (;;) {
     sockfd_t cfd = accept(lfd, nullptr, nullptr);
     if (cfd < 0) continue;
+    configure_send_timeout(cfd);
     setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof one);
     fprintf(stderr, "%s serve: client connected\n", log_ts());
     std::thread(conn_main, std::ref(m), cfd, std::cref(kvs)).detach();

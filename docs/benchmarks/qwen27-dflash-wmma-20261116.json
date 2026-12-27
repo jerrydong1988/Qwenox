@@ -1,0 +1,282 @@
+{
+  "passed": true,
+  "engine_sha256": "0cadf50c25d8dfc297f97b0718b594037f2145f8627dfbf6f7d1622c14c769d6",
+  "context_capacity": 65536,
+  "prefill_chunk": 512,
+  "output_tokens": 128,
+  "timed_decode_steps": 127,
+  "maximum_input_tested": 32768,
+  "long_256k_test": false,
+  "performance": [
+    {
+      "input_tokens": 8192,
+      "mode": "serial",
+      "gamma": 0,
+      "samples": 1,
+      "prefill_s": 39.0219,
+      "prefill_tps": 209.93339637485616,
+      "decode_s": 14.3905,
+      "decode_tps": 8.82526666898301,
+      "raw_prefill_ms": [
+        39021.9
+      ],
+      "raw_decode_ms": [
+        14390.5
+      ]
+    },
+    {
+      "input_tokens": 8192,
+      "mode": "mtp",
+      "gamma": 3,
+      "samples": 1,
+      "prefill_s": 39.3703,
+      "prefill_tps": 208.07563061495594,
+      "decode_s": 7.53503,
+      "decode_tps": 16.85461106326053,
+      "raw_prefill_ms": [
+        39370.3
+      ],
+      "raw_decode_ms": [
+        7535.03
+      ]
+    },
+    {
+      "input_tokens": 8192,
+      "mode": "dflash",
+      "gamma": 4,
+      "samples": 2,
+      "prefill_s": 41.5911,
+      "prefill_tps": 196.9652161159479,
+      "decode_s": 7.859,
+      "decode_tps": 16.1598167705815,
+      "raw_prefill_ms": [
+        42028.7,
+        41153.5
+      ],
+      "raw_decode_ms": [
+        8033.36,
+        7684.64
+      ]
+    },
+    {
+      "input_tokens": 32768,
+      "mode": "serial",
+      "gamma": 0,
+      "samples": 1,
+      "prefill_s": 189.316,
+      "prefill_tps": 173.08626846119714,
+      "decode_s": 18.077099999999998,
+      "decode_tps": 7.025463155041462,
+      "raw_prefill_ms": [
+        189316.0
+      ],
+      "raw_decode_ms": [
+        18077.1
+      ]
+    },
+    {
+      "input_tokens": 32768,
+      "mode": "mtp",
+      "gamma": 3,
+      "samples": 1,
+      "prefill_s": 191.063,
+      "prefill_tps": 171.50364016057532,
+      "decode_s": 13.120700000000001,
+      "decode_tps": 9.679361619425793,
+      "raw_prefill_ms": [
+        191063.0
+      ],
+      "raw_decode_ms": [
+        13120.7
+      ]
+    },
+    {
+      "input_tokens": 32768,
+      "mode": "dflash",
+      "gamma": 4,
+      "samples": 2,
+      "prefill_s": 197.10000000000002,
+      "prefill_tps": 166.25063419583967,
+      "decode_s": 13.899700000000001,
+      "decode_tps": 9.136887846500283,
+      "raw_prefill_ms": [
+        195573.0,
+        198627.0
+      ],
+      "raw_decode_ms": [
+        14046.2,
+        13753.2
+      ]
+    }
+  ],
+  "functional_checks": [
+    {
+      "test": "DFlash2-gamma4",
+      "pass": true,
+      "detail": {
+        "raw": "I 2 0 65536 5 1 0 0 0 0 1 65536 1 1 65536",
+        "mtp": 2,
+        "draft_head": 0,
+        "ctx": 65536,
+        "spec_rows": 5,
+        "default_drafter": 1,
+        "drafter_weights": 0,
+        "dflash2": 0,
+        "cache_mb": 0,
+        "cache_align": 0,
+        "kv_slots": 1,
+        "slot_ctx": 65536,
+        "cache_mode": 1,
+        "sampling": 1
+      }
+    },
+    {
+      "test": "qwen27_live_test.py",
+      "pass": true,
+      "detail": {
+        "exit": 0
+      }
+    },
+    {
+      "test": "qwen27_api_smoke.py",
+      "pass": true,
+      "detail": {
+        "exit": 0
+      }
+    },
+    {
+      "test": "8k-sampling-0",
+      "pass": true,
+      "detail": {
+        "req": 1794803771244077,
+        "reason": "length",
+        "raw": "D 1794803771244077 length 8192 128 39929.4 15047.9 0 0 0 0 0",
+        "prompt_tokens": 8192,
+        "generated_tokens": 128,
+        "prefill_ms": 39929.4,
+        "decode_ms": 15047.9,
+        "actual_drafter": 0,
+        "rounds": 0,
+        "committed": 0,
+        "cached_tokens": 0,
+        "proposed": 0
+      }
+    },
+    {
+      "test": "8k-sampling-1",
+      "pass": true,
+      "detail": {
+        "req": 1794803771244079,
+        "reason": "length",
+        "raw": "D 1794803771244079 length 8192 128 40123.7 8862.95 2 37 126 0 148",
+        "prompt_tokens": 8192,
+        "generated_tokens": 128,
+        "prefill_ms": 40123.7,
+        "decode_ms": 8862.95,
+        "actual_drafter": 2,
+        "rounds": 37,
+        "committed": 126,
+        "cached_tokens": 0,
+        "proposed": 148
+      }
+    },
+    {
+      "test": "8k-sampling-2",
+      "pass": true,
+      "detail": {
+        "req": 1794803771244081,
+        "reason": "length",
+        "raw": "D 1794803771244081 length 8192 128 40709.1 8941.32 2 37 126 0 148",
+        "prompt_tokens": 8192,
+        "generated_tokens": 128,
+        "prefill_ms": 40709.1,
+        "decode_ms": 8941.32,
+        "actual_drafter": 2,
+        "rounds": 37,
+        "committed": 126,
+        "cached_tokens": 0,
+        "proposed": 148
+      }
+    },
+    {
+      "test": "sampled-target-parity",
+      "pass": true,
+      "detail": {
+        "max_logprob_delta": 1.0000000000065512e-05
+      }
+    },
+    {
+      "test": "fixed-seed-replay",
+      "pass": true,
+      "detail": {
+        "tokens": 128
+      }
+    },
+    {
+      "test": "HTTP-32K-retrieval",
+      "pass": true,
+      "detail": {
+        "prompt_tokens": 32768,
+        "completion_tokens": 28,
+        "total_tokens": 32796
+      }
+    },
+    {
+      "test": "HTTP-actual-DFlash2",
+      "pass": true,
+      "detail": {
+        "ts_ms": 1794804168364,
+        "req_seq": 6,
+        "finish": "stop",
+        "drafter": "dflash2",
+        "vision": false,
+        "prompt_tokens": 32768,
+        "cached_tokens": 0,
+        "output_tokens": 28,
+        "ttft_ms": 199733.541,
+        "prefill_ms": 199349.0,
+        "decode_ms": 2220.42,
+        "proposed": 24,
+        "commit": 28,
+        "rounds": 6,
+        "acceptance": 0.9166666666666666
+      }
+    }
+  ],
+  "http32k_elapsed_s": 201.63999999995576,
+  "native_config_cases": 22,
+  "ui": {
+    "save_reload": true,
+    "keyboard_selection": true,
+    "independent_lengths": true,
+    "invalid_length_rejected": true,
+    "mobile_viewport": [
+      390,
+      844
+    ],
+    "medium_viewport": [
+      1000,
+      900
+    ],
+    "no_horizontal_overflow": true,
+    "console_errors": 0
+  },
+  "binary_sha256": {
+    "launcher_settings-final.exe": "ea9aa35996525d84f9a62cb0697e437746126438351bb9df5c64b0d99ba237e9",
+    "start_win.exe": "31a43894d3962636a41c4051397a8d58d7b033bd93b001441d5ec86ba28b6217",
+    "gdec-api-win.exe": "c62978fe282ec33488d28cf7b1a4a5f7a8dd079e8492cf701e49e762a3e886c7"
+  },
+  "source_sha256": {
+    "src/launcher_settings.cpp": "e358123f8afbfc68c393a75bffc1d9a6c0a885e4fec911a47869820665f06bd4",
+    "src/launch_win.cpp": "3ce7e21e996cb58a767d5109d3d78b6d2a90ab9dd28bdbffcbd7afb23fb79150",
+    "src/launcher_static/index.html": "372bee1fc5bbee57a811fa21b254631ea2b5af14b3951b5dca6573a58ef9a713",
+    "src/launcher_static/model-support.js": "87e376149be1d6d53036a11dd15de87289b51b9d745ee7d058e5c7e380c6896c"
+  },
+  "notes": [
+    "Retrieval plus Chinese explanation workload; no universal DFlash2 speed claim.",
+    "Serial and MTP have one sample per input length; DFlash2 has two.",
+    "Performance runs did not overlap compilation or other inference.",
+    "Initial DFlash2 startup fixture used the wrong INFO field; corrected before inference and retained the failed startup record.",
+    "Keep MTP as the existing default because it was faster on this workload."
+  ]
+}

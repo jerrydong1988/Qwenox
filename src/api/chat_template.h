@@ -52,6 +52,8 @@
 #pragma once
 
 #include <string>
+#include <vector>
+#include "tokenizer.h"
 
 #include <nlohmann/json.hpp>
 
@@ -69,10 +71,20 @@ struct Options {
     const json* enable_thinking = nullptr;
     const json* preserve_thinking = nullptr;
     const json* add_vision_id = nullptr;
+#ifdef QWENOX_QWEN4_API
+    const std::string* jinja_source = nullptr;
+    const json* preserve_reasoning = nullptr;
+    const json* auto_disable_thinking_with_tools = nullptr;
+    const json* tool_call_format = nullptr;
+    const json* max_tool_arg_chars = nullptr;
+    const json* max_tool_response_chars = nullptr;
+#endif
 };
 
 struct RenderResult {
     bool ok = false;
+    bool thinking_enabled = true;  // matches the rendered generation prompt
+    std::vector<gdec::LiteralRange> literal;  // client text; excludes template markup
     std::string text;   // when ok
     std::string error;  // when !ok: the exact raise_exception / jinja2
                         // runtime error message the template would produce

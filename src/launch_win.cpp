@@ -25,6 +25,9 @@
 // 并提示。快速编辑模式运行期间关闭。
 // 两个子进程放在一个 Job 里：启动器无论怎样退出（包括被任务管理器结束），
 // 引擎和 API 都会随之结束，不会留下占着显存的孤儿进程。
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "engine_net.h"
 #include <windows.h>
 #include <shellapi.h>
@@ -35,16 +38,25 @@
 #include <map>
 #include <string>
 #include <vector>
+#include "rope.h"
+#include "service_conf.h"
+#include "launcher_capacity.h"
+#include "launcher_memory.h"
+#include "windows_runtime.h"
+#include "api_key.h"
 
 #include "launch_win_icon.inc"  // kIconIco：托盘图标（tools/win_icon.py 生成）
 
 namespace {
 
 std::string g_root;
+win_runtime::Selection g_runtime;
+bool g_qwen4_35b = false;  // Set from the selected weights' geometry before spawning children.
 std::string g_stamp;                        // 本次启动的时间戳，日志文件名用
 HANDLE g_children[2] = {nullptr, nullptr};  // 0 = 引擎，1 = API
 HANDLE g_job = nullptr;
 bool g_own_console = false;  // 控制台是本进程 AllocConsole 出来的（退出前 pause）
+bool g_managed = false; // owned by the web launcher: no tray, dialog or console
 bool g_tray = true;          // false = --console / --check
 bool g_console_on = false;   // 子进程输出是否透传到控制台
 bool g_logs_started = false; // 已开始写子进程日志（出错时提示去看日志）
@@ -63,7 +75,7 @@ std::wstring to_w(const std::string& s) {
 }
 
 int msgbox(const std::string& text, UINT flags) {
-    return MessageBoxW(nullptr, to_w(text).c_str(), L"gfx1151-engine",
+    return MessageBoxW(nullptr, to_w(text).c_str(), L"Qwenox",
                        flags | MB_SETFOREGROUND | MB_TOPMOST);
 }
 
@@ -87,7 +99,7 @@ void pause_if_own_console() {
     fflush(stderr);
     for (HANDLE h : g_children)
         if (h) TerminateProcess(h, 1);
-    if (g_tray) {
+    if (g_tray && !g_managed) {
         tray_remove();
         if (g_logs_started) {
             if (msgbox("错误：" + msg + "\n\n是否打开日志文件夹？",
@@ -105,6 +117,36 @@ void pause_if_own_console() {
 bool file_exists(const std::string& path) {
     DWORD a = GetFileAttributesA(path.c_str());
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+static bool engine_runtime_key(const std::string& name) {
+    return name.compare(0, 5, "GDEC_") == 0 || name == "QWENOX_PLE_IO_TIMEOUT_MS" ||
+           name == "QWENOX_SEND_TIMEOUT" || name == "QWENOX_PLE_MAP" ||
+           name == "QWENOX_GG_WMMA" || name == "QWENOX_API_CORS";
+}
+
+std::string canonical_root(const std::string& path) {
+    HANDLE h = CreateFileA(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                          nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return path;
+    char resolved[32768];
+    DWORD n = GetFinalPathNameByHandleA(h, resolved, sizeof resolved, FILE_NAME_NORMALIZED);
+    CloseHandle(h);
+    if (!n || n >= sizeof resolved) return path;
+    std::string result(resolved, n);
+    if (result.compare(0, 4, "\\\\?\\") == 0) result.erase(0, 4);
+    return result;
+}
+
+std::wstring instance_mutex_name() {
+    // Directory identity keeps Flash and Qwen27 independent. Canonicalization
+    // makes the old junction and the renamed directory share one mutex.
+    unsigned long long hash = 14695981039346656037ULL;
+    for (unsigned char c : g_root) {
+        hash ^= static_cast<unsigned char>(std::tolower(c));
+        hash *= 1099511628211ULL;
+    }
+    return L"Local\\Qwenox-start_win-" + std::to_wstring(hash);
 }
 
 // 两个路径是否同一文件（卷序列号 + 文件 ID；打不开时退回字符串比较）。
@@ -496,6 +538,16 @@ BOOL WINAPI on_ctrl(DWORD ev) {
 // 本程序是 GUI 子系统（双击不出黑窗）。--console / --check 需要控制台：
 // --check 先尝试挂到调用者（cmd）的控制台上，不行就新开一个窗口。
 void console_open(bool attach_parent) {
+    // A scripted --check owns its stdout/stderr pipes. Do not replace them
+    // with CONOUT$ or create a hidden console that can pause waiting for input.
+    const auto redirected = [](DWORD which) {
+        HANDLE h = GetStdHandle(which);
+        if (!h || h == INVALID_HANDLE_VALUE) return false;
+        const DWORD type = GetFileType(h);
+        return type == FILE_TYPE_PIPE || type == FILE_TYPE_DISK;
+    };
+    if (attach_parent && (redirected(STD_OUTPUT_HANDLE) || redirected(STD_ERROR_HANDLE)))
+        return;
     const bool attached = attach_parent && AttachConsole(ATTACH_PARENT_PROCESS);
     if (!attached) {
         if (!AllocConsole()) return;
@@ -563,9 +615,9 @@ std::string local_base() {
 }
 
 // 返回先退出的子进程（0 引擎 / 1 API），*code 为其退出码；用户主动退出时返回 -1
-int run_service(DWORD* code) {
+int run_once(DWORD* code, bool retry) {
     const Plan& p = g_plan;
-    Child engine = spawn("engine", "build\\gdec-win.exe", p.engine_args, p.engine_log);
+    Child engine = spawn("engine", g_runtime.engine, p.engine_args, p.engine_log + (retry ? ".retry" : ""));
     g_children[0] = engine.proc;
 
     ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(p.start_timeout) * 1000;
@@ -578,7 +630,7 @@ int run_service(DWORD* code) {
     }
 
     report(kApiStarting);
-    Child api = spawn("api", "build\\gdec-api-win.exe", p.api_args, p.api_log);
+    Child api = spawn("api", g_runtime.api, p.api_args, p.api_log + (retry ? ".retry" : ""));
     g_children[1] = api.proc;
 
     deadline = GetTickCount64() + 30000;
@@ -606,7 +658,21 @@ int run_service(DWORD* code) {
     fprintf(stderr, "%s进程退出（%lu），正在停止服务。\n", which, *code);
     kill_child(engine);
     kill_child(api);
+    WaitForMultipleObjects(2, both, TRUE, 5000);
     return who == 1 ? 1 : 0;
+}
+
+// The maintained launcher owns both processes. A manual start grants one
+// recovery after readiness, only for a prefill stall exit.
+int run_service(DWORD* code) {
+    const int who = run_once(code, false);
+    if (who != 0 || *code != engine_net::kPrefillStallExit || g_quitting)
+        return who;
+    if (port_listening(g_plan.engine_port, g_plan.engine_host) ||
+        port_listening(g_plan.api_port) || g_quitting) return who;
+    fprintf(stderr, "Prefill stalled, restarting once. Retry logs have suffix .retry\n");
+    report(kLoading);
+    return run_once(code, true);
 }
 
 // ---- 托盘 --------------------------------------------------------------------
@@ -627,7 +693,7 @@ std::wstring status_text() {
 }
 
 void tray_update_tip() {
-    const std::wstring tip = L"gfx1151-engine · " + status_text();
+    const std::wstring tip = L"Qwenox · " + status_text();
     g_nid.uFlags = NIF_TIP;
     lstrcpynW(g_nid.szTip, tip.c_str(), ARRAYSIZE(g_nid.szTip));
     if (g_tray_added) Shell_NotifyIconW(NIM_MODIFY, &g_nid);
@@ -667,7 +733,7 @@ void tray_add() {
     g_nid.hIcon = small_icon ? small_icon
                              : LoadIconA(nullptr, IDI_APPLICATION);  // 未定义 UNICODE：IDI_* 是窄串
     g_nid.hBalloonIcon = big_icon;
-    const std::wstring tip = L"gfx1151-engine · " + status_text();
+    const std::wstring tip = L"Qwenox · " + status_text();
     lstrcpynW(g_nid.szTip, tip.c_str(), ARRAYSIZE(g_nid.szTip));
     // 开机自启时任务栏可能还没起来：失败就等 TaskbarCreated 再加
     if (Shell_NotifyIconW(NIM_ADD, &g_nid)) InterlockedExchange(&g_tray_added, 1);
@@ -807,10 +873,10 @@ int tray_main() {
     WNDCLASSW wc{};
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = hi;
-    wc.lpszClassName = L"gfx1151_start_win";
+    wc.lpszClassName = L"Qwenox_start_win";
     RegisterClassW(&wc);
     // 普通的隐藏顶层窗口（不 ShowWindow）：消息窗口收不到 TaskbarCreated 广播
-    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"gfx1151-engine", WS_OVERLAPPED, 0, 0, 0, 0,
+    g_hwnd = CreateWindowExW(0, wc.lpszClassName, L"Qwenox", WS_OVERLAPPED, 0, 0, 0, 0,
                              nullptr, nullptr, hi, nullptr);
     if (!g_hwnd) fail("无法创建托盘窗口，错误码 " + std::to_string(GetLastError()));
     g_wm_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
@@ -837,6 +903,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--check") == 0) check_only = true;
         else if (strcmp(argv[i], "--console") == 0) want_console = true;
+        else if (strcmp(argv[i], "--managed") == 0) g_managed = true;
     }
     g_tray = !check_only && !want_console;
     // 高 DPI 屏上托盘图标取对应尺寸、弹框/菜单文字不发糊
@@ -847,6 +914,7 @@ int main(int argc, char** argv) {
     g_root = exe_path;
     size_t slash = g_root.find_last_of("\\/");
     g_root = slash == std::string::npos ? "." : g_root.substr(0, slash);
+    g_root = canonical_root(g_root);
     SetCurrentDirectoryA(g_root.c_str());
 
     {
@@ -866,7 +934,7 @@ int main(int argc, char** argv) {
 
     // 防多开（--check 不受限）。句柄不关，进程退出时系统回收。
     if (!check_only) {
-        CreateMutexW(nullptr, FALSE, L"Local\\gfx1151-engine-start_win");
+        CreateMutexW(nullptr, FALSE, instance_mutex_name().c_str());
         if (GetLastError() == ERROR_ALREADY_EXISTS)
             fail("start_win.exe 已经在运行了（看任务栏右下角的托盘图标，"
                  "可能藏在 ^ 展开区里）。");
@@ -878,17 +946,19 @@ int main(int argc, char** argv) {
     load_conf(g_root + "\\service.conf");
 
     const std::string model_dir = cfg("MODEL_DIR", "models");
-    const std::string model_file = cfg("MODEL_FILE", model_dir + "\\heretic.hgn");
+    const bool gguf = svcconf::conf_marker(g_root + "\\service.conf", "# start_win: weights=") == "gguf";
+    const std::string model_file = cfg(gguf ? "GGUF_FILE" : "MODEL_FILE", model_dir + "\\heretic.hgn");
     // PLE n-gram 表所在文件：默认同 MODEL_FILE（w4b 单文件）；halogen v2 指向独立的 *-ngram.hgn。
-    const std::string ngram_file = cfg("NGRAM_FILE", model_file);
+    const std::string ngram_file = gguf ? model_file : cfg("NGRAM_FILE", model_file);
     const std::string mtp_file =
-        cfg_optional("MTP_FILE", model_dir + "\\heretic-mtp.hgn");
+        gguf ? "" : cfg_optional("MTP_FILE", model_dir + "\\heretic-mtp.hgn");
     const std::string vision_file =
-        cfg_optional("VISION_FILE", model_dir + "\\heretic-vision.hgn");
+        gguf ? cfg_optional("GGUF_VISION_FILE", "") : cfg_optional("VISION_FILE", model_dir + "\\heretic-vision.hgn");
     // 覆盖层（可选的高精度替换张量，叠加在主权重之上、MTP 之前）：默认空。
-    std::string overlay_file = cfg_optional("OVERLAY_FILE", "");
-    const std::string tokenizer_dir =
-        cfg("TOKENIZER_DIR", model_dir + "\\tokenizer");
+    std::string overlay_file = gguf ? "" : cfg_optional("OVERLAY_FILE", "");
+    const std::string tokenizer_dir = cfg("TOKENIZER_DIR", model_dir + "\\tokenizer");
+    const std::string api_model = cfg("API_MODEL", "qwen3.8-flash-next");
+    printf("API_MODEL=%s\n", api_model.c_str());
     const std::string engine_host = cfg("ENGINE_HOST", engine_net::kDefaultHost);
     const int engine_port = cfg_int("ENGINE_PORT", 8730, 1, 65535);
     const std::string api_host = cfg("API_HOST", "0.0.0.0");
@@ -899,23 +969,38 @@ int main(int argc, char** argv) {
     const int rckpt_max = cfg_int("RCKPT_MAX", 8, 0, 1 << 16);
     // 分页 KV（见 service.conf）：默认开启，页池 = 一条 MAX_CONTEXT 序列。
     const int kv_paged = cfg_int("KV_PAGED", 1, 0, 1);
-    const int kv_pool_tokens = cfg_int("KV_POOL_TOKENS", 0, 0, 1 << 24);
+    int kv_pool_tokens = cfg_int("KV_POOL_TOKENS", 0, 0, 1 << 24);
     // 并发请求数（见 service.conf）：几条序列共享同一个页池，需要分页 KV。
     const int parallel = cfg_int("PARALLEL", 1, 1, 8);
+    svcconf::Conf capacity_conf;
+    capacity_conf["MAX_CONTEXT"] = std::to_string(max_context);
+    capacity_conf["PARALLEL"] = std::to_string(parallel);
+    capacity_conf["KV_PAGED"] = std::to_string(kv_paged);
+    capacity_conf["KV_POOL_TOKENS"] = std::to_string(kv_pool_tokens);
+    capacity_conf["KV_POOL_MODE"] = cfg("KV_POOL_MODE", "auto");
+    capacity_conf["PREFILL_CHUNK"] = cfg("PREFILL_CHUNK", "0");
+    const auto capacity = launcher_capacity::evaluate(capacity_conf, gguf ? "" : model_file);
+    if (!capacity.error.empty()) fail(capacity.error);
+    kv_pool_tokens = static_cast<int>(capacity.pool);
     // 单请求图片数上限（见 service.conf）：多轮视觉对话会累计历史图片。
     const int max_images = cfg_int("MAX_IMAGES", 8, 1, 256);
+    for (const char* key : {"QWENOX_PREFILL_STALL_SEC", "QWENOX_VIT_CACHE_MB", "QWENOX_API_IMG_CACHE_MB"}) {
+        if (!g_conf.count(key) || g_conf.at(key).empty() || getenv(key)) continue;
+        const bool timeout = std::string(key) == "QWENOX_PREFILL_STALL_SEC";
+        const int n = cfg_int(key, timeout ? 120 : 256, timeout ? 30 : 0, timeout ? 86400 : 65536);
+        SetEnvironmentVariableA(key, std::to_string(n).c_str());
+    }
     // prefill 分段（见 service.conf）：决定 prefill 工作区在 arena 里的尺寸
     // （8192≈6.9 GiB，4096≈3.5 GiB）。0 = 引擎内置默认（Windows 8192）。
     const int prefill_chunk = cfg_int("PREFILL_CHUNK", 0, 0, 1 << 20);
-    const int start_timeout = env_int("START_TIMEOUT", 1800, 30, 86400);
+    const int start_timeout = cfg_int("START_TIMEOUT", 1800, 30, 86400);
+    const int first_token_timeout = cfg_int("GDEC_API_FIRST_TOKEN_TIMEOUT_S", 1800, 1, 86400);
 
     sockaddr_in engine_addr{};
     if (!engine_net::address(engine_host, engine_port, &engine_addr))
         fail("ENGINE_HOST 必须是 IPv4 地址");
     if (engine_port == api_port) fail("ENGINE_PORT 与 API_PORT 必须不同");
     if (parallel > 1 && !kv_paged) fail("PARALLEL>1 需要 KV_PAGED=1");
-    if (!file_exists("build\\gdec-win.exe")) fail("缺少 build\\gdec-win.exe");
-    if (!file_exists("build\\gdec-api-win.exe")) fail("缺少 build\\gdec-api-win.exe");
     if (!file_exists(model_file)) fail("找不到模型：" + model_file + "（修改 service.conf）");
     if (!file_exists(ngram_file))
         fail("找不到 n-gram 表：" + ngram_file + "（w4b 与 MODEL_FILE 相同，修改 service.conf）");
@@ -929,19 +1014,20 @@ int main(int argc, char** argv) {
                 overlay_file.c_str());
         overlay_file.clear();
     }
-    if (!file_exists(tokenizer_dir + "\\tokenizer.json"))
+    if (!gguf && !file_exists(qwen4_35b::is_gguf_path(tokenizer_dir) ? tokenizer_dir : tokenizer_dir + "\\tokenizer.json"))
         fail("找不到 tokenizer：" + tokenizer_dir);
-    if (!dir_exists("build\\rocblas\\library") || !dir_exists("build\\hipblaslt\\library"))
-        fail("缺少 rocBLAS/hipBLASLt kernel db（build\\*\\library）");
     if (!port_free(engine_port)) fail("端口 " + std::to_string(engine_port) + " 已被占用");
     if (!port_free(api_port)) fail("端口 " + std::to_string(api_port) + " 已被占用");
 
     printf("项目：%s\n", g_root.c_str());
     printf("模型：%s\n", model_file.c_str());
-    const std::string gamma_str =
-        mtp_gamma ? std::to_string(mtp_gamma) : "auto（greedy 4 / 采样自适应）";
-    printf("配置：%d 上下文，prefill chunk %d，MTP gamma=%s，engine %s:%d，API %s:%d\n",
-           max_context, prefill_chunk ? prefill_chunk : 8192, gamma_str.c_str(),
+    const bool q27_dflash=capacity.dense27 && cfg("GDEC_QWEN27_DFLASH", "0")=="1";
+    const std::string gamma_str = q27_dflash ? std::to_string(cfg_int("GDEC_QWEN27_DFLASH_GAMMA",4,1,7)) : capacity.dense27
+        ? (cfg("GDEC_QWEN27_MTP", "0") == "1"
+            ? std::to_string(cfg_int("GDEC_QWEN27_MTP_GAMMA", 3, 1, 3)) : "off")
+        : (mtp_gamma ? std::to_string(mtp_gamma) : "auto（greedy 4 / 采样自适应）");
+    printf("配置：%d 上下文，prefill chunk %d，%s gamma=%s，engine %s:%d，API %s:%d\n",
+           max_context, prefill_chunk ? prefill_chunk : (capacity.dense27 ? 512 : 8192), q27_dflash?"DFlash2":"MTP",gamma_str.c_str(),
            engine_host.c_str(), engine_port, api_host.c_str(), api_port);
     if (kv_paged) {
         printf("KV：分页，页池 %d token（%d 路并发共享），RAM 检查点 %d 个\n",
@@ -956,13 +1042,6 @@ int main(int argc, char** argv) {
     } else {
         printf("KV：不分页（KV_PAGED=0）\n");
     }
-    if (check_only) {
-        printf("检查通过；没有启动引擎或 API。\n");
-        fflush(stdout);
-        pause_if_own_console();
-        return 0;
-    }
-
     // 生产选项与 Linux start.sh 一致。GDEC_PREFILL_CHUNK 只在 service.conf 的
     // PREFILL_CHUNK>0 时设置（0 = 不碰外部环境，引擎用内置默认：Windows 8192）。
     // 实测（128K，PORTING-WINDOWS.md）：4096 比 8192 省 ~3.6 GiB arena、稳态 PP
@@ -976,6 +1055,22 @@ int main(int argc, char** argv) {
         "GDEC_INDEX_FUSED2", "GDEC_PP_MOE_OUT", "GDEC_INDEX_STREAM_SELECT",
     };
     for (const char* f : flags) SetEnvironmentVariableA(f, "1");
+    // Persistent, explicit research/production switches. load_conf has already
+    // omitted keys supplied by the parent environment. Apply configured GDEC_*
+    // switches after built-in defaults so direct native launches can reproduce
+    // a tested policy without a separate PowerShell entry point.
+    for (const auto& entry : g_conf) {
+        if (entry.first == "GDEC_API_TOKCACHE" && entry.second.empty())
+            SetEnvironmentVariableA(entry.first.c_str(), nullptr);  // Empty profile override restores the API default.
+        else if (engine_runtime_key(entry.first))
+            SetEnvironmentVariableA(entry.first.c_str(), entry.second.c_str());
+    }
+    if (gguf) {
+        const std::string sidecar = cfg_optional("GGUF_MTP_FILE", "");
+        if (!sidecar.empty() && !file_exists(sidecar)) fail("找不到 GGUF MTP：" + sidecar);
+        SetEnvironmentVariableA("GDEC_GGUF_MTP", sidecar.empty() ? "none" : sidecar.c_str());
+    }
+    SetEnvironmentVariableA("GDEC_KVSNAP_DIR", cfg_optional("KVSNAP_DIR", "").c_str());
     SetEnvironmentVariableA("GDEC_KVSNAP", kvsnap_max_gb ? "1" : "0");
     SetEnvironmentVariableA("GDEC_KVSNAP_MAX_GB",
                             std::to_string(kvsnap_max_gb).c_str());
@@ -991,10 +1086,150 @@ int main(int argc, char** argv) {
                                 : nullptr);
     SetEnvironmentVariableA("GDEC_PARALLEL", std::to_string(parallel).c_str());
     SetEnvironmentVariableA("GDEC_API_MAX_IMAGES", std::to_string(max_images).c_str());
+    SetEnvironmentVariableA("GDEC_API_FIRST_TOKEN_TIMEOUT_S", std::to_string(first_token_timeout).c_str());
+    // R19 arithmetic policy is explicit and opt-in; absent keys preserve the
+    // engine/environment defaults. Do not overwrite a user's precision choice.
+    for (const char* key : {"SPEC_PRECISION", "SPEC_SERIAL_ORDER_MR", "V2_MOE",
+                            "V2_NATIVE_HT", "V2_DENSE_BACKEND", "V2_EXPERT_BACKEND",
+                            "V2_HT_ORDERED"}) {
+        const std::string value=cfg_optional(key, "");
+        if (!value.empty()) SetEnvironmentVariableA((std::string("GDEC_")+key).c_str(),value.c_str());
+    }
+    for (const char* key : {"ROPE_FACTOR", "ROPE_ORIGINAL_CTX", "ROPE_BETA_FAST",
+                            "ROPE_BETA_SLOW", "ROPE_ATTN_SCALE"}) {
+        const std::string value=cfg_optional(key, "");
+        if (!value.empty()) SetEnvironmentVariableA((std::string("GDEC_")+key).c_str(),value.c_str());
+    }
+    // Validate exactly what the children inherit, including direct GDEC_*
+    // overrides. getenv() still sees the CRT snapshot from before the writes.
+    RopeConfig rope;
+    for (const auto& entry : {std::pair<const char*, const char*>{"GDEC_ROPE_FACTOR", "factor"},
+                             {"GDEC_ROPE_ORIGINAL_CTX", "original_ctx"},
+                             {"GDEC_ROPE_BETA_FAST", "beta_fast"},
+                             {"GDEC_ROPE_BETA_SLOW", "beta_slow"},
+                             {"GDEC_ROPE_ATTN_SCALE", "attention_factor"}}) {
+        const DWORD size = GetEnvironmentVariableA(entry.first, nullptr, 0);
+        if (!size) continue;
+        std::vector<char> value(size);
+        if (!GetEnvironmentVariableA(entry.first, value.data(), size) ||
+            !rope_set(rope, entry.second, value.data()))
+            fail(std::string("无效的 ") + entry.first + "（需要有效有限数值）");
+    }
+    if (!rope_config_valid(rope))
+        fail("RoPE 参数要求 factor>=1、original_ctx>0、beta_fast>=beta_slow>0、attention_scale>=0");
+    const double rope_cap = rope.factor * rope.original_max_position_embeddings;
+    if (rope.factor > 1.0 && max_context > rope_cap)
+        fail("MAX_CONTEXT 超出 YaRN 上限 ROPE_FACTOR×ROPE_ORIGINAL_CTX；"
+             "调小 MAX_CONTEXT 或调大 ROPE_FACTOR（并发容量用 KV_POOL_TOKENS 扩）");
+    if (rope.factor == 1.0 && max_context > rope.original_max_position_embeddings)
+        fprintf(stderr, "警告：MAX_CONTEXT 超出原生上下文且未启用 YaRN，超出部分的位置编码未验证\n");
     // PREFILL_CHUNK>0 才设置；0 = 不碰外部环境变量（用户可直接 set GDEC_PREFILL_CHUNK）。
     if (prefill_chunk)
         SetEnvironmentVariableA("GDEC_PREFILL_CHUNK",
                                 std::to_string(prefill_chunk).c_str());
+
+    const std::string access_key = cfg_optional("API_KEY", "");
+    if (!api_key::valid(access_key)) fail("API_KEY 格式无效：仅允许 1–256 位 Bearer token 字符或留空");
+    SetEnvironmentVariableA("GDEC_API_KEY", access_key.empty() ? nullptr : access_key.c_str());
+
+    // Record the effective child environment in both dry runs and launcher logs.
+    // GetEnvironmentVariable reads the Win32 environment updated above, unlike
+    // the C runtime's original getenv snapshot.
+    LPCH environment = GetEnvironmentStringsA();
+    if (environment) {
+        for (const char* item = environment; *item; item += strlen(item) + 1) {
+            const char* equals = strchr(item, '=');
+            if (equals && engine_runtime_key(std::string(item, equals))) {
+                const std::string key(item, equals);
+                if (key == "GDEC_API_KEY" || key == "GDEC_API_ADMIN_KEY") printf("runtime %s=<redacted>\n", key.c_str());
+                else printf("runtime %s\n", item);
+            }
+        }
+        FreeEnvironmentStringsA(environment);
+    }
+    svcconf::Conf memory_conf=g_conf;
+    memory_conf["MODEL_FILE"]=model_file;memory_conf["NGRAM_FILE"]=ngram_file;
+    memory_conf["MTP_FILE"]=mtp_file;memory_conf["OVERLAY_FILE"]=overlay_file;memory_conf["VISION_FILE"]=vision_file;
+    if(gguf){
+        memory_conf["GGUF_FILE"]=model_file;
+        memory_conf["GGUF_MTP_FILE"]=cfg_optional("GGUF_MTP_FILE","");
+        memory_conf["GGUF_VISION_FILE"]=vision_file;
+    }
+    memory_conf["MAX_CONTEXT"]=std::to_string(max_context);memory_conf["PARALLEL"]=std::to_string(parallel);
+    memory_conf["KV_PAGED"]=std::to_string(kv_paged);memory_conf["KV_POOL_TOKENS"]=std::to_string(kv_pool_tokens);
+    const auto memory_plan=launcher_memory::evaluate(memory_conf,gguf?"gguf":"v2");
+    fflush(stdout); // fail() terminates through ExitProcess; keep --check evidence.
+    if(!memory_plan.available||!memory_plan.allowed)fail(memory_plan.error);
+    g_qwen4_35b = qwen4_35b::uses_companion(memory_plan.backend);
+    if (memory_plan.backend == qwen4_35b::hgn_backend && !qwen4_35b::is_gguf_path(tokenizer_dir) &&
+        !file_exists(tokenizer_dir + "/chat_template.jinja"))
+        fail("Qwen4-35B HGN 找不到聊天模板：" + tokenizer_dir + "/chat_template.jinja");
+    g_runtime = win_runtime::resolve(memory_plan.backend, true);
+    if (!g_runtime.ready()) fail(g_runtime.error);
+    const bool flash_companion = !g_qwen4_35b && g_runtime.current;
+    if (!g_runtime.version.empty()) {
+        const auto libs = std::filesystem::u8path(g_root) / std::filesystem::u8path(g_runtime.directory);
+        SetEnvironmentVariableA("ROCBLAS_TENSILE_LIBPATH", (libs/"rocblas/library/gfx1151").make_preferred().u8string().c_str());
+        SetEnvironmentVariableA("HIPBLASLT_TENSILE_LIBPATH", (libs/"hipblaslt/library/gfx1151").make_preferred().u8string().c_str());
+    }
+    if(!memory_plan.within_arena_budget)fprintf(stderr,"Memory warning: %s\n",memory_plan.error.c_str());
+    // Honor the physical device ceiling as well as the configured arena cap.
+    const std::string admitted_cap=std::to_string(double(memory_plan.budget)/launcher_memory::GiB);
+    SetEnvironmentVariableA("GDEC_ARENA_CAP_GB",admitted_cap.c_str());
+    if (g_runtime.current) {
+        // The versioned upstream engine uses QWENOX_*; the authenticated API
+        // and the legacy engine retain the maintained GDEC_* contract.
+        for (const char* option : {"GGUF_MTP", "PREFILL_CHUNK", "CONC_PREFILL_CHUNK", "PARALLEL",
+                "KV_PAGED", "KV_POOL_TOKENS", "SPEC_GAMMA", "DRAFTER", "RCKPT_MAX", "KVSNAP",
+                "KVSNAP_MAX_GB", "ARENA_CAP_GB", "ARENA_SLACK_GB", "ROPE_FACTOR",
+                "ROPE_ORIGINAL_CTX", "ROPE_BETA_FAST", "ROPE_BETA_SLOW", "ROPE_ATTN_SCALE"}) {
+            const std::string source = std::string("GDEC_") + option;
+            const std::string target = std::string("QWENOX_") + option;
+            const DWORD count = GetEnvironmentVariableA(source.c_str(), nullptr, 0);
+            std::vector<char> value(count);
+            if (count > 1 && GetEnvironmentVariableA(source.c_str(), value.data(), count) != count - 1)
+                fail("无法读取引擎参数 " + source);
+            SetEnvironmentVariableA(target.c_str(), count > 1 ? value.data() : nullptr);
+        }
+        if (flash_companion) {
+            for (const char* opt : {"GR_COMBINE_SIG", "AXPY_SG_OUT", "LT_BUCKET", "MOE_MT", "ROUTER_W32",
+                                    "INDEX_F16", "SPEC_ADAPT", "SPEC_ADAPT_GREEDY", "PLE_MAP"}) {
+                const auto key = std::string("GDEC_") + opt;
+                const DWORD n = GetEnvironmentVariableA(key.c_str(), nullptr, 0);
+                std::vector<char> val(n);
+                if (n > 1 && GetEnvironmentVariableA(key.c_str(), val.data(), n) == n - 1)
+                    SetEnvironmentVariableA((std::string("QWENOX_") + opt).c_str(), val.data());
+            }
+        }
+        if (!gguf) SetEnvironmentVariableA("QWENOX_GGUF_MTP", nullptr);
+        const std::string native = cfg_optional("GGUF_NATIVE","bf16");
+        const std::string router = cfg_optional("ROUTER_Q8","0");
+        if (gguf && native!="bf16" && native!="0" && native!="1") fail("GGUF_NATIVE must be bf16, 0 or 1");
+        if (router!="0" && router!="1") fail("ROUTER_Q8 must be 0 or 1");
+        SetEnvironmentVariableA("QWENOX_GGUF_NATIVE", gguf ? native.c_str() : nullptr);
+        SetEnvironmentVariableA("QWENOX_ROUTER_Q8", router.c_str());
+        const bool use_draft = gguf ? !memory_conf["GGUF_MTP_FILE"].empty() : !mtp_file.empty();
+        SetEnvironmentVariableA("QWENOX_NOSPEC", use_draft ? nullptr : "1");
+        if (!gguf && !rckpt_max) SetEnvironmentVariableA("QWENOX_RCKPT", "0");
+        SetEnvironmentVariableA("QWENOX_KV_TYPE", "bf16");
+        SetEnvironmentVariableA("QWENOX_MTP_KV_TYPE", "bf16");
+        std::string cache = cfg_optional("KVSNAP_DIR", "");
+        if (cache.empty()) cache = "data/kvsnap";
+        const std::string cache_id = (g_qwen4_35b ? "/qwen4-35b-" : "/flash-") + g_runtime.version;
+        SetEnvironmentVariableA("QWENOX_KVSNAP_DIR", (cache + cache_id).c_str());
+    }
+    printf("Memory plan: %s, %s, need %s GiB / budget %s GiB (weights %s, KV %s, workspace %s, reserve %s)\n",
+           memory_plan.backend.c_str(),memory_plan.kv_precision.c_str(),launcher_memory::gib(memory_plan.required).c_str(),
+           launcher_memory::gib(memory_plan.budget).c_str(),launcher_memory::gib(memory_plan.weights).c_str(),
+           launcher_memory::gib(memory_plan.kv).c_str(),launcher_memory::gib(memory_plan.workspace).c_str(),launcher_memory::gib(memory_plan.reserve).c_str());
+    if (check_only) {
+        printf("程序：%s / %s\n", g_runtime.engine.c_str(), g_runtime.api.c_str());
+        printf("实例：%ls\n", instance_mutex_name().c_str());
+        printf("检查通过；没有启动引擎或 API。\n");
+        fflush(stdout);
+        pause_if_own_console();
+        return 0;
+    }
 
     CreateDirectoryA("logs", nullptr);
     g_plan.engine_log = "logs\\engine-win-" + g_stamp + ".log";
@@ -1015,10 +1250,12 @@ int main(int argc, char** argv) {
                         "--maxctx", std::to_string(max_context)});
     if (!vision_file.empty()) engine_args.insert(engine_args.end(),
                                                  {"--vision-tower", vision_file});
-    g_plan.api_args = {"--tokenizer", tokenizer_dir, "--engine",
+    if (gguf) SetEnvironmentVariableA("TOKENIZER_DIR", tokenizer_dir.c_str());
+    g_plan.api_args = {"--tokenizer", gguf ? model_file : tokenizer_dir, "--engine",
                        engine_net::connect_host(engine_host) + ":" + std::to_string(engine_port), "--host", api_host,
                        "--port", std::to_string(api_port), "--context",
-                       std::to_string(max_context)};
+                       std::to_string(max_context), "--model", api_model};
+    if (vision_file.empty()) g_plan.api_args.push_back("--text-only");
 
     // 子进程进 Job：本进程一退出（含崩溃、被任务管理器结束），Job 句柄关闭，
     // 引擎和 API 随之结束。
@@ -1036,6 +1273,11 @@ int main(int argc, char** argv) {
     printf("加载模型中，日志：%s%s\n", g_plan.engine_log.c_str(),
            g_tray ? "" : "；Ctrl+C 停止。");
     fflush(stdout);
+    if (g_managed) {
+        DWORD code = 1;
+        run_service(&code);
+        return static_cast<int>(code);
+    }
     if (g_tray) return tray_main();
 
     console_quickedit_off();

@@ -212,8 +212,9 @@ class SseStream : public Stream {
 
 }  // namespace
 
-void fail(int status, std::string message, std::string type, std::string code) {
-    throw Error{status, std::move(message), std::move(type), std::move(code)};
+void fail(int status, std::string message, std::string type, std::string code,
+          nlohmann::ordered_json details) {
+    throw Error{status, std::move(message), std::move(type), std::move(code), std::move(details)};
 }
 
 std::string to_lower(std::string s) {
@@ -229,14 +230,15 @@ bool Request::keep_alive() const {
 }
 
 std::string error_json(const std::string& message, const std::string& type,
-                       const std::string& code) {
+                       const std::string& code, const nlohmann::ordered_json& details) {
     nlohmann::ordered_json e;
     e["error"] = {{"message", message},
                   {"type", type},
                   {"param", nullptr},
                   {"code", code == "null" ? nlohmann::ordered_json(nullptr)
                                           : nlohmann::ordered_json(code)}};
-    return e.dump();
+    if (!details.is_null()) e["error"]["details"] = details;
+    return e.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
 }
 
 Server::~Server() {
@@ -273,8 +275,8 @@ bool Server::listen(const std::string& host_port, std::string* err) {
     return true;
 }
 
-void Server::on(const std::string& method, const std::string& path, Handler h) {
-    routes_.push_back(Route{method, path, std::move(h)});
+void Server::on(const std::string& method, const std::string& path, Handler h, bool cors) {
+    routes_.push_back(Route{method, path, std::move(h), cors});
 }
 
 void Server::set_not_found(Handler h) { not_found_ = std::move(h); }
@@ -320,7 +322,12 @@ void Server::run() {
         }
         try {
             std::thread([this, fd, remote] {
-                serve_connection(fd, remote);
+                try {
+                    serve_connection(fd, remote);
+                } catch (...) {
+                    // A failed handler or response encoder ends only this connection.
+                }
+                sock_close_fd(fd);
                 active_connections_.fetch_sub(1, std::memory_order_acq_rel);
             }).detach();
         } catch (const std::exception&) {
@@ -485,7 +492,8 @@ bool Server::write_response(sock_t fd, const Request& req, const Response& res) 
         out += k + ": " + v + "\r\n";
     }
     if (!has_ct) out += "Content-Type: " + res.content_type + "\r\n";
-    if (!has_cl) out += "Content-Length: " + std::to_string(res.body.size()) + "\r\n";
+    if (!has_cl && res.status != 204)
+        out += "Content-Length: " + std::to_string(res.body.size()) + "\r\n";
     if (!has_conn)
         out += std::string("Connection: ") + (req.keep_alive() ? "keep-alive" : "close") + "\r\n";
     out += "\r\n";
@@ -515,10 +523,14 @@ void Server::serve_connection(sock_t fd, const std::string& remote) {
         req.remote = remote;
 
         const Route* hit = nullptr;
+        const Route* preflight = nullptr;
+        const std::string requested_method = req.method == "OPTIONS" && !req.header("origin").empty()
+            ? req.header("access-control-request-method") : "";
         bool method_exists = false;
         for (const Route& r : routes_) {
             if (r.path == req.path) {
                 method_exists = true;
+                if (r.cors && r.method == requested_method) preflight = &r;
                 if (r.method == req.method) {
                     hit = &r;
                     break;
@@ -527,6 +539,7 @@ void Server::serve_connection(sock_t fd, const std::string& remote) {
         }
 
         Response res;
+        if (preflight || (hit && hit->cors)) res.set("Access-Control-Allow-Origin", "*");
         SseStream st(fd);
         st.set_headers(req.headers);
         st.set_response_headers(&res.headers);
@@ -537,20 +550,30 @@ void Server::serve_connection(sock_t fd, const std::string& remote) {
         // it is an ordinary JSON response with a real status code.
         auto finish_with_error = [&](int status, const std::string& message,
                                      const std::string& type,
-                                     const std::string& code) -> bool {
+                                     const std::string& code,
+                                     const nlohmann::ordered_json& details = nullptr) -> bool {
             if (st.started()) {
-                st.send_event(error_json(message, type, code));
+                st.send_event(error_json(message, type, code, details));
                 return st.finish();
             }
             res.sse = false;
             res.status = status;
-            res.body = error_json(message, type, code);
+            res.body = error_json(message, type, code, details);
             return write_response(fd, req, res);
         };
 
         bool ok = true;
         try {
-            if (hit != nullptr) {
+            // A browser preflight carries no API key and invokes no handler.
+            // All actual requests go through the existing authentication filter.
+            if (!preflight && request_filter_) request_filter_(req, &res, &st);
+            if (preflight) {
+                res.status = 204;
+                res.set("Access-Control-Allow-Methods", preflight->method);
+                res.set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, *");
+                res.set("Access-Control-Max-Age", "600");
+                res.set("Vary", "Origin, Access-Control-Request-Method");
+            } else if (hit != nullptr) {
                 hit->handler(req, &res, &st);
             } else if (method_exists) {
                 res.status = 405;
@@ -564,14 +587,13 @@ void Server::serve_connection(sock_t fd, const std::string& remote) {
             if (res.sse) ok = st.finish();
             else ok = write_response(fd, req, res);
         } catch (const Error& e) {
-            ok = finish_with_error(e.status, e.message, e.type, e.code);
+            ok = finish_with_error(e.status, e.message, e.type, e.code, e.details);
         } catch (const std::exception& e) {
             ok = finish_with_error(500, std::string("internal error: ") + e.what(),
                                    "server_error", "server_error");
         }
         if (!ok || !req.keep_alive()) break;
     }
-    sock_close_fd(fd);
 }
 
 }  // namespace http

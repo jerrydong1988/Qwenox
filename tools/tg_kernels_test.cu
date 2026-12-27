@@ -138,7 +138,15 @@ static void gpu_topk(const float* d_src, int n, int rows, int k, int* d_ctrl,
 static void test_topk(int n) {
   std::mt19937 rng(99 + n);
   std::normal_distribution<float> nd(0.0f, 3.0f);
+#ifdef _WIN32
+  const int R = 65;  // largest batch read by the speculative sampler
+  TopkReadback<R, TCAP>* mapped;
+  TopkReadback<R, TCAP>* device_alias;
+  CK(hipHostMalloc((void**)&mapped, sizeof(*mapped), hipHostMallocMapped | hipHostMallocCoherent));
+  CK(hipHostGetDevicePointer((void**)&device_alias, mapped, 0));
+#else
   const int R = 9;
+#endif
   float *d_x, *d_vals;
   int *d_ctrl, *d_ids, *d_cn;
   unsigned* d_hist;
@@ -182,6 +190,17 @@ static void test_topk(int n) {
     CK(hipMemcpy(cn.data(), d_cn, R * 4, hipMemcpyDeviceToHost));
     CK(hipMemcpy(ids.data(), d_ids, ids.size() * 4, hipMemcpyDeviceToHost));
     CK(hipMemcpy(vals.data(), d_vals, vals.size() * 4, hipMemcpyDeviceToHost));
+#ifdef _WIN32
+    k_tk_readback<<<R, 128>>>(d_cn, d_ids, d_vals, device_alias);
+    CK(hipStreamSynchronize(nullptr));
+    for (int r = 0; r < R; r++) {
+      const int m = cn[r], offset = r * TCAP;
+      if (m != mapped->counts[r] ||
+          (m <= TCAP && (memcmp(ids.data() + offset, mapped->ids + offset, m * sizeof(int)) ||
+                         memcmp(vals.data() + offset, mapped->values + offset, m * sizeof(float)))))
+        bad("mapped top-k readback differs from hipMemcpy");
+    }
+#endif
     for (int r = 0; r < R; r++) {
       const float* x = h.data() + (size_t)r * n;
       std::vector<int> ref(n);
@@ -247,6 +266,9 @@ static void test_topk(int n) {
   printf("  topk n=%d: %d rows checked, %d overflow (fallback), %d wrong; "
          "4 rows k=20 %.1f us/call\n", n, checked, overflow, wrong, t * 1000 / 50);
   if (wrong) bad("radix top-k differs from CPU top-k");
+#ifdef _WIN32
+  CK(hipHostFree(mapped));
+#endif
   CK(hipFree(d_x));
   CK(hipFree(d_ctrl));
   CK(hipFree(d_hist));
@@ -267,13 +289,17 @@ static void test_corr(int n) {
   for (int r = 0; r < R; r++)
     for (int j = 0; j < pn[r]; j++) {
       pi[(size_t)r * PC + j] = 300 + j * 11;
-      pv[(size_t)r * PC + j] = 0.125f * (j + 1);
+      pv[(size_t)r * PC + j] = 0.125f * (j + 1) + (j == 0 ? hv[1] : 0.f);
     }
   std::vector<float> ref = h;
   for (int r = 0; r < R; r++) {
     float* x = ref.data() + (size_t)r * n;
     for (size_t j = 0; j < bi.size(); j++) x[bi[j]] += bv[j];
-    for (size_t j = 0; j < hi.size(); j++) x[hi[j]] -= hv[j];
+    // sms_prefix_upload provides the full penalty for tokens in the prefix,
+    // including their committed history. Each corrected logit is debited once.
+    const auto first = pi.begin() + (size_t)r * PC, last = first + pn[r];
+    for (size_t j = 0; j < hi.size(); j++)
+      if (std::find(first, last, hi[j]) == last) x[hi[j]] -= hv[j];
     for (int j = 0; j < pn[r]; j++) x[pi[(size_t)r * PC + j]] -= pv[(size_t)r * PC + j];
   }
   float *d_x, *d_bv, *d_hv, *d_pv;

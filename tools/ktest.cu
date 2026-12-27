@@ -190,7 +190,271 @@ static std::vector<float> dget(const float* p, size_t n) {
   return v;
 }
 
+// Production R15 producer versus the original norm + cast consumer contract.
+// Use a local RNG so this regression does not change the older test fixtures.
+static void test_mtp_tap_norm_dual() {
+  std::mt19937 gen(1515);
+  constexpr size_t guard = 16;
+  for (int P : {1, 2, 7, 16, 17, 31, 32, 33, 1024})
+    for (int groups : {1, 4})
+      for (int pattern = 0; pattern < 3; ++pattern) {
+        const int width = 10240 / groups;
+        const size_t n = (size_t)P * 10240;
+        std::vector<uint16_t> x(n);
+        std::vector<float> w(10240);
+        const uint16_t edge[] = {0, 0x8000, 1, 0x8001, 0x0080, 0x8080,
+                                0x3f80, 0x3f81, 0xbf80, 0xbf81, 0x4700, 0xc700};
+        for (size_t i = 0; i < n; ++i) {
+          const float v = std::uniform_real_distribution<float>(-3.f, 3.f)(gen);
+          uint32_t bits; memcpy(&bits, &v, sizeof bits);
+          x[i] = pattern == 0 ? (uint16_t)((bits + 0x7fff + ((bits >> 16) & 1)) >> 16)
+                 : pattern == 1 ? edge[i % (sizeof edge / sizeof *edge)]
+                                : (i & 1 ? 0x8000 : 0);
+        }
+        for (auto& v : w) v = std::uniform_real_distribution<float>(-1.f, 1.f)(gen);
+        auto* dx = dup(x); auto* dw = dup(w);
+        std::vector<uint32_t> fguard(n + 2 * guard, 0xa5a5a5a5);
+        std::vector<uint16_t> bguard(n + 2 * guard, 0xa5a5);
+        auto* df0 = dup(fguard); auto* df1 = dup(fguard);
+        auto* db0 = dup(bguard); auto* db1 = dup(bguard);
+        bool ok = true;
+        for (int repeat = 0; repeat < 2; ++repeat) {
+          for (auto* p : {df0, df1}) TCK(hipMemset(p + guard, 0xff, n * 4));
+          for (auto* p : {db0, db1}) TCK(hipMemset(p + guard, 0xff, n * 2));
+          r13tap::norm_bf16_to_f32<<<groups * P, 1024>>>(
+              dx, dw, (float*)(df0 + guard), width, 1e-6f, groups);
+          k_f32_to_bf16_v4<<<(unsigned)((n / 4 + 255) / 256), 256>>>(
+              (float*)(df0 + guard), db0 + guard, 2560, 4 * P, 2560);
+          r15tap::norm_bf16_dual_output<<<groups * P, 1024>>>(
+              dx, dw, (float*)(df1 + guard), db1 + guard, width, 1e-6f, groups);
+          TCK(hipGetLastError());
+          std::vector<uint32_t> f0(fguard.size()), f1(fguard.size());
+          std::vector<uint16_t> b0(bguard.size()), b1(bguard.size());
+          TCK(hipMemcpy(f0.data(), df0, f0.size() * 4, hipMemcpyDeviceToHost));
+          TCK(hipMemcpy(f1.data(), df1, f1.size() * 4, hipMemcpyDeviceToHost));
+          TCK(hipMemcpy(b0.data(), db0, b0.size() * 2, hipMemcpyDeviceToHost));
+          TCK(hipMemcpy(b1.data(), db1, b1.size() * 2, hipMemcpyDeviceToHost));
+          ok = ok && f0 == f1 && b0 == b1;
+          for (size_t i = 0; i < f0.size(); ++i) {
+            if (i < guard || i >= n + guard) {
+              ok = ok && f0[i] == 0xa5a5a5a5 && f1[i] == 0xa5a5a5a5 &&
+                         b0[i] == 0xa5a5 && b1[i] == 0xa5a5;
+            } else {
+              const uint32_t bits = f0[i];
+              const uint16_t expected = (uint16_t)((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
+              ok = ok && (bits & 0x7f800000) != 0x7f800000 &&
+                   (b0[i] & 0x7f80) != 0x7f80 && b0[i] == expected;
+            }
+          }
+        }
+        std::vector<uint16_t> xr(n);
+        std::vector<float> wr(w.size());
+        TCK(hipMemcpy(xr.data(), dx, n * 2, hipMemcpyDeviceToHost));
+        TCK(hipMemcpy(wr.data(), dw, w.size() * 4, hipMemcpyDeviceToHost));
+        ok = ok && xr == x && !memcmp(wr.data(), w.data(), w.size() * 4);
+        for (auto* p : {df0, df1}) TCK(hipFree(p));
+        for (auto* p : {db0, db1}) TCK(hipFree(p));
+        TCK(hipFree(dx)); TCK(hipFree(dw));
+        printf("mtp_norm_dual P=%d groups=%d pattern=%d %s\n",
+               P, groups, pattern, ok ? "PASS" : "FAIL");
+        fails += !ok;
+      }
+}
+
+// R16 scheduling-only candidates. Test complete FP16 high/low GU outputs and
+// complete FP32 down outputs, including ragged tiles and oversubscribed grids.
+static void test_v2_r16_schedules() {
+  std::mt19937 gen(1619);
+  constexpr int E=8, D=2560, MID=640, G=64;
+  auto read_raw=[](auto* p,size_t n) {
+    using T=std::remove_pointer_t<decltype(p)>;
+    std::vector<T> v(n);
+    TCK(hipMemcpy(v.data(),p,n*sizeof(T),hipMemcpyDeviceToHost));
+    return v;
+  };
+  for (int variant=0; variant<4; ++variant) {
+    const int edges[]={0,1,16,17,31,32,33,64};
+    std::vector<MoeTile> tiles;
+    int slots=0;
+    for (int e=0;e<E;++e) {
+      const int count=edges[e]+(variant>=2?64:0);
+      for (int off=0;off<count;off+=64) {
+        MoeTile t{};t.expert=e;t.first=slots+off;t.count=std::min(64,count-off);
+        tiles.push_back(t);
+      }
+      slots+=count;
+    }
+    std::vector<uint8_t> gu((size_t)E*2*MID*D/2),dn((size_t)E*D*MID/2);
+    std::vector<__half> gs((size_t)E*2*MID*(D/128)),ds((size_t)E*D*(MID/128));
+    std::vector<__half> x((size_t)slots*D*2),sv(2*MID),su(MID);
+    for(auto&v:gu)v=(uint8_t)gen();for(auto&v:dn)v=(uint8_t)gen();
+    for(auto&v:gs)v=__float2half(.001f+(gen()%100)*.0001f);
+    for(auto&v:ds)v=__float2half(.001f+(gen()%100)*.0001f);
+    for(size_t i=0;i<x.size();++i)x[i]=__float2half((int(gen()%2001)-1000)*.001f*(i%(D*2)<D?1.f:.0001f));
+    for(auto&v:sv)v=__float2half(.5f+(gen()%100)*.001f);
+    for(auto&v:su)v=__float2half(.5f+(gen()%100)*.001f);
+    std::vector<int> ids(slots);for(int i=0;i<slots;++i)ids[i]=slots-1-i;
+    std::vector<int> counts{(int)tiles.size()};
+    auto*wgu=dup(gu);auto*wdn=dup(dn);auto*sgu=dup(gs);auto*sdn=dup(ds);
+    auto*dx=dup(x);auto*dsv=dup(sv);auto*dsu=dup(su);auto*di=dup(ids);auto*dt=dup(tiles);auto*dc=dup(counts);
+    moelut::LutW wg{},wd{};wg.w=wgu;wg.sc=(const uint8_t*)sgu;wg.sstride=D/128*2;wg.e_rows=2*MID;
+    wd.w=wdn;wd.sc=(const uint8_t*)sdn;wd.sstride=MID/128*2;wd.e_rows=D;
+    const size_t hn=(size_t)slots*MID*2,yn=(size_t)slots*D;
+    std::vector<uint16_t> hp(hn+G*2,0x7e01);
+    std::vector<uint32_t> yp(yn+G*2,0x7fc00001);
+    auto*h0=dup(hp);auto*h1=dup(hp);auto*y0=dup(yp);auto*y1=dup(yp);
+    const int* map=variant%2?di:nullptr;
+    bool gu_ok=true,dn_ok=true;
+    for(int repeat=0;repeat<2;++repeat) {
+      TCK(hipMemset(h0+G,0xff,hn*2));TCK(hipMemset(h1+G,0xff,hn*2));
+      TCK(hipMemset(y0+G,0xff,yn*4));TCK(hipMemset(y1+G,0xff,yn*4));
+      const int nt=(int)tiles.size()+7;
+      r12guv3::k_v2_fused_gu_rotate_r12<false,true,true><<<dim3(MID/128,nt),512>>>(wg,dx,map,dt,dc,(__half*)(h0+G),dsv,dsu,MID,D);
+      r12guv3::k_v2_fused_gu_rotate_r12<false,true,true,true><<<dim3(MID/128,nt),512>>>(wg,dx,map,dt,dc,(__half*)(h1+G),dsv,dsu,MID,D);
+      k_moe_lut<moelut::kQ4R128,false,64,true,true,false,true,true><<<dim3(D/128,nt),256>>>(wd,h0+G,nullptr,dt,dc,(float*)(y0+G),nullptr,D,MID);
+      k_moe_lut<moelut::kQ4R128,false,64,true,true,false,true,true,4><<<dim3(D/128*4,(nt+3)/4),256>>>(wd,h0+G,nullptr,dt,dc,(float*)(y1+G),nullptr,D,MID);
+      TCK(hipGetLastError());TCK(hipDeviceSynchronize());
+      auto ha=read_raw(h0,hp.size()),hb=read_raw(h1,hp.size());
+      auto ya=read_raw(y0,yp.size()),yb=read_raw(y1,yp.size());
+      gu_ok=gu_ok&&ha==hb;dn_ok=dn_ok&&ya==yb;
+      for(size_t i=0;i<ha.size();++i)gu_ok=gu_ok&&(i<G||i>=hn+G?ha[i]==0x7e01:(ha[i]&0x7c00)!=0x7c00);
+      for(size_t i=0;i<ya.size();++i)dn_ok=dn_ok&&(i<G||i>=yn+G?ya[i]==0x7fc00001:(ya[i]&0x7f800000)!=0x7f800000);
+    }
+    auto same=[&](auto*p,const auto&v){auto r=read_raw(p,v.size());return !memcmp(r.data(),v.data(),v.size()*sizeof(v[0]));};
+    const bool readonly=same(wgu,gu)&&same(wdn,dn)&&same(sgu,gs)&&same(sdn,ds)&&same(dx,x)&&same(dsv,sv)&&same(dsu,su)&&same(di,ids)&&same(dt,tiles)&&same(dc,counts);
+    char name[64];snprintf(name,sizeof name,"r16_gu_double_%d",variant);check(name,gu_ok&&readonly?0:1,0);
+    snprintf(name,sizeof name,"r16_down_group4_%d",variant);check(name,dn_ok&&readonly?0:1,0);
+    TCK(hipFree(wgu));TCK(hipFree(wdn));TCK(hipFree(sgu));TCK(hipFree(sdn));TCK(hipFree(dx));TCK(hipFree(dsv));TCK(hipFree(dsu));
+    TCK(hipFree(di));TCK(hipFree(dt));TCK(hipFree(dc));TCK(hipFree(h0));TCK(hipFree(h1));TCK(hipFree(y0));TCK(hipFree(y1));
+  }
+}
+
+// Verbatim copy of k_gr_scatter_norm_inj_bf16 before the B2-1 y==nullptr
+// mode was added; the current kernel's y path must stay bit-identical to it.
+template <int T>
+__global__ void __launch_bounds__(256) k_gr_scatter_norm_inj_bf16_old(
+    const float* __restrict__ pfull, const float* __restrict__ pin,
+    uint16_t* __restrict__ R, const float* __restrict__ y,
+    const float* __restrict__ w, uint16_t* __restrict__ Rhat,
+    const uint16_t* __restrict__ winj, float* __restrict__ pout, int d, int P,
+    float eps) {
+  const int b = blockIdx.x & 3;
+  const int t0 = (blockIdx.x >> 2) * T;
+  const int lane = threadIdx.x;
+  __shared__ float sm[256];
+  __shared__ float red[8][4];
+  __shared__ float s_inj[T];
+  if (lane < T) {
+    const int t = t0 + lane;
+    float v = 0.f;
+    if (t < P) {
+      const float x = pin ? inj_psum(pin + (size_t)t * 16 + b) : pfull[(size_t)t * 4 + b];
+      v = 2.f / (1.f + expf(-x * 0.25f));
+    }
+    s_inj[lane] = v;
+  }
+  const float* wg = w + (size_t)b * d;
+  float wn[10], wr[4][10];
+#pragma unroll
+  for (int j = 0; j < 10; j++) {
+    const int c = lane + j * 256;
+    wn[j] = c < d ? 1.f + wg[c] : 0.f;
+#pragma unroll
+    for (int k = 0; k < 4; k++)
+      wr[k][j] = c < d ? bf2f(winj[(size_t)k * 4 * d + (size_t)b * d + c]) : 0.f;
+  }
+  __syncthreads();
+  for (int i = 0; i < T; i++) {
+    const int t = t0 + i;
+    if (t >= P) break;  // block-uniform
+    uint16_t* Rg = R + ((size_t)t * 4 + b) * d;
+    const float* yg = y + (size_t)t * d;
+    uint16_t* og = Rhat + ((size_t)t * 4 + b) * d;
+    const float inject = s_inj[i];
+    float values[10];
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < 10; j++) {
+      int c = lane + j * 256;
+      float rounded = 0.f;
+      if (c < d) {
+        uint16_t r16 = f2bf(bf2f(Rg[c]) + inject * yg[c]);
+        Rg[c] = r16;
+        rounded = bf2f(r16);
+        ss += rounded * rounded;
+      }
+      values[j] = rounded;
+    }
+    sm[lane] = ss;
+    __syncthreads();
+    for (int off = 128; off > 0; off >>= 1) {
+      if (lane < off) sm[lane] += sm[lane + off];
+      __syncthreads();
+    }
+    float inv = rsqrtf(sm[0] / d + eps);
+    float a[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int j = 0; j < 10; j++) {
+      int c = lane + j * 256;
+      if (c < d) {
+        const uint16_t o = f2bf(values[j] * inv * wn[j]);
+        og[c] = o;
+        const float of = bf2f(o);
+#pragma unroll
+        for (int k = 0; k < 4; k++) a[k] += of * wr[k][j];
+      }
+    }
+#pragma unroll
+    for (int k = 0; k < 4; k++)
+#pragma unroll
+      for (int o = 16; o; o >>= 1) a[k] += __shfl_xor(a[k], o, 32);
+    if ((lane & 31) == 0)
+#pragma unroll
+      for (int k = 0; k < 4; k++) red[lane >> 5][k] = a[k];
+    __syncthreads();
+    if (lane < 4) {
+      float s = red[0][lane];
+#pragma unroll
+      for (int wv = 1; wv < 8; wv++) s += red[wv][lane];
+      pout[((size_t)t * 4 + b) * 4 + lane] = s;
+    }
+  }
+}
+
 int main() {
+  {
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    struct Sample { float ms; bool gemm; bool profile; };
+    const Sample cases[]={{-1.f,false,false},{0.f,false,true},{-0.f,false,true},
+        {.0001f,true,true},{42.f,true,true},{inf,false,false},{-inf,false,false},{nan,false,false}};
+    bool ok=true;
+    for (const auto& c:cases)
+      ok = ok && iproj_policy::valid_duration(c.ms)==c.gemm &&
+                 iproj_policy::valid_duration(c.ms,true)==c.profile;
+    check("iproj_timing_policy",ok?0:1,0);
+  }
+  test_v2_r16_schedules();
+  {
+    struct Case { const char* text; bool valid; int value; };
+    const Case cases[] = {
+        {nullptr,true,INT_MIN}, {"",true,INT_MIN}, {"auto",true,INT_MIN},
+        {"-711",true,-711}, {"-712",true,-712}, {"0",true,0},
+        {"42",true,42}, {"2147483646",true,2147483646},
+        {"-2147483647",true,-2147483647}, {"2147483647",false,0},
+        {"-2147483648",false,0}, {"9999999999999999999999",false,0},
+        {"-",false,0}, {" 42",false,0}, {"42x",false,0},
+        {"1.5",false,0}, {"auto ",false,0}, {"-711\n",false,0}};
+    bool ok = true;
+    for (const auto& c : cases) {
+      int value = 123;
+      const bool valid = iproj_policy::parse(c.text, value);
+      ok = ok && valid == c.valid && (!valid || value == c.value);
+    }
+    printf("iproj_solution_policy       %s\n", ok ? "PASS" : "FAIL");
+    fails += !ok;
+  }
+  test_mtp_tap_norm_dual();
   // ---- 1. k_rmsnorm_zc_grouped batched wrap (grid = 4*P, ngroups = 4) ----
   {
     const int P = 3, G = 4, N = 2560;
@@ -961,6 +1225,27 @@ int main() {
       }
     }
     check("router_topk_b", mx, 1e-5);
+    // Compare single-wave launches against the previous decode kernel,
+    // including its reduction order when several experts tie.
+    std::fill(lg.begin() + N, lg.begin() + 2 * N, 0.f);
+    for (int i = 2 * N; i < P * N; i++) lg[i] = (float)(i % 7);
+    TCK(hipMemcpy(dlg, lg.data(), lg.size() * sizeof(float), hipMemcpyHostToDevice));
+    k_router_topk<<<P, 512>>>(dlg, dids, dws, N, K);
+    TCK(hipMemcpy(ids.data(), dids, P * 16 * sizeof(int), hipMemcpyDeviceToHost));
+    TCK(hipMemcpy(ws.data(), dws, P * 16 * sizeof(float), hipMemcpyDeviceToHost));
+    TCK(hipMemset(dids, 0xff, P * 16 * sizeof(int)));
+    TCK(hipMemset(dws, 0, P * 16 * sizeof(float)));
+    for (int t = 0; t < P; t++)
+      k_router_topk_w32<K><<<1, 32>>>(dlg + t * N, dids + t * 16, dws + t * 16, 1);
+    std::vector<int> wave_ids(P * 16);
+    std::vector<float> wave_ws(P * 16);
+    TCK(hipMemcpy(wave_ids.data(), dids, P * 16 * sizeof(int), hipMemcpyDeviceToHost));
+    TCK(hipMemcpy(wave_ws.data(), dws, P * 16 * sizeof(float), hipMemcpyDeviceToHost));
+    bool identical = true;
+    for (int t = 0; t < P; t++)
+      identical &= !memcmp(ids.data() + t * 16, wave_ids.data() + t * 16, K * sizeof(int)) &&
+                   !memcmp(ws.data() + t * 16, wave_ws.data() + t * 16, K * sizeof(float));
+    check("router_topk_single_wave_bits", identical ? 0 : 1, 0);
     TCK(hipFree(dlg));
     TCK(hipFree(dids));
     TCK(hipFree(dws));
@@ -1142,6 +1427,133 @@ int main() {
     TCK(hipFree(dey));
     TCK(hipFree(dacc));
     TCK(hipFree(dx));
+  }
+
+  // ---- 6b. B2-1 fused HC write-back (bitwise A/B, no tolerance) ----
+  {
+    const int P = 5, D = 2560, K = 10, S = P * K, B = 4;
+    std::vector<float> pairs(S * D), pw(S), ey(P * D), sg(P), w4(P * B), svh(D),
+        y(P * D), hw(B * D), pin(P * 16);
+    std::vector<int> pid(P * K);
+    std::vector<uint16_t> R0(P * B * D), winj(B * B * D);
+    for (auto& v : pairs) v = frand();
+    for (auto& v : pw) v = frand();
+    for (auto& v : ey) v = frand();
+    for (auto& v : sg) v = frand();
+    for (auto& v : w4) v = frand();
+    for (auto& v : svh) v = frand();
+    for (auto& v : y) v = frand();
+    for (auto& v : hw) v = frand();
+    for (auto& v : pin) v = frand();
+    for (int i = 0; i < P * K; i++) pid[i] = (i * 7 + 3) % S;
+    for (auto& u : R0) u = bf16_bits(frand());
+    for (auto& u : winj) u = bf16_bits(frand());
+    float* dpairs = dup(pairs), *dpw = dup(pw), *dey = dup(ey), *dsg = dup(sg),
+          *dw4 = dup(w4), *dsvh = dup(svh), *dy = dup(y), *dhw = dup(hw),
+          *dpin = dup(pin);
+    int* dpid = dup(pid);
+    uint16_t* dwinj = dup(winj);
+    float* dout = dalloc(P * D);
+    const float eps = 1e-6f;
+    auto getu16 = [&](const uint16_t* p, size_t n) {
+      std::vector<uint16_t> v(n);
+      TCK(hipMemcpy(v.data(), p, n * 2, hipMemcpyDeviceToHost));
+      return v;
+    };
+    auto bitdiff = [&](const char* name, const std::vector<uint16_t>& a,
+                       const std::vector<uint16_t>& b) {
+      size_t mm = 0;
+      for (size_t i = 0; i < a.size(); i++) mm += a[i] != b[i];
+      check(name, (double)mm, 0);
+    };
+    auto bitdifff = [&](const char* name, const std::vector<float>& a,
+                        const std::vector<float>& b) {
+      size_t mm = 0;
+      for (size_t i = 0; i < a.size(); i++) mm += memcmp(&a[i], &b[i], 4) != 0;
+      check(name, (double)mm, 0);
+    };
+    auto mkR = [&] { return dup(R0); };
+
+    // w4b: k_moe_reduce_pw_sg -> out + k_gr_write_b_hc_bf16 == *_hc
+    uint16_t* dR1 = mkR();
+    k_moe_reduce_pw_sg<10><<<dim3(D / 256, P), 256>>>(dpairs, dpid, dpw, dey, dsg,
+                                                      dout, P, D);
+    k_gr_write_b_hc_bf16<<<(P * D + 255) / 256, 256>>>(dw4, dR1, dout, D, B, P);
+    uint16_t* dR2 = mkR();
+    k_moe_reduce_pw_sg_hc<10><<<dim3(D / 256, P), 256>>>(dpairs, dpid, dpw, dey, dsg,
+                                                         dw4, dR2, P, D);
+    bitdiff("hcw_reduce_pw_sg", getu16(dR1, R0.size()), getu16(dR2, R0.size()));
+    TCK(hipFree(dR1));
+    TCK(hipFree(dR2));
+
+    // v2: k_v2_reduce_rot -> out + k_gr_write_b_hc_bf16 == *_hc
+    const unsigned waves = (unsigned)P * (D / 128);
+    uint16_t* dR3 = mkR();
+    k_v2_reduce_rot<10><<<(waves + 7) / 8, 256>>>(dpairs, dpid, dpw, dsvh, dey, dsg,
+                                                  dout, P, D);
+    k_gr_write_b_hc_bf16<<<(P * D + 255) / 256, 256>>>(dw4, dR3, dout, D, B, P);
+    uint16_t* dR4 = mkR();
+    k_v2_reduce_rot_hc<10><<<(waves + 7) / 8, 256>>>(dpairs, dpid, dpw, dsvh, dey,
+                                                   dsg, dw4, dR4, P, D);
+    bitdiff("hcw_v2_reduce_rot", getu16(dR3, R0.size()), getu16(dR4, R0.size()));
+    TCK(hipFree(dR3));
+    TCK(hipFree(dR4));
+
+    // Scatter kernel: y path unchanged vs the pre-edit copy, and the split
+    // flow (k_inj_psum -> pre-write -> scatter y=null) matches the old fused
+    // scatter bit for bit (R, Rhat, pout).
+    uint16_t *dRh1, *dRh2, *dRh3;
+    float *dpo1, *dpo2, *dpo3;
+    TCK(hipMalloc(&dRh1, R0.size() * 2));
+    TCK(hipMalloc(&dRh2, R0.size() * 2));
+    TCK(hipMalloc(&dRh3, R0.size() * 2));
+    TCK(hipMalloc(&dpo1, pin.size() * 4));
+    TCK(hipMalloc(&dpo2, pin.size() * 4));
+    TCK(hipMalloc(&dpo3, pin.size() * 4));
+    const unsigned sgrid = 4 * ((P + 3) / 4);
+    uint16_t* dR5 = mkR();
+    k_gr_scatter_norm_inj_bf16_old<4><<<sgrid, 256>>>(nullptr, dpin, dR5, dy, dhw,
+                                                      dRh1, dwinj, dpo1, D, P, eps);
+    uint16_t* dR6 = mkR();
+    k_gr_scatter_norm_inj_bf16<4><<<sgrid, 256>>>(nullptr, dpin, dR6, dy, dhw, dRh2,
+                                                  dwinj, dpo2, D, P, eps);
+    bitdiff("hcw_scat_ypath_R", getu16(dR5, R0.size()), getu16(dR6, R0.size()));
+    bitdiff("hcw_scat_ypath_Rhat", getu16(dRh1, R0.size()), getu16(dRh2, R0.size()));
+    bitdifff("hcw_scat_ypath_pout", dget(dpo1, pin.size()), dget(dpo2, pin.size()));
+    TCK(hipFree(dR5));
+    TCK(hipFree(dR6));
+    // split flow: dR7 pre-written with the psum inject gates, then norm-only
+    uint16_t* dR7 = mkR();
+    k_inj_psum<<<(P * 4 + 255) / 256, 256>>>(dpin, dw4, P);
+    k_gr_write_b_hc_bf16<<<(P * D + 255) / 256, 256>>>(dw4, dR7, dy, D, B, P);
+    k_gr_scatter_norm_inj_bf16<4, false, false><<<sgrid, 256>>>(nullptr, nullptr, dR7, nullptr,
+                                                         dhw, dRh3, dwinj, dpo3, D, P, eps);
+    uint16_t* dR8 = mkR();
+    k_gr_scatter_norm_inj_bf16_old<4><<<sgrid, 256>>>(nullptr, dpin, dR8, dy, dhw,
+                                                      dRh1, dwinj, dpo1, D, P, eps);
+    bitdiff("hcw_scat_split_R", getu16(dR8, R0.size()), getu16(dR7, R0.size()));
+    bitdiff("hcw_scat_split_Rhat", getu16(dRh1, R0.size()), getu16(dRh3, R0.size()));
+    bitdifff("hcw_scat_split_pout", dget(dpo1, pin.size()), dget(dpo3, pin.size()));
+    TCK(hipFree(dR7));
+    TCK(hipFree(dR8));
+    TCK(hipFree(dRh1));
+    TCK(hipFree(dRh2));
+    TCK(hipFree(dRh3));
+    TCK(hipFree(dpo1));
+    TCK(hipFree(dpo2));
+    TCK(hipFree(dpo3));
+    TCK(hipFree(dpairs));
+    TCK(hipFree(dpw));
+    TCK(hipFree(dey));
+    TCK(hipFree(dsg));
+    TCK(hipFree(dw4));
+    TCK(hipFree(dsvh));
+    TCK(hipFree(dy));
+    TCK(hipFree(dhw));
+    TCK(hipFree(dpin));
+    TCK(hipFree(dpid));
+    TCK(hipFree(dwinj));
+    TCK(hipFree(dout));
   }
 
   // ---- 7. k_f32_to_bf16 with row stride ----
@@ -1751,6 +2163,16 @@ int main() {
       printf("%-28s %s\n", "qsa_wmma_rm_paged_bits", ok7 ? "PASS" : "FAIL");
       fails += !ok5;
       fails += !ok7;
+      // Only launch order changes; include nonzero FIRST, reversed pages and
+      // partial tail blocks from the fixture above.
+      k_qsa_wmma<true, true, true><<<dim3((P - FIRST) * HKV), 256>>>(
+          dq, dkp, dvp, dvctp, dp5, P, DH, HKV, HQ, sel0, FIRST, 0, dptab);
+      TCK(hipGetLastError());
+      p5 = dget(dp5, (size_t)P * HQ * DH);
+      const bool interleave_ok =
+          memcmp(p5.data() + off, o5.data() + off, cnt * 4) == 0;
+      printf("%-28s %s\n", "qsa_head_interleave_bits", interleave_ok ? "PASS" : "FAIL");
+      fails += !interleave_ok;
       TCK(hipFree(dkp));
       TCK(hipFree(dvp));
       TCK(hipFree(dvctp));
@@ -1875,9 +2297,10 @@ int main() {
     int* dsel = dup(sel);
     float* dout5 = dalloc((size_t)P * HQ * DH);
     float* doutu = dalloc((size_t)P * HQ * DH);
-    uint16_t *dublk, *dumask;
+    uint32_t* dublk;
+    uint16_t* dumask;
     int* ducount;
-    TCK(hipMalloc(&dublk, (size_t)NG * QSA_UCAP * 2));
+    TCK(hipMalloc(&dublk, (size_t)NG * QSA_UCAP * sizeof(*dublk)));
     TCK(hipMalloc(&dumask, (size_t)NG * QSA_UCAP * 2));
     TCK(hipMalloc(&ducount, NG * 4));
     const int* sel0 = dsel + (size_t)FIRST * 512;
@@ -1891,10 +2314,10 @@ int main() {
     TCK(hipGetLastError());
     // host 侧精确校验 merge 输出（升序并集 + 掩码 + 自身块补登 + pad）
     {
-      std::vector<uint16_t> hblk((size_t)NG * QSA_UCAP),
-          hmsk((size_t)NG * QSA_UCAP);
+      std::vector<uint32_t> hblk((size_t)NG * QSA_UCAP);
+      std::vector<uint16_t> hmsk((size_t)NG * QSA_UCAP);
       std::vector<int> hcnt(NG);
-      TCK(hipMemcpy(hblk.data(), dublk, hblk.size() * 2, hipMemcpyDeviceToHost));
+      TCK(hipMemcpy(hblk.data(), dublk, hblk.size() * sizeof(*dublk), hipMemcpyDeviceToHost));
       TCK(hipMemcpy(hmsk.data(), dumask, hmsk.size() * 2, hipMemcpyDeviceToHost));
       TCK(hipMemcpy(hcnt.data(), ducount, NG * 4, hipMemcpyDeviceToHost));
       int merge_bad = 0;
@@ -1909,13 +2332,13 @@ int main() {
         std::vector<std::pair<int, uint32_t>> exp(u.begin(), u.end());
         if (u.find(own) == u.end() || !(u[own] & (0xFu << 12)))
           exp.push_back({own, 0});  // 补登（mask=0）
-        while (exp.size() & 3) exp.push_back({0xFFFF, 0});
+        while (exp.size() & 3) exp.push_back({own - 1, 0});
         if ((int)exp.size() > QSA_UCAP || hcnt[g] != (int)exp.size()) {
           merge_bad++;
           continue;
         }
         for (size_t i = 0; i < exp.size(); i++)
-          if (hblk[(size_t)g * QSA_UCAP + i] != (uint16_t)exp[i].first ||
+          if (hblk[(size_t)g * QSA_UCAP + i] != (uint32_t)exp[i].first ||
               hmsk[(size_t)g * QSA_UCAP + i] != (uint16_t)exp[i].second)
             merge_bad++;
       }
@@ -1974,6 +2397,57 @@ int main() {
            "qsa_wmma_u", mabsu, mrelu, mabsuv, tola, tolr,
            (mabsu <= tola && mrelu <= tolr) ? "PASS" : "FAIL");
     if (mabsu > tola || mrelu > tolr) fails++;
+    // Move the same short sequences so blocks 65535 and 65536 are real keys.
+    // Only absolute addresses change, so the output must be bit-identical.
+    constexpr int block_shift = 65535, token_shift = 4 * block_shift;
+    const size_t shift_values = (size_t)token_shift * HKV * DH;
+    uint16_t *high_k, *high_v;
+    TCK(hipMalloc(&high_k, (shift_values + kb.size()) * sizeof(*high_k)));
+    TCK(hipMalloc(&high_v, (shift_values + vct.size()) * sizeof(*high_v)));
+    TCK(hipMemset(high_k, 0, kb.size() * sizeof(*high_k)));
+    TCK(hipMemset(high_v, 0, vct.size() * sizeof(*high_v)));
+    TCK(hipMemcpy(high_k + shift_values, dkc, kb.size() * sizeof(*high_k), hipMemcpyDeviceToDevice));
+    TCK(hipMemcpy(high_v + shift_values, dvct, vct.size() * sizeof(*high_v), hipMemcpyDeviceToDevice));
+    const size_t first = (size_t)G0 * HQ * DH;
+    const size_t result_bytes = (ou.size() - first) * sizeof(float);
+    for (int& block : sel) if (block >= 0) block += block_shift;
+    TCK(hipMemcpy(dsel, sel.data(), sel.size() * sizeof(int), hipMemcpyHostToDevice));
+    k_qsa_union_merge<<<NG, 128>>>(dsel, G0 + token_shift, dublk, dumask, ducount, QSA_UCAP, token_shift);
+    TCK(hipMemset(doutu + first, 0xff, result_bytes));
+    k_qsa_wmma_u<<<dim3(NG, HKV), 256>>>(dq, high_k, high_v, doutu, DH, HKV, HQ,
+                                         dublk, dumask, ducount, QSA_UCAP, G0 + token_shift, token_shift);
+    TCK(hipGetLastError());
+    auto shifted = dget(doutu + first, ou.size() - first);
+    const bool shift_ok = !memcmp(shifted.data(), ou.data() + first, shifted.size() * sizeof(float));
+    printf("%-28s %s\n", "qsa_union_block_65535_65536", shift_ok ? "PASS" : "FAIL");
+    if (!shift_ok) fails++;
+    // Map the same logical rows into low physical pages in reverse order.
+    const int last_page = (token_shift + P - 1) / KV_PAGE;
+    std::vector<int> pages(last_page + 1, 0);
+    for (int local = 0; local < P;) {
+      const int abs = token_shift + local;
+      const int page = abs / KV_PAGE, in_page = abs % KV_PAGE;
+      pages[page] = last_page - page;
+      const int count = std::min(P - local, KV_PAGE - in_page);
+      const size_t dst = (size_t)(pages[page] * KV_PAGE + in_page) * HKV * DH;
+      const size_t src = (size_t)local * HKV * DH;
+      const size_t bytes = (size_t)count * HKV * DH * sizeof(*dkc);
+      TCK(hipMemcpy(high_k + dst, dkc + src, bytes, hipMemcpyDeviceToDevice));
+      TCK(hipMemcpy(high_v + dst, dvct + src, bytes, hipMemcpyDeviceToDevice));
+      local += count;
+    }
+    int* dpages = dup(pages);
+    TCK(hipMemset(doutu + first, 0xff, result_bytes));
+    k_qsa_wmma_u<true><<<dim3(NG, HKV), 256>>>(dq, high_k, high_v, doutu, DH, HKV, HQ,
+        dublk, dumask, ducount, QSA_UCAP, G0 + token_shift, token_shift, dpages);
+    TCK(hipGetLastError());
+    auto paged = dget(doutu + first, ou.size() - first);
+    const bool page_ok = !memcmp(paged.data(), ou.data() + first, paged.size() * sizeof(float));
+    printf("%-28s %s\n", "qsa_union_high_paged", page_ok ? "PASS" : "FAIL");
+    if (!page_ok) fails++;
+    TCK(hipFree(dpages));
+    TCK(hipFree(high_k));
+    TCK(hipFree(high_v));
     TCK(hipFree(dq));
     TCK(hipFree(dkc));
     TCK(hipFree(dvc));
@@ -2176,7 +2650,7 @@ int main() {
     int* dntiles;
     TCK(hipMalloc(&dtiles, tasks * sizeof(MoeTile)));
     TCK(hipMalloc(&dntiles, sizeof(int)));
-    k_moe_tiles<<<1, 512>>>(deoff, dtiles, dntiles, E);
+    k_moe_tiles<<<1, 512>>>(deoff, dtiles, dntiles, E, 64);
     int ntiles;
     TCK(hipMemcpy(&ntiles, dntiles, sizeof(int), hipMemcpyDeviceToHost));
     std::vector<MoeTile> tiles(ntiles);
@@ -2714,6 +3188,100 @@ int main() {
     TCK(hipFree(db));
     TCK(hipFree(dout));
     TCK(hipHostFree(hb));
+  }
+
+  // Q5_0 PLE: build the packed rows from known codes and compare both CPU
+  // decode and the kernel reading production-style mapped staging bitwise.
+  {
+    const size_t rows = 17 * 16, blocks = rows * 5, n = rows * 160;
+    const uint16_t scales[] = {0x3c00, 0xbc00, 0x3400, 0x0001, 0x8000};
+    const float values[] = {1.f, -1.f, .25f, 0x1p-24f, -0.f};
+    uint8_t *host = nullptr, *device = nullptr;
+    TCK(hipHostMalloc((void**)&host, blocks * 22, hipHostMallocDefault));
+    TCK(hipHostGetDevicePointer((void**)&device, host, 0));
+    std::vector<float> expected(n), cpu(n);
+    for (size_t b = 0; b < blocks; ++b) {
+      uint8_t* p = host + b * 22;
+      memcpy(p, &scales[b % 5], 2);
+      uint32_t high = 0;
+      for (unsigned j = 0; j < 16; ++j) {
+        const unsigned lo = (b + j * 3) % 32, hi = (b * 3 + j * 5) % 32;
+        high |= (lo >> 4) << j;
+        high |= (hi >> 4) << (j + 16);
+        p[6 + j] = (uint8_t)((lo & 15) | ((hi & 15) << 4));
+        expected[b * 32 + j] = ((int)lo - 16) * values[b % 5];
+        expected[b * 32 + j + 16] = ((int)hi - 16) * values[b % 5];
+      }
+      memcpy(p + 2, &high, 4);
+    }
+    for (size_t row = 0; row < rows; ++row)
+      gguf::dequant_row(gguf::Q5_0, host + row * 110, cpu.data() + row * 160, 160);
+    float* out = dalloc(n);
+    k_ple_q50_dequant<<<(unsigned)((blocks + 255) / 256), 256>>>(device, out, blocks);
+    auto gpu = dget(out, n);
+    const bool ok = !memcmp(cpu.data(), expected.data(), n * sizeof(float)) &&
+                    !memcmp(gpu.data(), expected.data(), n * sizeof(float));
+    check("ple_q50_mapped_bits", ok ? 0 : 1, 0);
+    TCK(hipFree(out));
+    TCK(hipHostFree(host));
+  }
+
+  // Q5_0 down projection: check GEMV against a scalar dot product and WMMA
+  // against both that reference and an equivalent packed Q5_1 matrix on GPU.
+  {
+    constexpr int M = 128, K = 64, P = 7, rb = K / 32 * 22;
+    std::vector<uint8_t> weights(M * rb);
+    std::vector<uint8_t> equivalent(M * (K / 32) * 24);
+    for (size_t b = 0; b < weights.size() / 22; ++b) {
+      uint8_t* p = weights.data() + b * 22;
+      const uint16_t scale = b % 2 ? 0xb800 : 0x3400;
+      memcpy(p, &scale, 2);
+      for (int j = 2; j < 22; ++j) p[j] = (uint8_t)(b * 71 + j * 29);
+      uint8_t* q51 = equivalent.data() + b * 24;
+      const uint16_t bias = b % 2 ? 0x4800 : 0xc400;  // -16 * scale
+      memcpy(q51, &scale, 2); memcpy(q51 + 2, &bias, 2);
+      memcpy(q51 + 4, p + 2, 20);
+    }
+    std::vector<float> x(P * K), ref(P * M);
+    std::vector<__half> xh(P * K);
+    for (int i = 0; i < P * K; ++i) {
+      x[i] = (float)((i * 3) % 7 - 3);
+      xh[i] = __float2half(x[i]);
+    }
+    for (int row = 0; row < M; ++row) {
+      float w[K];
+      gguf::dequant_row(gguf::Q5_0, weights.data() + row * rb, w, K);
+      for (int p = 0; p < P; ++p)
+        for (int j = 0; j < K; ++j) ref[p * M + row] += w[j] * x[p * K + j];
+    }
+    auto* dw = dup(weights); auto* dx = dup(x); auto* dxh = dup(xh);
+    auto* ids = dup(std::vector<int>(P, 0)); auto* mix = dup(std::vector<float>(P, 1.f));
+    auto* tiles = dup(std::vector<MoeTile>{{0, 0, P}});
+    auto* count = dup(std::vector<int>{1});
+    auto* out = dalloc(ref.size());
+    moegg::with_dn_type(moegg::kQ50, [&](auto type) {
+      constexpr int T = decltype(type)::value;
+      k_moe_gg_gemv_dn<T, 8, 1><<<(P * M + 31) / 32, 256>>>(dw, dx, ids, mix, out, M, K, 1, P);
+    });
+    bool gemv_ok = moegg::gemv_dn_ok(moegg::kQ50) && dget(out, ref.size()) == ref;
+    TCK(hipMemset(out, 0xff, ref.size() * sizeof(float)));
+    bool wmma_ok = gguf_moe::moe_ggx_down(moegg::kQ50, dw, dxh, tiles, count, 1, out, M, K, 0);
+    auto q50 = dget(out, ref.size());
+    auto* dq51 = dup(equivalent);
+    TCK(hipMemset(out, 0xff, ref.size() * sizeof(float)));
+    wmma_ok &= gguf_moe::moe_ggx_down(moegg::kQ51, dq51, dxh, tiles, count, 1, out, M, K, 0);
+    auto q51 = dget(out, ref.size());
+    double error = 0, peak = 1;
+    for (size_t i = 0; i < ref.size(); ++i) {
+      error = std::max(error, std::fabs((double)q50[i] - ref[i]));
+      peak = std::max(peak, std::fabs((double)ref[i]));
+    }
+    check("moe_q50_down_gemv", gemv_ok ? 0 : 1, 0);
+    check("moe_q50_down_wmma_vs_cpu", error / peak, K * std::numeric_limits<float>::epsilon());
+    check("moe_q50_down_wmma_vs_q51", wmma_ok && !memcmp(q50.data(), q51.data(), ref.size() * sizeof(float)) ? 0 : 1, 0);
+    TCK(hipFree(dq51));
+    for (void* p : {(void*)dw, (void*)dx, (void*)dxh, (void*)ids, (void*)mix,
+                    (void*)tiles, (void*)count, (void*)out}) TCK(hipFree(p));
   }
 
   // ---- 17. index select: radix-select vs sort-based, byte-identical ----

@@ -10,7 +10,7 @@ bash start_hgn.sh    # hgn weights (converted with tools/flashnext2hgn.py)
 bash start_gguf.sh   # or GGUF weights (Unsloth UD-Q4_K_XL, the same files llama.cpp uses)
 ```
 
-`build.sh` compiles the GPU engine and the native API in one pass, producing `build/gdec` and `build/gdec-api`.
+`build.sh` compiles the GPU engine and the native API in one pass, producing `build/qwenox-engine` and `build/qwenox-api`.
 Apart from which weights they read, the two launchers are identical: they load the engine first, then start the
 API once it is ready. Defaults: 256K context, MTP gamma 3. Press **Ctrl+C** to stop both the API and the engine
 started this time. Startup does not exit the terminal; keep the SSH session open, or run it in tmux. The old
@@ -22,12 +22,12 @@ Logs for each launch are saved under `logs/datetime-PID/engine.log` and `api.log
 ## Model Files
 
 Both launchers read weights from `models/` in the project root (`MODEL_DIR` in `service.conf`, default
-`./models`). `tokenizer/` is shared by both formats (only `tokenizer.json` is needed, taken from the original
-model's HF repo). Only the format you use needs to be present:
+`./models`). HGN needs `tokenizer.json` from the original model's HF repository.
+GGUF reads the vocabulary embedded in the first shard. Prepare the files for the format you use.
 
 ```text
 models/
-  tokenizer/tokenizer.json                              # needed by both
+  tokenizer/tokenizer.json                              # HGN vocabulary, optional GGUF fallback
   # --- bash start_hgn.sh ---
   qwen38-flash-next-w4b.hgn                             # main model
   qwen38-flash-next-w4b.overlay.hgn                     # overlay
@@ -62,7 +62,7 @@ you to the other launcher. If your filenames differ, edit the matching section o
   for accuracy and performance.
 
 For text-only serving either format can drop the vision tower (`VISION_FILE=""` / `GGUF_VISION_FILE=""`).
-`TOKENIZER_DIR` is shared.
+If the GGUF vocabulary cannot be loaded, the launcher tries `TOKENIZER_DIR` and then `data/tokenizer`.
 
 All relative paths are based on the project directory containing the scripts, regardless of where the terminal
 was opened. You can also override the configuration temporarily without editing the file (environment variables
@@ -114,6 +114,18 @@ The engine uses `tools/run_capped.sh`, with a default memory cap of 86 GiB and a
 100 GiB of free memory required before startup; it refuses to start while another engine or a startup task from the same project is running.
 If there is no progress in logs, engine I/O, or GPU GTT allocation for 60 seconds during loading, startup stops; the maximum
 startup time is 360 seconds. Exit only cleans up the processes started this time.
+
+## Sampling in the API log
+
+The API records the parameters sent to the engine after applying defaults and server overrides.
+
+```text
+REQ 42 start chatcmpl-abc prompt=128 max=1024 sampled temp=1 top_k=20 top_p=0.95 min_p=0 seed=18273645(random)
+```
+
+`pinned` marks a client-supplied seed and `random` an API-generated seed. Greedy requests show
+`greedy`. The optional fields `penalty=presence,frequency`, `bias=count` and `logprobs` correspond
+to the options present in the engine command.
 
 ## Build Environment
 

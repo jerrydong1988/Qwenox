@@ -1,0 +1,306 @@
+{
+  "status": "passed",
+  "implementation_commit": "a95d722",
+  "maximum_model_test_input_tokens": 32768,
+  "long_256k_test": false,
+  "context": 65536,
+  "prefill_chunk": 512,
+  "test_pool": 131072,
+  "baseline_sha256": "0cadf50c25d8dfc297f97b0718b594037f2145f8627dfbf6f7d1622c14c769d6",
+  "candidate_sha256": "6eadc035deb84a4ca288e2091516a8edecdc57aa2b664b596f106d17045c0098",
+  "rows": [
+    {
+      "label": "baseline-1",
+      "size": 8192,
+      "variant": "A",
+      "prefill_s": 39.0309,
+      "decode_s": 7.52637,
+      "elapsed_s": 46.55973390000872,
+      "start": 298227.109,
+      "end": 298273.671,
+      "tokens_sha256": "78720658ea412151a94676222a645c9a36591458a47ea5c4429856bcdf65dfab",
+      "output_tokens": 128,
+      "drafter": 1,
+      "cache_tokens": 0,
+      "retrieval": true,
+      "interleaved": false
+    },
+    {
+      "label": "baseline-1",
+      "size": 8192,
+      "variant": "B",
+      "prefill_s": 38.8793,
+      "decode_s": 7.533189999999999,
+      "elapsed_s": 46.41546679998282,
+      "start": 298273.687,
+      "end": 298320.109,
+      "tokens_sha256": "b1fde5bcfd066dad44f5a89689e41ac5afce7c269284ed0bee59e0b5735a5709",
+      "output_tokens": 128,
+      "drafter": 1,
+      "cache_tokens": 0,
+      "retrieval": true,
+      "interleaved": false
+    },
+    {
+      "label": "baseline-1",
+      "size": 32768,
+      "variant": "A",
+      "prefill_s": 193.209,
+      "decode_s": 13.2249,
+      "elapsed_s": 206.44237339997198,
+      "start": 298320.453,
+      "end": 298526.89,
+      "tokens_sha256": "90f79055a87e75f5ed85f410f34a195a20ca80ec2c3c370ab4984c77a459cfcc",
+      "output_tokens": 128,
+      "drafter": 1,
+      "cache_tokens": 0,
+      "retrieval": true,
+      "interleaved": false
+    },
+    {
+      "label": "baseline-1",
+      "size": 32768,
+      "variant": "B",
+      "prefill_s": 193.879,
+      "decode_s": 13.1718,
+      "elapsed_s": 207.05969949997962,
+      "start": 298526.906,
+      "end": 298733.968,
+      "tokens_sha256": "694eea5131ae1b00f96ad1145ad0897a9d419b47c3d91e139fbd1a8eb36ffbfa",
+      "output_tokens": 128,
+      "drafter": 1,
+      "cache_tokens": 0,
+      "retrieval": true,
+      "interleaved": false
+    },
+    {
+      "label": "candidate-single",
+      "size": 8192,
+      "variant": "A",
+      "prefill_s": 39.7815,
+      "decode_s": 7.66993,
+      "elapsed_s": 47.458683100005146,
+      "start": 298775.75,
+      "end": 298823.218,
+      "tokens_sha256": "78720658ea412151a94676222a645c9a36591458a47ea5c4429856bcdf65dfab",
+      "output_tokens": 128,
+      "drafter": 1,
+      "cache_tokens": 0,
+      "retrieval": true,
+      "interleaved": false
+    },
+    {
+      "label": "candidate-single",
+      "size": 32768,
+      "variant": "A",
+      "prefill_s": 200.928,
+      "decode_s": 13.603200000000001,
+      "elapsed_s": 214.54230790003203,
+      "start": 298823.546,
+      "end": 299038.078,
+      "tokens_sha256": "90f79055a87e75f5ed85f410f34a195a20ca80ec2c3c370ab4984c77a459cfcc",
+      "output_tokens": 128,
+      "drafter": 1,
+      "cache_tokens": 0,
+      "retrieval": true,
+      "interleaved": false
+    },
+    {
+      "label": "candidate-parallel",
+      "size": 8192,
+      "variant": "A",
+      "prefill_s": 74.137,
+      "decode_s": 20.5635,
+      "elapsed_s": 94.70495499996468,
+      "start": 299080.218,
+      "end": 299174.921,
+      "tokens_sha256": "78720658ea412151a94676222a645c9a36591458a47ea5c4429856bcdf65dfab",
+      "output_tokens": 128,
+      "drafter": 1,
+      "cache_tokens": 0,
+      "retrieval": true,
+      "interleaved": true
+    },
+    {
+      "label": "candidate-parallel",
+      "size": 8192,
+      "variant": "B",
+      "prefill_s": 76.9755,
+      "decode_s": 15.191600000000001,
+      "elapsed_s": 94.84893840004224,
+      "start": 299080.234,
+      "end": 299175.093,
+      "tokens_sha256": "b1fde5bcfd066dad44f5a89689e41ac5afce7c269284ed0bee59e0b5735a5709",
+      "output_tokens": 128,
+      "drafter": 1,
+      "cache_tokens": 0,
+      "retrieval": true,
+      "interleaved": true
+    },
+    {
+      "label": "candidate-parallel",
+      "size": 32768,
+      "variant": "A",
+      "prefill_s": 396.757,
+      "decode_s": 34.926,
+      "elapsed_s": 431.69554520002566,
+      "start": 299175.453,
+      "end": 299607.156,
+      "tokens_sha256": "90f79055a87e75f5ed85f410f34a195a20ca80ec2c3c370ab4984c77a459cfcc",
+      "output_tokens": 128,
+      "drafter": 1,
+      "cache_tokens": 0,
+      "retrieval": true,
+      "interleaved": true
+    },
+    {
+      "label": "candidate-parallel",
+      "size": 32768,
+      "variant": "B",
+      "prefill_s": 402.687,
+      "decode_s": 26.919900000000002,
+      "elapsed_s": 431.9447200000286,
+      "start": 299175.468,
+      "end": 299607.421,
+      "tokens_sha256": "694eea5131ae1b00f96ad1145ad0897a9d419b47c3d91e139fbd1a8eb36ffbfa",
+      "output_tokens": 128,
+      "drafter": 1,
+      "cache_tokens": 0,
+      "retrieval": true,
+      "interleaved": true
+    },
+    {
+      "label": "dflash-parallel",
+      "size": 8192,
+      "variant": "A",
+      "prefill_s": 81.73310000000001,
+      "decode_s": 16.0839,
+      "elapsed_s": 97.82471479999367,
+      "start": 299650.906,
+      "end": 299748.734,
+      "tokens_sha256": "78720658ea412151a94676222a645c9a36591458a47ea5c4429856bcdf65dfab",
+      "output_tokens": 128,
+      "drafter": 2,
+      "cache_tokens": 0,
+      "retrieval": true,
+      "interleaved": true
+    },
+    {
+      "label": "dflash-parallel",
+      "size": 8192,
+      "variant": "B",
+      "prefill_s": 79.00489999999999,
+      "decode_s": 18.812900000000003,
+      "elapsed_s": 97.82452879997436,
+      "start": 299650.906,
+      "end": 299748.734,
+      "tokens_sha256": "b1fde5bcfd066dad44f5a89689e41ac5afce7c269284ed0bee59e0b5735a5709",
+      "output_tokens": 128,
+      "drafter": 2,
+      "cache_tokens": 0,
+      "retrieval": true,
+      "interleaved": true
+    },
+    {
+      "label": "dflash-parallel",
+      "size": 32768,
+      "variant": "A",
+      "prefill_s": 414.509,
+      "decode_s": 28.3835,
+      "elapsed_s": 445.32171420002123,
+      "start": 299749.093,
+      "end": 300194.406,
+      "tokens_sha256": "90f79055a87e75f5ed85f410f34a195a20ca80ec2c3c370ab4984c77a459cfcc",
+      "output_tokens": 128,
+      "drafter": 2,
+      "cache_tokens": 0,
+      "retrieval": true,
+      "interleaved": true
+    },
+    {
+      "label": "dflash-parallel",
+      "size": 32768,
+      "variant": "B",
+      "prefill_s": 408.406,
+      "decode_s": 36.681599999999996,
+      "elapsed_s": 445.1027857000008,
+      "start": 299749.078,
+      "end": 300194.187,
+      "tokens_sha256": "694eea5131ae1b00f96ad1145ad0897a9d419b47c3d91e139fbd1a8eb36ffbfa",
+      "output_tokens": 128,
+      "drafter": 2,
+      "cache_tokens": 0,
+      "retrieval": true,
+      "interleaved": true
+    }
+  ],
+  "fanout": {
+    "status": "passed",
+    "engine_sha256": "6eadc035deb84a4ca288e2091516a8edecdc57aa2b664b596f106d17045c0098",
+    "slots": 8,
+    "peak_active": 8,
+    "fresh_sequential_parallel_tokens_and_logprobs_equal": true,
+    "cross_path_tokens_equal": true,
+    "cross_path_logprob_bitwise_equal": false,
+    "cross_path_max_logprob_delta": 4.999999999999449e-05,
+    "same_path_baseline_tokens_and_logprobs_equal": true,
+    "raw_candidate_record": "fanout-eight-diagnostic.json",
+    "baseline_control_record": "cache-control.json",
+    "explanation": "Cached scalar/decode continuation and full compensated prefill differ already in the deployed baseline; new and old match exactly when compared along the same path."
+  },
+  "post_checks": {
+    "paged_cli": true,
+    "invalid_environment_checks": [
+      {
+        "environment": {
+          "GDEC_PARALLEL": "0"
+        },
+        "pass": true
+      },
+      {
+        "environment": {
+          "GDEC_PARALLEL": "9"
+        },
+        "pass": true
+      },
+      {
+        "environment": {
+          "GDEC_PARALLEL": "2",
+          "GDEC_KV_PAGED": "0"
+        },
+        "pass": true
+      },
+      {
+        "environment": {
+          "GDEC_KV_POOL_TOKENS": "524289"
+        },
+        "pass": true
+      },
+      {
+        "environment": {
+          "GDEC_KV_PAGED": "2"
+        },
+        "pass": true
+      }
+    ],
+    "status": "passed"
+  },
+  "unit_checks": {
+    "paged_attention_cases": 15,
+    "paged_attention_bitwise_equal": true,
+    "scheduler_reuse_cycles": 1000,
+    "scheduler_queued_cancel": true,
+    "launcher_native_assertions": 76,
+    "launcher_capacity_js": true,
+    "embedded_draft_controls_js": true,
+    "maximum_long_test_input": 32768,
+    "long_256k_test": false
+  },
+  "raw_evidence": "C:\\Users\\Jerry\\Projects\\qwenox-paged-20261116\\build\\experiment",
+  "notes": [
+    "No GPU compile or other model overlapped measured runs.",
+    "Two different retrieval inputs, 128 output tokens per request. No large-sample performance guarantee.",
+    "Concurrent prefill/decode wall times include sharing the GPU; pair elapsed time is the throughput comparison.",
+    "Default deployment is 256K per request, 2 slots, a shared 256K pool; this is not a 256K request validation."
+  ]
+}

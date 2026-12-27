@@ -1,6 +1,23 @@
+// Shared page addressing precedes both standalone index kernels and the
+// engine page pool in 10_ple_io.inc. Address math is unchanged.
+constexpr int KV_PAGE_SHIFT = 8;
+constexpr int KV_PAGE = 1 << KV_PAGE_SHIFT;          // 256 tokens
+constexpr int KV_PAGE_BLOCKS = KV_PAGE / 4;          // 64 indexer blocks
+constexpr int KV_PAGE_BLOCK_SHIFT = KV_PAGE_SHIFT - 2;
+__device__ __forceinline__ int kv_row(const int* __restrict__ ptab, int t) {
+  return ptab ? (ptab[t >> KV_PAGE_SHIFT] << KV_PAGE_SHIFT) | (t & (KV_PAGE - 1))
+              : t;
+}
+__device__ __forceinline__ int ik_blk(const int* __restrict__ ptab, int b) {
+  return ptab ? (ptab[b >> KV_PAGE_BLOCK_SHIFT] << KV_PAGE_BLOCK_SHIFT) |
+                    (b & (KV_PAGE_BLOCKS - 1))
+              : b;
+}
+
 // ---------------- Lightning indexer: fused score + top-512 select kernels ----
 // Self-contained (HIP only, no engine globals) so tools/index_fast_test.cu can
 // include it next to the production kernels it is checked against.
+#include <hip/hip_fp16.h>
 //
 // Old (reference) kernels, moved verbatim from 10_ple_io.inc:
 //   k_index_select_rs      n <= 8192, LDS row cache, 4 MSD radix passes
@@ -9,6 +26,58 @@
 // Fast bit-exact replacements (2026-09-28, 128K prefill work):
 //   k_index_scores_t64     64q x 128k tile, 4q x 4h x 8k per thread
 //   k_index_select_2p      2 global passes (8192-bin histogram + LDS candidates)
+// C1 (2026-10-03): k_index_scores_bf16 (bf16 WMMA) + ST-templated selectors
+// reading bf16 score rows (NOT bit-identical to fp32; overlap/KLD gated).
+
+// score-load helpers: fp32 identity / bf16 -> fp32 (exact, bits << 16) /
+// f16 -> fp32 (exact __half2float; f16 subset of f32). Non-negative f16 bit
+// patterns are already monotone as raw uint16 (scores are ReLU-clamped), but
+// converting to exact f32 keeps the histogram/radix code identical to fp32.
+__device__ __forceinline__ float isel_ldf(float f) { return f; }
+__device__ __forceinline__ float isel_ldf(uint16_t u) {
+  return __uint_as_float((unsigned)u << 16);
+}
+__device__ __forceinline__ float isel_ldf(__half h) { return __half2float(h); }
+__device__ __forceinline__ unsigned isel_bits(float f) {
+  return __float_as_uint(f);
+}
+__device__ __forceinline__ unsigned isel_bits(uint16_t u) {
+  return (unsigned)u << 16;
+}
+__device__ __forceinline__ unsigned isel_bits(__half h) {
+  return __float_as_uint(__half2float(h));
+}
+
+// select f16 向量化（§10-5 小项）：uint4 一次 8 个 f16 + 对齐 peel，替代
+// ST=__half 行的 2B 散读。仅对 __half 启用（uint16_t 是 bf16，位义不同）。
+// 纯读法改动：每元素仍走 __half2float 精确转换，只用于顺序无关的消费点
+// （直方图计数 / atomic 位置发射），输出逐 bit 不变。
+template <class T> struct isel_is_h16 { enum { value = false }; };
+template <> struct isel_is_h16<__half> { enum { value = true }; };
+struct IselH16Row {
+  const __half* rp;
+  int lead, nv, n;
+  __device__ __forceinline__ void init(const __half* r, int n_) {
+    rp = r;
+    n = n_;
+    lead = min((int)(((16 - ((uintptr_t)rp & 15)) & 15) >> 1), n);
+    nv = (n - lead) >> 3;
+  }
+  __device__ __forceinline__ const uint4* vec() const {
+    return reinterpret_cast<const uint4*>(rp + lead);
+  }
+  __device__ __forceinline__ int tail0() const { return lead + (nv << 3); }
+};
+__device__ __forceinline__ void isel_h16x8_bits(uint4 u, unsigned bits[8]) {
+  const unsigned w[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+  for (int k = 0; k < 4; ++k) {
+    bits[2 * k] = __float_as_uint(
+        __half2float(__ushort_as_half((unsigned short)(w[k] & 0xffffu))));
+    bits[2 * k + 1] = __float_as_uint(
+        __half2float(__ushort_as_half((unsigned short)(w[k] >> 16))));
+  }
+}
 
 // Exact top-512 selection, bit-identical output to k_index_select (same
 // combined-score formula and the same total order: score desc, then smaller
@@ -19,8 +88,8 @@
 // Emission scans b ascending, so ids come out in the same ascending order the
 // old kernel's final IdSort produced. Requires n <= 8192 (LDS combined-score
 // cache); larger n keeps the old kernel. n <= 512 fills directly (same as old).
-template <bool Combined = false>
-__global__ void k_index_select_rs(const float* __restrict__ scores, int stride,
+template <bool Combined = false, class ST = float>
+__global__ void k_index_select_rs(const ST* __restrict__ scores, int stride,
                                   int* __restrict__ selected, int first,
                                   const int* __restrict__ pos = nullptr) {
   __shared__ float sbuf[8192];
@@ -38,11 +107,37 @@ __global__ void k_index_select_rs(const float* __restrict__ scores, int stride,
   // combine (ReLU per head, ordered sum, scale) into LDS + top-byte histogram
   hist[tid] = 0;
   __syncthreads();
-  const float* qb = scores + (size_t)q * 4 * stride;
+  const ST* qb = scores + (size_t)q * 4 * stride;
+  if constexpr (Combined && isel_is_h16<ST>::value) {
+    // f16 向量化读（顺序无关：sbuf 按位写 + 直方图计数）
+    IselH16Row R;
+    R.init(reinterpret_cast<const __half*>(scores + (size_t)q * stride), n);
+    for (int b = tid; b < R.lead; b += 256) {
+      float s = isel_ldf(R.rp[b]);
+      sbuf[b] = s;
+      atomicAdd(&hist[__float_as_uint(s) >> 24], 1u);
+    }
+    const uint4* rv = R.vec();
+    for (int c = tid; c < R.nv; c += 256) {
+      unsigned bits[8];
+      isel_h16x8_bits(rv[c], bits);
+      const int b0 = R.lead + (c << 3);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        sbuf[b0 + j] = __uint_as_float(bits[j]);
+        atomicAdd(&hist[bits[j] >> 24], 1u);
+      }
+    }
+    for (int b = R.tail0() + tid; b < n; b += 256) {
+      float s = isel_ldf(R.rp[b]);
+      sbuf[b] = s;
+      atomicAdd(&hist[__float_as_uint(s) >> 24], 1u);
+    }
+  } else
   for (int b = tid; b < n; b += 256) {
     float s = 0.f;
     if constexpr (Combined) {
-      s = scores[(size_t)q * stride + b];
+      s = isel_ldf(scores[(size_t)q * stride + b]);
     } else {
 #pragma unroll
       for (int h = 0; h < 4; h++) s += fmaxf(0.f, qb[(size_t)h * stride + b]);
@@ -327,9 +422,11 @@ k_index_scores_tiled(const float* __restrict__ q,
 // out[t * nb + b] written only for t < count, b < nb, b < (first + t + 1) / 4.
 // Tile key j (0..127) -> key S + 64 * (j >> 5) + (j & 31), S = 256m + 32p.
 // grid = (2 * ceil(nb / 256), ceil(count / 64)), block = 256.
+template <bool Paged = false>
 __global__ void __launch_bounds__(256)
 k_index_scores_t64(const float* __restrict__ q, const float* __restrict__ keys,
-                   float* __restrict__ out, int nb, int count, int first) {
+                   float* __restrict__ out, int nb, int count, int first,
+                   const int* __restrict__ ptab = nullptr) {
   const int par = (int)blockIdx.x & 1;
   const int S = ((int)blockIdx.x >> 1) * 256 + par * 32;
   const int q0 = (int)blockIdx.y * 64;
@@ -344,7 +441,13 @@ k_index_scores_t64(const float* __restrict__ q, const float* __restrict__ keys,
 #pragma unroll
   for (int i = 0; i < 2; i++) {
     const int j = (tid + 256 * i) >> 2, key = S + 64 * (j >> 5) + (j & 31);
-    kp[i] = key < nb ? keys + (size_t)key * 128 + (tid & 3) * 4 : nullptr;
+    if (key < nb) {
+      int source = key;
+      if constexpr (Paged) source = ik_blk(ptab, key);
+      kp[i] = keys + (size_t)source * 128 + (tid & 3) * 4;
+    } else {
+      kp[i] = nullptr;
+    }
   }
   float4 pq[4], pk[2];
   auto load = [&](int d0) {
@@ -427,6 +530,142 @@ k_index_scores_t64(const float* __restrict__ q, const float* __restrict__ keys,
 
 static inline dim3 index_t64_grid(int nb, int count) {
   return dim3(2 * ((nb + 255) / 256), (count + 63) / 64);
+}
+
+// ---------------------------------------------------------------------------
+// C1: bf16 WMMA score kernel + bf16 score storage. NOT bit-identical to the
+// fp32 path (bf16 q/k rounding, wmma f32 accumulation order, bf16 score out);
+// gated by selection overlap vs fp32 (tools/index_fast_test.cu, target
+// >= 99.5%) + long-context KLD + needle retrieval.
+using isel_shortx16 = __attribute__((ext_vector_type(16))) short;
+using isel_floatx8 = __attribute__((ext_vector_type(8))) float;
+__device__ __forceinline__ isel_shortx16 isel_ld16(const uint16_t* p) {
+  short tmp[16];
+  *(uint4*)&tmp[0] = *(const uint4*)p;
+  *(uint4*)&tmp[8] = *(const uint4*)(p + 8);
+  isel_shortx16 v;
+  memcpy(&v, tmp, 32);
+  return v;
+}
+__device__ __forceinline__ float isel_bf2f(uint16_t u) {
+  return __uint_as_float((unsigned)u << 16);
+}
+__device__ __forceinline__ uint16_t isel_f2bf(float f) {  // round-to-nearest-even
+  const unsigned u = __float_as_uint(f);
+  return (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1)) >> 16);
+}
+__device__ __forceinline__ uint16_t isel_f2h(float f) {  // RNE f16 bit pattern
+  return __half_as_ushort(__float2half_rn(f));
+}
+
+// k_index_scores_wmma16<BF16>: score[t][b] (bf16/f16) = (sum_h max(0,
+// q[t*4+h] . k[b])) * 1/sqrt(128), same output/skip rules as
+// k_index_scores_t64: written only for t < count, b < nb,
+// b < (first + t + 1) / 4; grid = (ceil(nb/128), ceil(count/16)),
+// block = 256.
+// CTA: 16 tokens (64 head-rows) x 128 keys, K=128 staged whole (no double
+// buffer). Warp grid 2x4, each warp 32x32 (2x2 frags of wmma 16x16x16).
+// The 8 frag rows a lane holds are exactly 2 tokens x 4 heads (row =
+// token*4+head, rh a multiple of 8), so the ReLU+head-sum is intra-lane.
+// wmma accumulates in f32; only the q/k inputs and the final score are
+// rounded (bf16: RNE via isel_f2bf; f16: __float2half_rn). Inputs are
+// RMS-normed indexer vectors (~unit scale), scores <= ~hundreds << 65504,
+// so f16 range is ample; f16's 11-bit mantissa is 8x finer than bf16's.
+template <bool BF16>
+__global__ void __launch_bounds__(256)
+k_index_scores_wmma16(const uint16_t* __restrict__ q,
+                      const uint16_t* __restrict__ keys,
+                      uint16_t* __restrict__ out, int nb, int count, int first) {
+  constexpr int LSA = 128 + 8;        // LDS row stride (elems)
+  constexpr int BREG = 8 * LSA + 8;   // keys 8-row region stride
+  const int q0 = (int)blockIdx.y * 16, n0 = (int)blockIdx.x * 128;
+  if (q0 >= count || n0 >= min(nb, (first + min(q0 + 16, count)) / 4)) return;
+  __shared__ __align__(16) uint16_t As[64 * LSA];
+  __shared__ __align__(16) uint16_t Bs[(128 / 8) * BREG];
+  const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+  // stage q: 64 rows x 16 uint4 (4 per thread); keys: 128 x 16 (8 per thread)
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const int idx = tid + j * 256, row = idx >> 4, c8 = (idx & 15) * 8;
+    uint4 v = make_uint4(0, 0, 0, 0);
+    if (q0 + (row >> 2) < count)
+      v = *(const uint4*)(q + (size_t)(q0 * 4 + row) * 128 + c8);
+    *(uint4*)&As[row * LSA + c8] = v;
+  }
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    const int idx = tid + j * 256, row = idx >> 4, c8 = (idx & 15) * 8;
+    uint4 v = make_uint4(0, 0, 0, 0);
+    if (n0 + row < nb)
+      v = *(const uint4*)(keys + (size_t)(n0 + row) * 128 + c8);
+    *(uint4*)&Bs[(row >> 3) * BREG + (row & 7) * LSA + c8] = v;
+  }
+  __syncthreads();
+  // warp tile: 2x2 frags (32 rows x 32 keys)
+  const int wm0 = (w >> 2) * 32, wp0 = (w & 3) * 32;
+  // wmma A lane mapping identical to k_gemm_wmma (lane 2r -> row r, lanes
+  // 17+2(r-8) -> row 8+r, complementary dummy rows on ignored lanes)
+  const int base_ = lane >> 1;
+  const int qrowA = (lane & 1) ? ((lane & 16) ? base_ : ((base_ + 4) & 7))
+                               : ((lane & 16) ? 8 + ((base_ + 4) & 7) : base_);
+  uint32_t aoff[2], boff[2];
+#pragma unroll
+  for (int i = 0; i < 2; i++) aoff[i] = ((wm0 + i * 16 + qrowA) * LSA) * 2;
+#pragma unroll
+  for (int j = 0; j < 2; j++) {
+    const int pl = wp0 + j * 16 + (lane & 15);
+    boff[j] = ((pl >> 3) * BREG + (pl & 7) * LSA) * 2;
+  }
+  isel_floatx8 acc[2][2];
+#pragma unroll
+  for (int i = 0; i < 2; i++)
+#pragma unroll
+    for (int j = 0; j < 2; j++)
+#pragma unroll
+      for (int e = 0; e < 8; e++) acc[i][j][e] = 0.f;
+#pragma unroll
+  for (int kh = 0; kh < 8; kh++) {
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+      const isel_shortx16 af =
+          isel_ld16((const uint16_t*)((const char*)&As[0] + aoff[i] + kh * 32));
+#pragma unroll
+      for (int j = 0; j < 2; j++) {
+        const isel_shortx16 bfj =
+            isel_ld16((const uint16_t*)((const char*)&Bs[0] + boff[j] + kh * 32));
+        if constexpr (BF16)
+          acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(af, bfj, acc[i][j]);
+        else
+          acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(af, bfj, acc[i][j]);
+      }
+    }
+  }
+  // epilogue: lane covers rows rh..rh+7 (= 2 tokens x 4 heads), col cl
+  const int rh = (lane >> 4) * 8, cl = lane & 15;
+#pragma unroll
+  for (int i = 0; i < 2; i++) {
+    const int r0 = wm0 + i * 16 + rh;  // CTA-local head-row base (mult of 8)
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+      const int b = n0 + wp0 + j * 16 + cl;
+      float s0 = 0.f, s1 = 0.f;
+#pragma unroll
+      for (int e = 0; e < 4; e++) {
+        s0 += fmaxf(0.f, acc[i][j][e]);
+        s1 += fmaxf(0.f, acc[i][j][4 + e]);
+      }
+      const int t0 = q0 + (r0 >> 2), t1 = t0 + 1;
+      const float sc0 = s0 * 0.08838834764831845f;
+      const float sc1 = s1 * 0.08838834764831845f;
+      if (t0 < count && b < min(nb, (first + t0 + 1) / 4))
+        out[(size_t)t0 * nb + b] = BF16 ? isel_f2bf(sc0) : isel_f2h(sc0);
+      if (t1 < count && b < min(nb, (first + t1 + 1) / 4))
+        out[(size_t)t1 * nb + b] = BF16 ? isel_f2bf(sc1) : isel_f2h(sc1);
+    }
+  }
+}
+static inline dim3 index_wmma16_grid(int nb, int count) {
+  return dim3((nb + 127) / 128, (count + 15) / 16);
 }
 
 // ---------------------------------------------------------------------------
@@ -518,8 +757,9 @@ __device__ __forceinline__ unsigned isel_kth(int cnt, int K, Get get, unsigned* 
   return prefix;
 }
 
+template <class ST = float>
 __global__ void __launch_bounds__(256)
-k_index_select_2p(const float* __restrict__ scores, int stride,
+k_index_select_2p(const ST* __restrict__ scores, int stride,
                   int* __restrict__ selected, int first, int cap = ISEL_CAP) {
   __shared__ unsigned big[ISEL_BINS];  // pass 1 histogram; then cand bits | cand ids
   __shared__ int sel[512];
@@ -536,19 +776,42 @@ k_index_select_2p(const float* __restrict__ scores, int stride,
     return;
   }
   cap = min(cap, ISEL_CAP);
-  const float* row = scores + (size_t)q * stride;
+  const ST* row = scores + (size_t)q * stride;
   for (int i = tid; i < ISEL_BINS; i += 256) big[i] = 0;
   if (tid == 0) s_nsel = s_ncand = s_eq = 0;
   __syncthreads();
   // ---- pass 1: top-13-bit histogram (bit 31 is 0 -> 8192 bins)
+  if constexpr (isel_is_h16<ST>::value) {
+    // f16 向量化读（顺序无关的直方图计数）
+    IselH16Row R;
+    R.init(reinterpret_cast<const __half*>(row), n);
+    for (int b = tid; b < R.lead; b += 256)
+      atomicAdd(&big[isel_bin(isel_bits(R.rp[b]))], 1u);
+    const uint4* rv = R.vec();
+    for (int c0 = tid; c0 < R.nv; c0 += 256 * 2) {
+      unsigned bits[16];
+#pragma unroll
+      for (int k = 0; k < 2; ++k)
+        if (c0 + 256 * k < R.nv) isel_h16x8_bits(rv[c0 + 256 * k], bits + 8 * k);
+#pragma unroll
+      for (int k = 0; k < 2; ++k)
+        if (c0 + 256 * k < R.nv)
+#pragma unroll
+          for (int j = 0; j < 8; ++j)
+            atomicAdd(&big[isel_bin(bits[8 * k + j])], 1u);
+    }
+    for (int b = R.tail0() + tid; b < n; b += 256)
+      atomicAdd(&big[isel_bin(isel_bits(R.rp[b]))], 1u);
+  } else {
   // 8 loads in flight per thread before the LDS atomics (latency bound)
   for (int b0 = tid; b0 < n; b0 += 256 * 8) {
     unsigned v[8];
 #pragma unroll
-    for (int k = 0; k < 8; k++) v[k] = b0 + 256 * k < n ? __float_as_uint(row[b0 + 256 * k]) : 0u;
+    for (int k = 0; k < 8; k++) v[k] = b0 + 256 * k < n ? isel_bits(row[b0 + 256 * k]) : 0u;
 #pragma unroll
     for (int k = 0; k < 8; k++)
       if (b0 + 256 * k < n) atomicAdd(&big[isel_bin(v[k])], 1u);
+  }
   }
   __syncthreads();
   isel_find_desc<ISEL_BINS / 256>(big, 512, sh, wsum);
@@ -569,7 +832,7 @@ k_index_select_2p(const float* __restrict__ scores, int stride,
       h256[tid] = 0;
       __syncthreads();
       for (int b = tid; b < n; b += 256) {
-        const unsigned bits = __float_as_uint(row[b]);
+        const unsigned bits = isel_bits(row[b]);
         if ((p == 0 ? isel_bin(bits) : bits >> (shift + wdt)) == prefix)
           atomicAdd(&h256[(bits >> shift) & ((1u << wdt) - 1u)], 1u);
       }
@@ -587,7 +850,7 @@ k_index_select_2p(const float* __restrict__ scores, int stride,
 #pragma unroll 1
     for (int c0 = 0; c0 < n; c0 += 256) {
       const int b = c0 + tid;
-      unsigned bits = b < n ? __float_as_uint(row[b]) : 0u;
+      unsigned bits = b < n ? isel_bits(row[b]) : 0u;
       bool gt = b < n && bits > sstar;
       bool eq = b < n && bits == sstar;
       unsigned long long bal_eq = __ballot_sync(~0ull, eq);
@@ -619,10 +882,35 @@ k_index_select_2p(const float* __restrict__ scores, int stride,
   // ---- pass 2: definite ids (bin > T) + candidates (bin == T)
   unsigned* cbits = big;
   int* cid = reinterpret_cast<int*>(big + ISEL_CAP);
+  if constexpr (isel_is_h16<ST>::value) {
+    // f16 向量化读（atomic 位置发射，顺序无关；最终 bitonic sort 定序）
+    IselH16Row R;
+    R.init(reinterpret_cast<const __half*>(row), n);
+    auto emit = [&](int b, unsigned v) {
+      const unsigned bin = isel_bin(v);
+      if (bin > T) {
+        sel[atomicAdd(&s_nsel, 1)] = b;
+      } else if (bin == T) {
+        const int i = atomicAdd(&s_ncand, 1);
+        cbits[i] = v;
+        cid[i] = b;
+      }
+    };
+    for (int b = tid; b < R.lead; b += 256) emit(b, isel_bits(R.rp[b]));
+    const uint4* rv = R.vec();
+    for (int c = tid; c < R.nv; c += 256) {
+      unsigned bits[8];
+      isel_h16x8_bits(rv[c], bits);
+      const int b0 = R.lead + (c << 3);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) emit(b0 + j, bits[j]);
+    }
+    for (int b = R.tail0() + tid; b < n; b += 256) emit(b, isel_bits(R.rp[b]));
+  } else
   for (int b0 = tid; b0 < n; b0 += 256 * 8) {
     unsigned v[8];
 #pragma unroll
-    for (int k = 0; k < 8; k++) v[k] = b0 + 256 * k < n ? __float_as_uint(row[b0 + 256 * k]) : 0u;
+    for (int k = 0; k < 8; k++) v[k] = b0 + 256 * k < n ? isel_bits(row[b0 + 256 * k]) : 0u;
 #pragma unroll
     for (int k = 0; k < 8; k++) {
       const int b = b0 + 256 * k;

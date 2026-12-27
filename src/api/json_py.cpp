@@ -83,8 +83,10 @@ void repr_string(const std::string& s, std::string& out) {
         } else if (cp == '\t') {
             out += "\\t";
         } else if (cp < 0x20 || (cp >= 0x7f && cp <= 0xa0)) {
-            char tmp[8];
-            std::snprintf(tmp, sizeof(tmp), "\\x%02x", cp);
+            // Bound the formatted value explicitly for GCC 11's truncation analysis.
+            char tmp[16];
+            std::snprintf(tmp, sizeof(tmp), "\\x%02x",
+                          static_cast<unsigned>(cp & 0xffu));
             out += tmp;
         } else {
             out.append(s, i, n);

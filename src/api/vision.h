@@ -13,6 +13,18 @@ namespace vision {
 
 using json = nlohmann::ordered_json;
 
+// Capabilities of the compiled decoders, shared by health and decoder tests.
+json capabilities();
+
+struct CacheStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    size_t entries = 0;
+    size_t bytes = 0;
+};
+CacheStats preprocess_cache_stats();
+void clear_preprocess_cache();
+
 struct Frame {
     std::array<int, 3> grid{1, 0, 0};
     std::vector<float> patches;
@@ -25,7 +37,7 @@ bool decode_image_url(const std::string& value, std::vector<uint8_t>* bytes,
                       std::string* error);
 
 // Per-request image cap: GDEC_API_MAX_IMAGES, default 8. Values above the
-// engine's GEN-protocol frame cap (16) clamp to it with a warning.
+// engine's GEN-protocol frame cap (32) clamp to it with a warning.
 int max_images();
 
 // Decode PNG/JPEG/WebP, smart-resize it, normalize it, and build Qwen patches.
@@ -41,6 +53,7 @@ bool prepare_messages(const json& messages, std::vector<Frame>* frames,
 // read, so the frames may carry grids without patches.
 bool encode_prompt(const std::string& prompt, const gdec::Tokenizer& tokenizer,
                    const std::vector<Frame>& frames, std::vector<int>* ids,
-                   std::string* error, std::vector<size_t>* starts = nullptr);
+                   std::string* error, std::vector<size_t>* starts = nullptr,
+                   const std::vector<gdec::LiteralRange>* literal = nullptr);
 
 }  // namespace vision

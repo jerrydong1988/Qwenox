@@ -1,0 +1,270 @@
+{
+  "date": "2026-12-02",
+  "base": "98bb82b3195b70e6f73b5a224c318a222cec7c4b",
+  "backported_from": "c144000fcfefbca3038f965d3548eb03d07dbb44",
+  "platform": "Windows / Radeon 8060S / gfx1151",
+  "model": "Unsloth Qwen3.8-Flash-Next UD-IQ4_XS",
+  "shards": [
+    {
+      "file": "Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf",
+      "bytes": 10946618
+    },
+    {
+      "file": "Qwen3.8-Flash-Next-UD-IQ4_XS-00002-of-00004.gguf",
+      "bytes": 49604491008
+    },
+    {
+      "file": "Qwen3.8-Flash-Next-UD-IQ4_XS-00003-of-00004.gguf",
+      "bytes": 15256783680
+    },
+    {
+      "file": "Qwen3.8-Flash-Next-UD-IQ4_XS-00004-of-00004.gguf",
+      "bytes": 28800138432
+    }
+  ],
+  "ple": [
+    "IQ4_NL",
+    [
+      160,
+      320001536
+    ]
+  ],
+  "baseline_error": "gguf: unsupported type for blk.0.ffn_gate_exps.weight",
+  "ggml_reference": {
+    "commit": "9a278b02b83d476d7c9758c8c91e32392f896e66",
+    "source": "ggml/src/ggml-quants.c",
+    "tensors_sampled": 64,
+    "real_elements": 480000,
+    "real_bit_mismatches": 0,
+    "generated_rows": [
+      {
+        "type": "IQ3_XXS",
+        "elements": 262144,
+        "bit_mismatches": 0,
+        "hash": "7af3bcde3052b635"
+      },
+      {
+        "type": "IQ2_S",
+        "elements": 262144,
+        "bit_mismatches": 0,
+        "hash": "2b0befb75e547ddd"
+      },
+      {
+        "type": "Q2_0",
+        "elements": 65536,
+        "bit_mismatches": 0,
+        "hash": "b893716fefcf4325"
+      }
+    ]
+  },
+  "real_layer_kernel_cases": [
+    {
+      "gate_up_and_down": "IQ3_XXS/Q5_0",
+      "layers": [
+        0,
+        1,
+        2,
+        3,
+        6,
+        12,
+        13,
+        19,
+        20,
+        22,
+        24,
+        25,
+        26,
+        36,
+        38,
+        39,
+        40,
+        41,
+        45,
+        46
+      ],
+      "tested_layer": 0,
+      "gemv_1": {
+        "gate_up_max_rel_l2": 1.874e-07,
+        "output_max_rel_l2": 2.446e-07
+      },
+      "gemv_4": {
+        "gate_up_max_rel_l2": 1.675e-07,
+        "output_max_rel_l2": 2.968e-07,
+        "dedup_bit_exact": true
+      },
+      "wmma_24": {
+        "checked_experts": 4,
+        "checked_slots": 4,
+        "gate_up_max_rel_l2": 0.0005037,
+        "down_max_rel_l2": 0.0001867,
+        "non_finite_outputs": 0
+      }
+    },
+    {
+      "gate_up_and_down": "IQ4_XS/Q5_0",
+      "layers": [
+        4,
+        5,
+        15,
+        16,
+        17,
+        18,
+        27,
+        28,
+        29,
+        31,
+        33,
+        37,
+        47
+      ],
+      "tested_layer": 4,
+      "gemv_1": {
+        "gate_up_max_rel_l2": 1.73e-07,
+        "output_max_rel_l2": 2.572e-07
+      },
+      "gemv_4": {
+        "gate_up_max_rel_l2": 1.863e-07,
+        "output_max_rel_l2": 3.488e-07,
+        "dedup_bit_exact": true
+      },
+      "wmma_24": {
+        "checked_experts": 4,
+        "checked_slots": 4,
+        "gate_up_max_rel_l2": 0.0005026,
+        "down_max_rel_l2": 0.0001808,
+        "non_finite_outputs": 0
+      }
+    },
+    {
+      "gate_up_and_down": "IQ3_XXS/IQ4_NL",
+      "layers": [
+        7,
+        11,
+        14,
+        21,
+        23,
+        42,
+        43,
+        44
+      ],
+      "tested_layer": 7,
+      "gemv_1": {
+        "gate_up_max_rel_l2": 1.79e-07,
+        "output_max_rel_l2": 1.37e-07
+      },
+      "gemv_4": {
+        "gate_up_max_rel_l2": 1.868e-07,
+        "output_max_rel_l2": 1.365e-07,
+        "dedup_bit_exact": true
+      },
+      "wmma_24": {
+        "checked_experts": 4,
+        "checked_slots": 4,
+        "gate_up_max_rel_l2": 0.0005243,
+        "down_max_rel_l2": 0.0002121,
+        "non_finite_outputs": 0
+      }
+    },
+    {
+      "gate_up_and_down": "IQ2_S/Q2_0",
+      "layers": [
+        8,
+        10
+      ],
+      "tested_layer": 8,
+      "gemv_1": {
+        "gate_up_max_rel_l2": 1.659e-07,
+        "output_max_rel_l2": 1.339e-07
+      },
+      "gemv_4": {
+        "gate_up_max_rel_l2": 1.629e-07,
+        "output_max_rel_l2": 1.424e-07,
+        "dedup_bit_exact": true
+      },
+      "wmma_24": {
+        "checked_experts": 4,
+        "checked_slots": 4,
+        "gate_up_max_rel_l2": 0.0004951,
+        "down_max_rel_l2": 1.64e-06,
+        "non_finite_outputs": 0
+      }
+    },
+    {
+      "gate_up_and_down": "IQ2_S/IQ4_NL",
+      "layers": [
+        9
+      ],
+      "tested_layer": 9,
+      "gemv_1": {
+        "gate_up_max_rel_l2": 1.499e-07,
+        "output_max_rel_l2": 1.342e-07
+      },
+      "gemv_4": {
+        "gate_up_max_rel_l2": 1.629e-07,
+        "output_max_rel_l2": 1.361e-07,
+        "dedup_bit_exact": true
+      },
+      "wmma_24": {
+        "checked_experts": 4,
+        "checked_slots": 4,
+        "gate_up_max_rel_l2": 0.0004793,
+        "down_max_rel_l2": 0.0002127,
+        "non_finite_outputs": 0
+      }
+    },
+    {
+      "gate_up_and_down": "IQ4_XS/IQ4_NL",
+      "layers": [
+        30,
+        32,
+        34,
+        35
+      ],
+      "tested_layer": 30,
+      "gemv_1": {
+        "gate_up_max_rel_l2": 1.735e-07,
+        "output_max_rel_l2": 1.339e-07
+      },
+      "gemv_4": {
+        "gate_up_max_rel_l2": 1.889e-07,
+        "output_max_rel_l2": 1.398e-07,
+        "dedup_bit_exact": true
+      },
+      "wmma_24": {
+        "checked_experts": 4,
+        "checked_slots": 4,
+        "gate_up_max_rel_l2": 0.0004903,
+        "down_max_rel_l2": 0.0002075,
+        "non_finite_outputs": 0
+      }
+    }
+  ],
+  "gemv_tolerance": 0.0001,
+  "wmma_tolerance": 0.01,
+  "additional_routing_checks": "Synthetic 16-expert P=128 split tiles for each new type and Q2_0 gate/up GEMV P=1,4",
+  "isolated_short_requests": [
+    {
+      "sidecar": "none",
+      "gamma": null,
+      "content": "42",
+      "usage": {
+        "prompt_tokens": 28,
+        "completion_tokens": 2,
+        "total_tokens": 30
+      },
+      "finish": "stop"
+    },
+    {
+      "sidecar": "mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
+      "gamma": "8",
+      "content": "42",
+      "usage": {
+        "prompt_tokens": 28,
+        "completion_tokens": 2,
+        "total_tokens": 30
+      },
+      "finish": "stop"
+    }
+  ],
+  "candidate_sha256": "c6a1ce9a96552e8fe9f090c16ad9a0ffe0ed38d587cc1e2389c8baf7650d5bc5"
+}
