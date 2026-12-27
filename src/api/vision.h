@@ -16,6 +16,15 @@ using json = nlohmann::ordered_json;
 // Capabilities of the compiled decoders, shared by health and decoder tests.
 json capabilities();
 
+struct CacheStats {
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+    size_t entries = 0;
+    size_t bytes = 0;
+};
+CacheStats preprocess_cache_stats();
+void clear_preprocess_cache();
+
 struct Frame {
     std::array<int, 3> grid{1, 0, 0};
     std::vector<float> patches;

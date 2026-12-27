@@ -14,7 +14,8 @@
 // wobble hit the cache instead of re-prefilling. A cut is only sent when its
 // character boundary is an exact token start in the final ids (`starts` =
 // each id's byte offset in `text`), so every hint is a real token boundary of
-// this prompt. Cuts stop at the first image: a prefix without image tokens is
+// this prompt. The 35B companion also validates image identity at a vision-end cut.
+// Flash cuts stop at the first image: a prefix without image tokens is
 // the same KV for text and vision requests, one past it is not.
 //
 // Only the last 8 cuts are used, so prefixes render from the tail backwards

@@ -1,3 +1,6 @@
+#ifdef QWENOX_QWEN4_API
+#include "snap_cuts_35b.inc"
+#else
 #include "snap_cuts.h"
 
 #include <algorithm>
@@ -110,3 +113,4 @@ std::vector<long long> compute_snap_cuts_ref(const chat_template::json& messages
     if (cuts.size() > 8) cuts.erase(cuts.begin(), cuts.end() - 8);
     return cuts;
 }
+#endif

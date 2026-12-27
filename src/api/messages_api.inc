@@ -216,6 +216,7 @@ json anthropic_messages(const json& in) {
 json anthropic_to_chat(const json& in, std::string* prefill) {
     json out = json::object();
     out["messages"] = anthropic_messages(in);
+    if (in.contains("model")) out["model"] = in["model"];
     if (in.contains("tool_call_format")) out["tool_call_format"] = in["tool_call_format"];
     for (const char* key : {"preserve_reasoning", "auto_disable_thinking_with_tools",
                             "max_tool_arg_chars", "max_tool_response_chars", "think_guard_test_cut"})
@@ -296,6 +297,7 @@ json anthropic_to_chat(const json& in, std::string* prefill) {
 // Request state shared by /v1/messages and /v1/messages/count_tokens. Not
 // copyable: opts points into body and tool_setup.
 struct MessagesPrep {
+    std::string model_id;
     json body;
     json messages;
     std::string prefill;
@@ -317,7 +319,7 @@ void prepare_messages_request(const http::Request& q, http::Response* r, Message
         http::fail(503, "tokenizer not loaded (" + g_cfg.tokenizer_dir +
                         "); check TOKENIZER_DIR in service.conf");
     p->body = anthropic_to_chat(parse_body(q), &p->prefill);
-    apply_overrides(&p->body, Api::Chat, r);
+    apply_overrides(&p->body, Api::Chat, r, &p->model_id);
     const json& body = p->body;
     p->messages = body["messages"];
     check_model_modalities(p->messages);
@@ -400,12 +402,19 @@ void messages_impl(const http::Request& q, http::Response* r, http::Stream* st) 
     const bool stream = bool_field(p.body, "stream", false) && st != nullptr;
     const std::string id = make_id("msg_");
 
+    bool prefill_ready = false;
+    long long prefill_prompt = static_cast<long long>(spec.ids.size());
+    long long prefill_cached = 0;
+
     // Anthropic counts cache reads apart from input_tokens.
     auto usage = [&](const GenOutcome* o) {
         const long long prompt = o != nullptr && o->n_prompt > 0
                                      ? o->n_prompt
-                                     : static_cast<long long>(spec.ids.size());
-        const long long cached = o != nullptr ? o->n_cached : 0;
+                                     : prefill_prompt;
+        const long long raw_cached = o != nullptr
+                                         ? static_cast<long long>(o->n_cached)
+                                         : prefill_cached;
+        const long long cached = std::max<long long>(0, std::min(prompt, raw_cached));
         json u{{"input_tokens", prompt - cached},
                {"cache_creation_input_tokens", 0},
                {"cache_read_input_tokens", cached},
@@ -426,7 +435,7 @@ void messages_impl(const http::Request& q, http::Response* r, http::Stream* st) 
         m["id"] = id;
         m["type"] = "message";
         m["role"] = "assistant";
-        m["model"] = g_cfg.model;
+        m["model"] = p.model_id;
         m["content"] = std::move(content);
         m["stop_reason"] = std::move(reason);
         m["stop_sequence"] = std::move(sequence);
@@ -564,24 +573,41 @@ void messages_impl(const http::Request& q, http::Response* r, http::Stream* st) 
 
     ThinkSplitter splitter(p.thinking);
     toolparse::StreamParser parser = make_parser();
-    if (!dispatch_tool_events(parser.feed(tool_setup.choice.parser_prefix()))) return;
+    bool prefix_fed = false;
+    auto feed_prefix = [&]() {
+        if (prefix_fed) return true;
+        prefix_fed = true;
+        return dispatch_tool_events(
+            parser.feed(tool_setup.choice.parser_prefix()));
+    };
     auto on_wait = [&]() {
         if (st->disconnected()) return false;
+        // Wait for prefill's C line before emitting message_start so
+        // cache_read_input_tokens is known; use an SSE comment as keep-alive
+        // while queued or prefilling.
+        if (!started && !prefill_ready) return st->send_raw(": keep-alive\n\n");
         if (!ensure_started()) return false;
         return send_anthropic_event(st, "ping", json{{"type", "ping"}});
+    };
+    auto on_prefill = [&](long long n_prompt, int n_cached) {
+        if (n_prompt > 0) prefill_prompt = n_prompt;
+        prefill_cached = n_cached;
+        prefill_ready = true;
     };
     GenOutcome o = run_tool_generation(
         spec, tool_setup, p.thinking,
         [&](const std::string& delta) {
             if (st->disconnected()) return false;
+            if (!feed_prefix()) return false;
             if (!p.thinking) return dispatch_tool_events(parser.feed(delta));
             std::string reasoning_delta, content_delta;
             splitter.feed(delta, &reasoning_delta, &content_delta);
             if (!emit_thinking(reasoning_delta)) return false;
             return dispatch_tool_events(parser.feed(content_delta));
         },
-        id, on_wait);
+        id, on_wait, on_prefill);
     if (o.client_gone) return;
+    if (!feed_prefix()) return;
     if (p.thinking) {
         std::string reasoning_delta, content_delta;
         splitter.finish(&reasoning_delta, &content_delta);

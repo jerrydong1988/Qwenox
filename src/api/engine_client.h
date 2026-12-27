@@ -77,6 +77,7 @@ struct GenProgress {
     long long completed = 0, estimated = 0, total = 0, cached = 0;
     double prefill_ms = 0;
 };
+using PrefillFn = std::function<void(long long, int)>;
 using ProgressFn = std::function<void(const GenProgress&)>;
 
 // The `GEN ...` request line for these params, newline included. Exposed so the
@@ -104,6 +105,7 @@ class EngineClient {
     // Send MEM and return the raw `M ...` engine-memory line.
     bool memory(std::string* line, std::string* err);
     // Send CSTAT and return the raw `C ...` line.
+    bool kv_stat(std::string* line, std::string* err);
     bool cstat(std::string* line, std::string* err);
 
     // Run one GEN to completion (or until `on_token` asks to stop). Blocks.
@@ -113,7 +115,8 @@ class EngineClient {
     // transport_ok = false; a protocol-level rejection (D ... error) returns
     // transport_ok = true with reason == "error".
     GenResult generate(const GenParams& p, const TokenFn& on_token,
-                       const WaitFn& on_wait = {}, const ProgressFn& on_progress = {});
+                       const WaitFn& on_wait = {}, const ProgressFn& on_progress = {},
+                       const PrefillFn& on_prefill = {});
 
     // Write `X <req>` without disturbing an in-flight read. Safe to call from
     // another thread (e.g. when the HTTP client disconnects).

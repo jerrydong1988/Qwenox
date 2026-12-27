@@ -311,6 +311,10 @@ bool EngineClient::send_ping_pong_c(const char* verb, std::string* line, std::st
             *line = l;
             return true;
         }
+        if (verb[0] == 'K' && (l.rfind("KV ",0)==0 || (!l.empty() && l[0]=='E'))) {
+            *line = l;
+            return true;
+        }
         if (verb[0] == 'C' && !l.empty() && l[0] == 'C') {
             *line = l;
             return true;
@@ -326,6 +330,10 @@ bool EngineClient::info(std::string* line, std::string* err) {
 
 bool EngineClient::memory(std::string* line, std::string* err) {
     return send_ping_pong_c("MEM", line, err);
+}
+
+bool EngineClient::kv_stat(std::string* line, std::string* err) {
+    return send_ping_pong_c("KVSTAT", line, err);
 }
 
 bool EngineClient::cstat(std::string* line, std::string* err) {
@@ -384,7 +392,8 @@ std::string build_gen_request(const GenParams& p) {
 }
 
 GenResult EngineClient::generate(const GenParams& p, const TokenFn& on_token,
-                                 const WaitFn& on_wait, const ProgressFn& on_progress) {
+                                 const WaitFn& on_wait, const ProgressFn& on_progress,
+                                 const PrefillFn& on_prefill) {
     GenResult out;
     std::lock_guard<std::mutex> lk(gen_mtx_);
     if (!valid_vision_payload(p)) {
@@ -413,6 +422,9 @@ GenResult EngineClient::generate(const GenParams& p, const TokenFn& on_token,
     // --- read T lines until the D terminator ------------------------------
     double token_deadline = now_s() + first_timeout_;
     bool cancelled = false;
+    bool has_prefill = false;
+    long long prefill_prompt = 0;
+    int prefill_cached = 0;
     bool heartbeat = static_cast<bool>(on_wait);
     double next_heartbeat = now_s() + 1.0;
     // Grace for the engine's D-ack after a cancel: a healthy engine answers
@@ -459,7 +471,16 @@ GenResult EngineClient::generate(const GenParams& p, const TokenFn& on_token,
         std::istringstream ss(l);
         std::string kind;
         ss >> kind;
-        if (kind == "T") {
+        if (kind == "C") {
+            long long req = 0, n_prompt = 0;
+            int n_cached = 0;
+            if (!(ss >> req >> n_prompt >> n_cached)) continue;
+            if (req != p.req) continue;
+            has_prefill = true;
+            prefill_prompt = n_prompt;
+            prefill_cached = n_cached;
+            if (!cancelled && on_prefill) on_prefill(n_prompt, n_cached);
+        } else if (kind == "T") {
             long long req = 0;
             int tok = 0;
             if (!(ss >> req >> tok)) continue;
@@ -512,9 +533,13 @@ GenResult EngineClient::generate(const GenParams& p, const TokenFn& on_token,
             out.commit = (int)num(7, 0);
             out.n_cached = (int)num(8, 0);
             out.proposed = (int)num(9, 0);
+            if (has_prefill && out.n_prompt == 0) {
+                out.n_prompt = prefill_prompt;
+                out.n_cached = prefill_cached;
+            }
             return out;
         }
-        // PONG / I / C / anything else: not ours, drop.
+        // PONG / I / anything else: not ours, drop.
     }
 }
 

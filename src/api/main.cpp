@@ -74,6 +74,7 @@ struct Config {
     // Server-side sampling/thinking overrides (see apply_overrides). Relative
     // to the working directory, which every launcher sets to the repo root.
     std::string overrides_path = "data/api-overrides.json";
+    std::string presets_path = "data/api-presets.json";
     std::string admin_key;  // env GDEC_API_ADMIN_KEY; empty = POST open (LAN)
     std::string api_key;    // env GDEC_API_KEY; empty = existing open behavior
 };
@@ -736,7 +737,8 @@ GenOutcome run_generation(GenSpec& spec,
                           const std::function<bool(const std::string&)>& on_delta,
                           const std::string& log_tag,
                           const std::function<bool()>& on_wait = {},
-                          SlotGuard* held_slot = nullptr) {
+                          SlotGuard* held_slot = nullptr,
+                          const gdec::PrefillFn& on_prefill = {}) {
     GenOutcome out;
     std::function<bool()> wait_callback;
     if (on_wait) {
@@ -854,7 +856,7 @@ GenOutcome run_generation(GenSpec& spec,
         ++emitted;
         g_live.token(req_id);
         return emit(detok.push(tok));
-    }, wait_callback, [&](const gdec::GenProgress& v) { g_live.progress(req_id, v); });
+    }, wait_callback, [&](const gdec::GenProgress& v) { g_live.progress(req_id, v); }, on_prefill);
     out.ttft_ms = ttft;
     if (r.transport_ok && r.reason != "error") {
         // Before the response ends, so a client's next turn always sees it.
@@ -1221,6 +1223,16 @@ const OverrideField kOverrideFields[] = {
     {"max_tokens", 'i', 1, 2147483647.0},
 };
 
+std::mutex g_preset_mtx;
+json g_presets = json::object();
+std::string g_presets_active;
+bool save_presets(std::string* err);  // defined in the presets section below
+
+// The built-in default preset: a normal stored preset whose only privilege
+// is that it cannot be deleted. Materialized with an empty table (every
+// field follows the client) when the presets file doesn't carry it.
+const char* kDefaultPreset = "默认";
+
 std::mutex g_ovr_mtx;
 json g_overrides = json::object();
 
@@ -1305,13 +1317,35 @@ void load_overrides() {
     }
 }
 
+// Per-request preset pinning through the model id: "<model>-<preset name>"
+// makes this request alone use that preset's override table instead of the
+// live one. Unknown suffixes are not errors: like any unknown model id they
+// fall back to the live override table.
+bool preset_for_model(const json& body, json* table) {
+    if (!body.contains("model") || !body["model"].is_string()) return false;
+    const std::string m = body["model"].get<std::string>();
+    const std::string base = g_cfg.model;
+    if (m.size() <= base.size() + 1 || m.compare(0, base.size(), base) != 0 ||
+        m[base.size()] != '-')
+        return false;
+    std::lock_guard<std::mutex> lk(g_preset_mtx);
+    auto it = g_presets.find(m.substr(base.size() + 1));
+    if (it == g_presets.end()) return false;
+    *table = it.value();
+    return true;
+}
+
 enum class Api { Completions, Chat, Responses };
 
 // Rewrites `body` per the override table and reports the fields it changed in
 // the X-Gdec-Overrides response header.
-void apply_overrides(json* body, Api api, http::Response* r) {
+void apply_overrides(json* body, Api api, http::Response* r, std::string* model_id) {
     json table;
-    {
+    // Capture the id and table together. Streaming must survive a preset edit.
+    if (preset_for_model(*body, &table)) {
+        *model_id = (*body)["model"].get<std::string>();
+    } else {
+        *model_id = g_cfg.model;
         std::lock_guard<std::mutex> lk(g_ovr_mtx);
         table = g_overrides;
     }
@@ -1369,6 +1403,7 @@ void apply_overrides(json* body, Api api, http::Response* r) {
     std::string list;
     for (const auto& c : changed) list += (list.empty() ? "" : ",") + c;
     r->set("X-Gdec-Overrides", list);
+    r->set("X-Qwenox-Overrides", list);
 }
 
 bool admin_ok(const http::Request& q) {
@@ -1420,11 +1455,238 @@ void handle_overrides_post(const http::Request& q, http::Response* r, http::Stre
         g_overrides = table;
     }
     const bool saved = save_overrides(table, &err);
+    // Manual edits that diverge from the active preset drop its marker, so
+    // the UI never claims a preset is live when the table no longer matches.
+    bool clear_active = false;
+    {
+        std::lock_guard<std::mutex> lk(g_preset_mtx);
+        if (!g_presets_active.empty()) {
+            const json cur = g_presets.value(g_presets_active, json());
+            if (cur.is_null() || cur != table) {
+                g_presets_active.clear();
+                clear_active = true;
+            }
+        }
+    }
+    if (clear_active) {
+        std::string perr;
+        save_presets(&perr);  // best-effort; failure only loses the marker
+    }
+
     fprintf(stderr, "qwenox: overrides set by %s: %s%s\n", q.remote.c_str(),
             table.dump().c_str(), saved ? "" : (" (NOT persisted: " + err + ")").c_str());
     json j = overrides_state();
     j["saved"] = saved;
     if (!saved) j["save_error"] = err;
+    r->body = json_py::dumps(j, /*spaced=*/false);
+}
+
+// Named override tables persisted to g_cfg.presets_path so the operator can
+// switch scenarios (model / task) without re-editing every field. Applying a
+// preset copies its table into g_overrides (persisted via save_overrides), so
+// the request path is untouched; "active" is bookkeeping for the dashboard.
+// File format: {"active": <name|null>, "presets": {<name>: <override table>}}.
+
+// Preset names are labels inside the JSON file (never a path), so they only
+// need to be non-empty and reasonably short.
+std::string check_preset_name(const json& body) {
+    if (!body.contains("name") || !body["name"].is_string())
+        http::fail(400, "name must be a string");
+    const std::string name = body["name"].get<std::string>();
+    if (name.empty() || name.size() > 64)
+        http::fail(400, "name must be 1..64 characters");
+    return name;
+}
+
+bool save_presets(std::string* err) {
+    if (g_cfg.presets_path.empty()) return true;
+    json j;
+    {
+        std::lock_guard<std::mutex> lk(g_preset_mtx);
+        j["active"] = g_presets_active.empty() ? json(nullptr) : json(g_presets_active);
+        j["presets"] = g_presets;
+    }
+    const std::string tmp = g_cfg.presets_path + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        f << j.dump(2) << "\n";
+        if (!f.good()) {
+            *err = "cannot write " + tmp;
+            return false;
+        }
+    }
+#ifdef _WIN32
+    std::remove(g_cfg.presets_path.c_str());  // rename() does not replace on Windows
+#endif
+    if (std::rename(tmp.c_str(), g_cfg.presets_path.c_str()) != 0) {
+        *err = "cannot rename " + tmp + " -> " + g_cfg.presets_path;
+        return false;
+    }
+    return true;
+}
+
+void load_presets() {
+    json presets = json::object();
+    std::string active;
+    if (!g_cfg.presets_path.empty()) {
+        std::ifstream f(g_cfg.presets_path, std::ios::binary);
+        if (f) {  // no file yet: presets stays empty, the default is added below
+            try {
+                const json j = json::parse(f);
+                if (!j.is_object() || !j.contains("presets") || !j["presets"].is_object())
+                    http::fail(400, "expected {\"presets\": {...}}");
+                for (auto it = j["presets"].begin(); it != j["presets"].end(); ++it)
+                    presets[it.key()] = validate_overrides(it.value());
+                if (j.contains("active") && j["active"].is_string())
+                    active = j["active"].get<std::string>();
+                fprintf(stderr, "qwenox-api: presets from %s: %zu preset(s), active=%s\n",
+                        g_cfg.presets_path.c_str(), presets.size(),
+                        active.empty() ? "(none)" : active.c_str());
+            } catch (const http::Error& e) {
+                fprintf(stderr, "qwenox-api: ignoring %s: %s\n", g_cfg.presets_path.c_str(),
+                        e.message.c_str());
+                presets.clear();
+                active.clear();
+            } catch (const std::exception& e) {
+                fprintf(stderr, "qwenox-api: ignoring %s: %s\n", g_cfg.presets_path.c_str(),
+                        e.what());
+                presets.clear();
+                active.clear();
+            }
+        }
+    }
+    // The default preset is a normal stored preset (only undeletable). When
+    // the file doesn't carry it yet, seed it from the live override table —
+    // "默认" starts as whatever is in effect, never a surprising empty table.
+    // Must precede the active check so an active marker naming it stays valid.
+    if (!presets.contains(kDefaultPreset)) {
+        std::lock_guard<std::mutex> lk(g_ovr_mtx);
+        presets[kDefaultPreset] = g_overrides;
+    }
+    if (!active.empty() && !presets.contains(active)) active.clear();  // dangling marker
+    {
+        std::lock_guard<std::mutex> lk(g_preset_mtx);
+        g_presets = presets;
+        g_presets_active = active;
+    }
+}
+
+json presets_state() {
+    json j;
+    {
+        std::lock_guard<std::mutex> lk(g_preset_mtx);
+        j["presets"] = g_presets;
+        j["active"] = g_presets_active.empty() ? json(nullptr) : json(g_presets_active);
+    }
+    j["persist_path"] = g_cfg.presets_path;
+    j["admin_key_required"] = !g_cfg.admin_key.empty();
+    return j;
+}
+
+// Shared tail of the preset write endpoints: persist, log, state response.
+json presets_finish(const http::Request& q, const char* what, const std::string& name) {
+    std::string err;
+    const bool saved = save_presets(&err);
+    fprintf(stderr, "qwenox-api: preset %s '%s' by %s%s\n", what, name.c_str(),
+            q.remote.c_str(), saved ? "" : (" (NOT persisted: " + err + ")").c_str());
+    json j = presets_state();
+    j["saved"] = saved;
+    if (!saved) j["save_error"] = err;
+    return j;
+}
+
+// GET /admin/presets
+void handle_presets_get(const http::Request&, http::Response* r, http::Stream*) {
+    r->set("Cache-Control", "no-store");
+    r->body = json_py::dumps(presets_state(), /*spaced=*/false);
+}
+
+// POST /admin/presets {name, table} — creates or replaces one preset. The
+// table goes through the same validation as a live overrides POST.
+void handle_presets_post(const http::Request& q, http::Response* r, http::Stream*) {
+    if (!admin_ok(q))
+        http::fail(401, "admin key required (Authorization: Bearer <key> or X-Admin-Key)");
+    const json body = parse_body(q);
+    const std::string name = check_preset_name(body);
+    if (!body.contains("table")) http::fail(400, "table is required");
+    const json table = validate_overrides(body["table"]);
+    {
+        std::lock_guard<std::mutex> lk(g_preset_mtx);
+        g_presets[name] = table;
+        // Overwriting the active preset with different content diverges it
+        // from the live table: drop the marker rather than claim the preset
+        // is live with content it no longer has.
+        if (g_presets_active == name) {
+            std::lock_guard<std::mutex> lk2(g_ovr_mtx);
+            if (g_overrides != table) g_presets_active.clear();
+        }
+    }
+    r->body = json_py::dumps(presets_finish(q, "saved", name), /*spaced=*/false);
+}
+
+// POST /admin/presets/delete {name} — removes the preset; the live override
+// table is NOT touched (deleting a preset does not un-apply it).
+void handle_presets_delete(const http::Request& q, http::Response* r, http::Stream*) {
+    if (!admin_ok(q))
+        http::fail(401, "admin key required (Authorization: Bearer <key> or X-Admin-Key)");
+    const json body = parse_body(q);
+    const std::string name = check_preset_name(body);
+    if (name == kDefaultPreset)
+        http::fail(400, "the built-in default preset cannot be deleted");
+    {
+        std::lock_guard<std::mutex> lk(g_preset_mtx);
+        if (!g_presets.erase(name)) http::fail(404, "no such preset: " + name);
+        if (g_presets_active == name) g_presets_active.clear();
+    }
+    r->body = json_py::dumps(presets_finish(q, "deleted", name), /*spaced=*/false);
+}
+
+// POST /admin/presets/apply {name, table?, save?} — without `table` the
+// stored preset becomes the live override table; with `table` the posted
+// (validated) table becomes live instead, so the dashboard can apply what
+// the user sees (a preview, possibly tweaked). With "save": true the posted
+// table is also stored as the preset's content: the dashboard treats the
+// form as the selected preset's editor, so the preset tracks what the user
+// saved. The preset is marked active only when the live table matches its
+// stored content. Persisted like a manual POST /admin/overrides.
+void handle_presets_apply(const http::Request& q, http::Response* r, http::Stream*) {
+    if (!admin_ok(q))
+        http::fail(401, "admin key required (Authorization: Bearer <key> or X-Admin-Key)");
+    const json body = parse_body(q);
+    const std::string name = check_preset_name(body);
+    const bool save_preset = body.contains("save") && body["save"].is_boolean() &&
+                             body["save"].get<bool>();
+    json table;
+    {
+        std::lock_guard<std::mutex> lk(g_preset_mtx);
+        const auto it = g_presets.find(name);
+        if (it == g_presets.end()) http::fail(404, "no such preset: " + name);
+        if (!body.contains("table")) table = it.value();
+    }
+    if (body.contains("table"))
+        table = validate_overrides(body["table"]);
+    {
+        std::lock_guard<std::mutex> lk(g_ovr_mtx);
+        g_overrides = table;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_preset_mtx);
+        if (save_preset) g_presets[name] = table;
+        const json stored = g_presets.value(name, json());
+        g_presets_active = (!stored.is_null() && stored == table) ? name : "";
+    }
+    std::string oerr, perr;
+    const bool osaved = save_overrides(table, &oerr);
+    const bool psaved = save_presets(&perr);
+    fprintf(stderr, "qwenox-api: preset '%s' applied%s by %s: %s%s%s\n", name.c_str(),
+            save_preset ? " (preset updated)" : "", q.remote.c_str(), table.dump().c_str(),
+            osaved ? "" : (" (overrides NOT persisted: " + oerr + ")").c_str(),
+            psaved ? "" : (" (presets NOT persisted: " + perr + ")").c_str());
+    json j = presets_state();
+    j["saved"] = osaved && psaved;
+    if (!osaved) j["save_error"] = oerr;
+    else if (!psaved) j["save_error"] = perr;
+    j["applied"] = overrides_state();  // lets the dashboard repaint the table
     r->body = json_py::dumps(j, /*spaced=*/false);
 }
 
@@ -1667,10 +1929,31 @@ json normalize_responses_input(const json& body) {
 void handle_models(const http::Request&, http::Response* r, http::Stream*) {
     json j;
     j["object"] = "list";
-    j["data"] = json::array({json{{"id", g_cfg.model},
-                                  {"object", "model"},
-                                  {"owned_by", "local"},
-                                  {"created", 0}}});
+    // The base id followed by one "<base>-<preset>" id per sampling preset
+    // (default preset first), so clients can pin an override table by
+    // choosing the model id.
+    const std::string base = g_cfg.model;
+    std::vector<std::string> names;
+    {
+        std::lock_guard<std::mutex> lk(g_preset_mtx);
+        for (auto it = g_presets.begin(); it != g_presets.end(); ++it)
+            names.push_back(it.key());
+    }
+    std::sort(names.begin(), names.end());
+    const auto def = std::find(names.begin(), names.end(), kDefaultPreset);
+    if (def != names.end()) {
+        names.erase(def);
+        names.insert(names.begin(), kDefaultPreset);
+    }
+    j["data"] = json::array();
+    auto add = [&j](const std::string& id) {
+        j["data"].push_back(json{{"id", id},
+                                 {"object", "model"},
+                                 {"owned_by", "local"},
+                                 {"created", 0}});
+    };
+    add(base);
+    for (const auto& n : names) add(base + "-" + n);
     r->body = json_py::dumps(j, /*spaced=*/false);
 }
 
@@ -1691,6 +1974,37 @@ void handle_cache(const http::Request&, http::Response* r, http::Stream*) {
     j["engine_cstat"] = line;
     r->body = json_py::dumps(j, /*spaced=*/false);
 }
+
+// GET /kv — 共享 KV 页池与各序列槽位实时上下文占用快照。
+void handle_kv(const http::Request&, http::Response* r, http::Stream*) {
+    r->set("Cache-Control", "no-store");
+    std::string line, err;
+    {
+        std::lock_guard<std::mutex> lk(g_conn_mtx);
+        if (!g_ctl.connected()) g_ctl.connect(g_cfg.engine_addr, &err);
+    }
+    if (!g_ctl.kv_stat(&line, &err)) {
+        r->status = 502;
+        r->body = http::error_json("engine kv query failed: " + err,
+                                   "server_error", "server_error");
+        return;
+    }
+    if (line.size() < 3 || line[0] != 'K' || line[1] != 'V' || line[2] != ' ') {
+        r->status = 501;
+        r->body = http::error_json("engine does not support KVSTAT query",
+                                   "not_implemented", "unsupported_engine");
+        return;
+    }
+    json j = json::parse(line.substr(3), nullptr, false);
+    if (j.is_discarded() || !j.is_object()) {
+        r->status = 500;
+        r->body = http::error_json("invalid engine kv reply",
+                                   "server_error", "server_error");
+        return;
+    }
+    r->body = json_py::dumps(j, /*spaced=*/false);
+}
+
 
 void handle_memory(const http::Request&, http::Response* r, http::Stream*) {
     std::string line, err;
@@ -2086,7 +2400,8 @@ void handle_health(const http::Request&, http::Response* r, http::Stream*) {
 // POST /v1/completions — raw prompt, no chat template.
 void handle_completions(const http::Request& q, http::Response* r, http::Stream* st) {
     json mutable_body = parse_body(q);
-    apply_overrides(&mutable_body, Api::Completions, r);
+    std::string model_id;
+    apply_overrides(&mutable_body, Api::Completions, r, &model_id);
     const json& body = mutable_body;
     GenSpec spec;
     if (body.contains("prompt")) {
@@ -2114,7 +2429,7 @@ void handle_completions(const http::Request& q, http::Response* r, http::Stream*
         json j;
         j["id"] = id;
         j["created"] = created;
-        j["model"] = g_cfg.model;
+        j["model"] = model_id;
         j["object"] = "text_completion";
         return j;
     };
@@ -2285,15 +2600,16 @@ class ThinkSplitter {
 GenOutcome run_tool_generation(GenSpec& spec, const ToolSetup& tools, bool thinking,
                                const std::function<bool(const std::string&)>& on_delta,
                                const std::string& log_tag,
-                               const std::function<bool()>& on_wait = {}) {
+                               const std::function<bool()>& on_wait = {},
+                               const gdec::PrefillFn& on_prefill = {}) {
     // Vision payloads are consumed by the first generation. Forced tool choices
     // have an artificial parser prefix; neither is part of this narrow backport.
     if (!tools.enabled() || tools.choice.forced() || !spec.mrope_grids.empty() ||
         std::find(spec.stop.begin(), spec.stop.end(), "</tool_call>") != spec.stop.end())
-        return run_generation(spec, on_delta, log_tag, on_wait);
+        return run_generation(spec, on_delta, log_tag, on_wait, nullptr, on_prefill);
 
     SlotGuard slot(on_wait);
-    GenOutcome out = run_generation(spec, on_delta, log_tag, on_wait, &slot);
+    GenOutcome out = run_generation(spec, on_delta, log_tag, on_wait, &slot, on_prefill);
     if (out.client_gone || out.hit_stop || out.reason != "stop") return out;
     std::string reasoning, answer;
     split_reasoning(out.text, thinking, &reasoning, &answer);
@@ -2376,7 +2692,8 @@ GenOutcome run_tool_generation(GenSpec& spec, const ToolSetup& tools, bool think
 // POST /v1/chat/completions
 void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
     json mutable_body = parse_body(q);
-    apply_overrides(&mutable_body, Api::Chat, r);
+    std::string model_id;
+    apply_overrides(&mutable_body, Api::Chat, r, &model_id);
     const json& body = mutable_body;
     if (!body.contains("messages")) http::fail(400, "No messages provided.");
     if (!body["messages"].is_array() || body["messages"].empty())
@@ -2435,7 +2752,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
         json j;
         j["id"] = id;
         j["created"] = created;
-        j["model"] = g_cfg.model;
+        j["model"] = model_id;
         j["object"] = "chat.completion.chunk";
         j["choices"] = json::array(
             {json{{"index", 0},
@@ -2487,7 +2804,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
         json j;
         j["id"] = id;
         j["created"] = created;
-        j["model"] = g_cfg.model;
+        j["model"] = model_id;
         j["object"] = "chat.completion";
         const std::string finish = (o.reason == "length" || parser.has_partial_call())
                                        ? "length"
@@ -2567,7 +2884,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
         json u;
         u["id"] = id;
         u["created"] = created;
-        u["model"] = g_cfg.model;
+        u["model"] = model_id;
         u["object"] = "chat.completion.chunk";
         u["choices"] = json::array();
         u["usage"] = usage_json(o, spec.ids);
@@ -2582,7 +2899,8 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
 // POST /v1/responses -- stateless text and function-call subset.
 void handle_responses(const http::Request& q, http::Response* r, http::Stream* st) {
     json mutable_body = parse_body(q);
-    apply_overrides(&mutable_body, Api::Responses, r);
+    std::string model_id;
+    apply_overrides(&mutable_body, Api::Responses, r, &model_id);
     const json& body = mutable_body;
     json messages = normalize_responses_input(body);
     check_model_modalities(messages);
@@ -2681,7 +2999,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
         response["object"] = "response";
         response["created_at"] = created;
         response["status"] = status;
-        response["model"] = g_cfg.model;
+        response["model"] = model_id;
         response["output"] = output;
         response["parallel_tool_calls"] = parallel_tool_calls;
         response["max_output_tokens"] =
@@ -3158,6 +3476,7 @@ int main(int argc, char** argv) {
         else if (a == "--model") g_cfg.model = next();
         else if (a == "--text-only") g_cfg.text_only = true;
         else if (a == "--listen") g_cfg.listen = next();
+        else if (a == "--presets") g_cfg.presets_path = next();
         else if (a == "--overrides") g_cfg.overrides_path = next();  // "" = memory only
         else {
             fprintf(stderr,
@@ -3202,6 +3521,7 @@ int main(int argc, char** argv) {
             g_tcache.set_save_interval(std::atoi(s));
     }
     load_overrides();
+    load_presets();
 
     std::string err;
     const char* tokenizer_fallback = std::getenv("TOKENIZER_DIR");
@@ -3242,6 +3562,11 @@ int main(int argc, char** argv) {
     srv.on("GET", "/dashboard", handle_dashboard);
     srv.on("GET", "/v1/models", handle_models, inference_cors);
     srv.on("GET", "/health", handle_health);
+    srv.on("GET", "/kv", handle_kv);
+    srv.on("GET", "/admin/presets", handle_presets_get);
+    srv.on("POST", "/admin/presets", handle_presets_post);
+    srv.on("POST", "/admin/presets/delete", handle_presets_delete);
+    srv.on("POST", "/admin/presets/apply", handle_presets_apply);
     srv.on("GET", "/memory", handle_memory);
     srv.on("GET", "/cache", handle_cache);
     srv.on("GET", "/reqstat/summary", handle_reqstat_summary);
