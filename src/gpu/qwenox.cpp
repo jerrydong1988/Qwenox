@@ -144,8 +144,10 @@
 #include "../gguf.h"
 #include "../gguf_map.h"
 #include "../engine_net.h"
+#include "prefill_watch.h"
 #include "../ple_prefetch.h"
 #include "../kv_admission.h"
+#include "../kvstat.h"
 #include "../vision_memory.h"
 
 #include "parts/00_platform.inc"

@@ -48,12 +48,8 @@ __global__ void k_vit_layernorm(const float* x, float* y, const float* w,
   const float* xr = x + (uint64_t)row * N;
   float* yr = y + (uint64_t)row * N;
   __shared__ float red[256];
-  float s = 0, ss = 0;
-  for (int i = threadIdx.x; i < N; i += blockDim.x) {
-    float v = xr[i];
-    s += v;
-    ss += v * v;
-  }
+  float s = 0;
+  for (int i = threadIdx.x; i < N; i += blockDim.x) s += xr[i];
   red[threadIdx.x] = s;
   __syncthreads();
   for (int o = 128; o; o >>= 1) {
@@ -62,13 +58,18 @@ __global__ void k_vit_layernorm(const float* x, float* y, const float* w,
   }
   float mean = red[0] / N;
   __syncthreads();
+  float ss = 0;
+  for (int i = threadIdx.x; i < N; i += blockDim.x) {
+    float d = xr[i] - mean;
+    ss += d * d;
+  }
   red[threadIdx.x] = ss;
   __syncthreads();
   for (int o = 128; o; o >>= 1) {
     if (threadIdx.x < o) red[threadIdx.x] += red[threadIdx.x + o];
     __syncthreads();
   }
-  float var = red[0] / N - mean * mean;
+  float var = red[0] / N;
   float rstd = rsqrtf(var + eps);
   for (int i = threadIdx.x; i < N; i += blockDim.x)
     yr[i] = (xr[i] - mean) * rstd * w[i] + b[i];
@@ -337,6 +338,7 @@ k_vit_flash_wmma_db(const uint16_t* __restrict__ qg,
   const int nkt = (P + 63) / 64;
   uint4 kn[3], vn[3];
   stage(0, kn, vn);
+  __syncthreads();  // Finish clearing shared padding before writing the first tile.
   storeK(kn);
   storeV(vn);
   __syncthreads();

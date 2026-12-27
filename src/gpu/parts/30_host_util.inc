@@ -698,7 +698,26 @@ static void load_arena(const Checkpoint& ck) {
   fprintf(stderr, "weight arena: %.1f GiB (experts direct-read: %.1f GiB)\n",
           total / 1073741824.0, xbytes / 1073741824.0);
   uint8_t* arena = nullptr;
-  DALLOC(&arena, total);
+  // The Windows pool may be smaller than the entire weight set. Requesting
+  // all weights as one fallback would leave the preallocated pool unused.
+  // Each tensor must still be contiguous and start at a 256-byte boundary.
+#ifdef _WIN32
+  const size_t start = (g_devarena_off + 255) & ~size_t(255);
+  const bool split = g_devarena && (start > g_devarena_sz || total > g_devarena_sz - start);
+#else
+  constexpr bool split = false;
+#endif
+  if (!split) {
+    DALLOC(&arena, total);
+  } else {
+    fprintf(stderr, "weight arena: distributing weights across pool and overflow by tensor\n");
+  }
+  auto allocate_weight = [&](size_t offset, size_t size) -> uint8_t* {
+    if (!split) return arena + offset;
+    uint8_t* dst = nullptr;
+    DALLOC(&dst, (size + 255) & ~size_t(255));
+    return dst;
+  };
 
   // src = host view (mmap / synthetic). Windows: os_handle + foff = the file
   // range behind src for the unbuffered ReadFile path; nullptr = host memory
@@ -720,7 +739,7 @@ static void load_arena(const Checkpoint& ck) {
 #ifndef _WIN32
     if (is_experts(t.name)) continue;  // 已在上面登记 host 指针
 #endif
-    Job j{t.name, t.data, arena + off, t.data_size};
+    Job j{t.name, t.data, allocate_weight(off, t.data_size), t.data_size};
     for (auto& mp : ck.mappings())
       if (t.data >= mp.base && t.data < mp.base + mp.len) {
         j.os_handle = mp.os_handle;
@@ -728,7 +747,7 @@ static void load_arena(const Checkpoint& ck) {
         break;
       }
     jobs.push_back(j);
-    g_devtensor[t.name] = arena + off;
+    g_devtensor[t.name] = j.dst;
     off += (t.data_size + 255) & ~255ull;
   }
   for (GgExperts* g : ggx_arena) {
@@ -736,11 +755,11 @@ static void load_arena(const Checkpoint& ck) {
     for (int i = 0; i < 3; i++) {
       const gguf::Tensor* t = g->src[i];
       const gguf::File* f = (g == &g_ggx_mtp) ? g_gguf_mtp : g_gguf;
-      Job j{t->name, t->data, arena + off, (size_t)t->nbytes};
+      Job j{t->name, t->data, allocate_weight(off, (size_t)t->nbytes), (size_t)t->nbytes};
       j.os_handle = f->mappings()[t->shard].os_handle;
       j.foff = t->file_off;
       jobs.push_back(j);
-      *ptrs[i] = arena + off;
+      *ptrs[i] = j.dst;
       off += (t->nbytes + 255) & ~255ull;
     }
   }

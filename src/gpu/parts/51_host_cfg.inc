@@ -1948,6 +1948,8 @@ struct Turnstile {
 };
 
 struct Slot {
+  long long req_id = 0;
+  int prompt_tokens = 0, stage = 0;
   bool busy = false;
   bool abort = false;  // pool-overflow victim: fail at the next GPU acquire
   // MTP KV continuity: true after a spec-enabled turn (prefill tap capture
@@ -1973,6 +1975,75 @@ static uint64_t g_ticket = 0, g_seq = 0, g_use = 0;
 static std::atomic<uint64_t> g_conn_id{0};
 static thread_local int tl_slot = -1;  // slot of the GPU-owning worker
 static int g_reserve_decode = 4096;
+
+// Only the GPU owner reads mutable page tables. Control sockets read the copy.
+static void publish_kvstat_locked(const GpuModel& m) {
+  KvPoolSnap snap;
+  snap.nslots = m.nslots;
+  snap.slot_ctx = m.maxctx;
+  snap.page_tokens = KV_PAGE;
+  snap.cow_count = m.kv_cow_count;
+  snap.kv_type = m.qsa_kv_fp32 ? "fp32" : "bf16";
+  if (m.mtp_avail) snap.mtp_kv_type = snap.kv_type;
+  snap.rckpt_enabled = rckpt::g_on;
+  snap.rckpt_states = (int)rckpt::g_list.size();
+  snap.rckpt_cap = (int)rckpt::g_cap;
+  const int n = std::min(m.nslots, (int)g_slots.size());
+  snap.slots.resize((size_t)n);
+  std::vector<kvstat::SlotPagesView> views((size_t)n);
+  for (int i = 0; i < n; i++) {
+    const Slot& sl = g_slots[(size_t)i];
+    KvSlotSnap& dst = snap.slots[(size_t)i];
+    dst.slot = i;
+    dst.busy = sl.busy;
+    dst.req_id = sl.req_id;
+    dst.prompt_tokens = sl.prompt_tokens;
+    dst.max_tokens = m.maxctx;
+    dst.mtp_live = sl.mtp_live;
+    const int pos = (m.bound_ == i ? m.pos : m.slots_[(size_t)i].pos);
+    dst.tokens = sl.busy ? std::max(0, pos) : (int)sl.hist.size();
+    if (sl.busy) {
+      dst.stage = sl.stage == 1 ? "prefill" : (sl.stage == 2 ? "decode" : "busy");
+    } else {
+      const int mp = m.kv_paged ? m.slot_pages(i) : 0;
+      dst.stage = (mp > 0 || dst.tokens > 0) ? "cached" : "empty";
+    }
+    if (m.kv_paged) {
+      const KvSeqTable& kt = (m.bound_ == i ? m.kv_seq : m.slots_[(size_t)i].kv_seq);
+      views[(size_t)i] = {sl.busy, sl.reserved, kt.tab.data(), kt.mapped};
+    }
+  }
+
+  if (m.kv_paged) {
+    kvstat::compute_paged_breakdown(
+        m.kv_pool_pages, KV_PAGE,
+        m.kv_pool.ref.empty() ? nullptr : m.kv_pool.ref.data(),
+        views, &snap);
+  } else {
+    snap.paged = false;
+    snap.pool_pages = 0;
+    snap.pool_tokens = m.nslots * m.maxctx;
+    int used = 0;
+    for (int i = 0; i < n; i++) {
+      snap.slots[(size_t)i].mapped_tokens = snap.slots[(size_t)i].tokens;
+      used += snap.slots[(size_t)i].tokens;
+    }
+    snap.used_tokens = std::min(snap.pool_tokens, used);
+    snap.free_tokens = std::max(0, snap.pool_tokens - snap.used_tokens);
+  }
+  kvstat::publish(std::move(snap));
+}
+
+
+static void refresh_kvstat(const GpuModel& m, int slot, int stage) {
+  static thread_local auto last = std::chrono::steady_clock::time_point{};
+  const auto now = std::chrono::steady_clock::now();
+  if (now - last < std::chrono::milliseconds(50)) return;
+  last = now;
+  std::lock_guard<std::mutex> lock(g_sm);
+  g_slots[(size_t)slot].stage = stage;
+  publish_kvstat_locked(m);
+}
 
 // Idle slot for a prompt: the longest hist that is a strict prefix (live
 // continuation), else an empty slot, else the least recently used one whose
@@ -2182,6 +2253,10 @@ static int slot_admit(GpuModel& m, const std::vector<int>& ids, int max_tokens,
         sl.busy = true;
         sl.abort = false;
         sl.seq = ++g_seq;
+        sl.req_id = req;
+        sl.prompt_tokens = (int)ids.size();
+        sl.stage = 1;
+        publish_kvstat_locked(m);
         g_scv.notify_all();
         return s;
       }
@@ -2193,12 +2268,13 @@ static int slot_admit(GpuModel& m, const std::vector<int>& ids, int max_tokens,
   }
 }
 
-static void slot_leave(int s) {
+static void slot_leave(GpuModel& m, int s) {
   {
     std::lock_guard<std::mutex> lk(g_sm);
     g_slots[(size_t)s].busy = false;
     g_slots[(size_t)s].reserved = 0;
     g_slots[(size_t)s].last_use = ++g_use;
+    publish_kvstat_locked(m);
   }
   g_scv.notify_all();
 }
@@ -2389,13 +2465,14 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
   // Leaving: the slot turns idle while this worker still owns the GPU, so a
   // starving peer never sees a finished request as busy.
   struct Lease {
+    GpuModel& model;
     int s;
     ~Lease() {
       tl_slot = -1;
-      slot_leave(s);
+      slot_leave(model, s);
       g_turn.release();
     }
-  } lease{s};
+  } lease{m, s};
   Slot& sl = g_slots[(size_t)s];
   std::vector<int>& hist = sl.hist;
   bool& mtp_live = sl.mtp_live;
@@ -2721,6 +2798,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
     auto progress_last = std::chrono::steady_clock::time_point{};
     auto report_progress = [&](int64_t completed, int64_t estimated, bool done,
                                double elapsed_ms) {
+      refresh_kvstat(m, s, 1);
       if (!g.progress) return;
       const auto now = std::chrono::steady_clock::now();
       if (!done && completed != 0 &&
@@ -2733,7 +2811,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
                (long long)g.ids.size() - (long long)progress_total, elapsed_ms);
       c.send(pb);
     };
-    if (g.progress) {
+    {
       GpuModel::prefill_progress_sink() = [&](int64_t completed, int64_t estimated) {
         report_progress(completed, estimated, false,
             std::chrono::duration<double, std::milli>(
@@ -3010,6 +3088,7 @@ static void gen_one(GpuModel& m, Conn& c, GenReq g,
         }
         dl_tick();
         if (cancel) break;
+        refresh_kvstat(m, s, 2);
         m.yield_point();
       }
     if (dead) {  // client gone: no D line, no end-of-turn snapshot
@@ -3150,6 +3229,8 @@ static void conn_main(GpuModel& m, sockfd_t cfd, const kvsnap::Cfg& kvs) {
                                           : (m.mtp_avail ? 1 : 0),
                m.mtp_avail ? 1 : 0, m.nslots, m.maxctx, kv_pool_tokens);
       alive = c.send(ib);
+    } else if (verb == "KVSTAT") {
+      alive = c.send("KV " + kvstat::to_json(kvstat::snapshot()) + "\n");
     } else if (verb == "MEM") {
       EngineMemStats ms = memstats_snapshot();
       char mb[512];
@@ -3343,6 +3424,7 @@ static int run(GpuModel& m, const std::string& host, int port) {
   m.slots_init(eff_parallel());
   if (m.nslots > 1) memstats_log("slots");  // per-slot state allocated
   g_slots.assign((size_t)m.nslots, Slot{});
+  publish_kvstat_locked(m);
   if (m.nslots > 1) {
     m.kv_starve_fn = &starve;
     m.yield_fn = &yield_hook;

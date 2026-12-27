@@ -5548,7 +5548,17 @@ struct GpuModel {
   // estimated token count. hipEventQuery is non-blocking (hipErrorNotReady
   // is the expected answer for in-flight layers), so this never serializes
   // the pipeline the way the GDEC_PHASE sync profiling does.
-  void prog_print(int P, int last_recorded_layer) {
+  bool prog_ready(int layer) {
+    const auto rc = hipEventQuery(prog_ev[layer]);
+    if (rc == hipErrorNotReady) return false;
+    if (rc != hipSuccess) {
+      fprintf(stderr, "prefill HIP query error %d req=%lld slot=%d layer=%d\n",
+              (int)rc, (long long)prog_req, bound_, layer);
+      CK(rc);
+    }
+    return true;
+  }
+  void prog_print(int P, int last_recorded_layer, prefill_watch::Watch::Scope* observer = nullptr) {
     auto now = std::chrono::steady_clock::now();
     double iv = std::chrono::duration<double>(now - prog_last).count();
     if (iv < 1.0) return;
@@ -5556,10 +5566,11 @@ struct GpuModel {
     // Layers are recorded in order. Higher event slots still belong to an
     // earlier chunk (possibly another request) until this chunk records them.
     for (int k = last_recorded_layer; k >= 0; --k)
-      if (prog_ev[k] && hipEventQuery(prog_ev[k]) == hipSuccess) {
+      if (prog_ev[k] && prog_ready(k)) {
         done = k;
         break;
       }
+    if (observer) observer->progress(done, "layer");
     // done+1 of g_cfg.layers layers finished (L0 counts as one layer).
     double frac = double(done + 1) / g_cfg.layers;
     int64_t est = prog_base + (int64_t)(P * frac);
@@ -5585,12 +5596,35 @@ struct GpuModel {
   // the first fraction of a second of host time, then the host blocks on the
   // final readback. Real progress is therefore reported while WAITING for
   // the graph to drain — poll the last layer's event here at 1 s cadence.
-  void prog_wait(int P) {
-    if (!prog_ev[g_cfg.layers - 1]) return;
-    while (hipEventQuery(prog_ev[g_cfg.layers - 1]) == hipErrorNotReady) {
-      prog_print(P, g_cfg.layers - 1);
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  void prog_wait(int base, int P, const std::atomic<bool>* cancel, int* id) {
+    using namespace prefill_watch;
+    static Watch monitor([](const prefill_watch::State& state, Ms idle, bool fatal) {
+      fprintf(stderr, "prefill %s req=%lld slot=%d base=%d rows=%d layer=%d/%d "
+                      "stage=%s idle_ms=%lld cancelled=%d\n",
+              fatal ? "timeout" : "stall", state.req, state.slot, state.base,
+              state.rows, state.done, state.layers, state.stage,
+              (long long)idle.count(), (int)state.cancelled);
+      fflush(stderr);
+      if (fatal) {
+#ifdef _WIN32
+        TerminateProcess(GetCurrentProcess(), engine_net::kPrefillStallExit);
+#endif
+        std::_Exit(engine_net::kPrefillStallExit);
+      }
+    }, std::chrono::seconds(timeout_seconds(getenv("QWENOX_PREFILL_STALL_SEC"))));
+    Watch::Scope watch(monitor, {prog_req, bound_, base, P, g_cfg.layers}, cancel);
+    const int last = g_cfg.layers - 1;
+    if (last >= 0 && last < 64 && prog_ev[last]) {
+      while (!prog_ready(last)) {
+        prog_print(P, last, &watch);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
     }
+    watch.progress(last, "readback");
+    // Preserve the local MTP skip-head path. Cancellation still drains writes
+    // before the caller drops its temporary tokens or releases pages.
+    if (id) CK(hipMemcpy(id, d_argmax, sizeof(*id), hipMemcpyDeviceToHost));
+    else CK(hipStreamSynchronize(g_str));
   }
 
   static int mtp_prefill_tail_tokens() {
@@ -6037,7 +6071,7 @@ struct GpuModel {
       const auto wall_prepared = std::chrono::steady_clock::now();
       id = prefill_chunk(
           std::vector<int>(tokens.begin() + off, tokens.begin() + off + n),
-          base + off, final, quiet, skip_head, ple_ahead.get(), direct_mtp_tap, chunk_prefetch);
+          base + off, final, quiet, skip_head, ple_ahead.get(), direct_mtp_tap, chunk_prefetch, cancel);
       const auto wall_main = std::chrono::steady_clock::now();
       if (skip_head) ++skipped_heads;
       if (mtp_tap_capture && base + off >= mtp_tail_begin) {
@@ -6087,7 +6121,8 @@ struct GpuModel {
 
   int prefill_chunk(const std::vector<int>& tokens, int base = 0, bool final = true,
                     bool quiet = false, bool skip_head = false,
-                    PleLookahead* ple_ahead = nullptr, bool direct_mtp_tap = false, PleWinPrefetch* prefetch = nullptr) {
+                    PleLookahead* ple_ahead = nullptr, bool direct_mtp_tap = false, PleWinPrefetch* prefetch = nullptr,
+                    const std::atomic<bool>* cancel = nullptr) {
     int P = (int)tokens.size();
     if (P < 1 || base + P > maxctx || base < 0 || P > maxbatch_cap) {
       fprintf(stderr, "prefill_chunk: base=%d P=%d out of range "
@@ -6417,8 +6452,8 @@ struct GpuModel {
     profile_chunk.close_gpu_span();
     phase("final", TP);
     int id = -1;
-    if (final && prog_total > 0) prog_wait(P);
-    if (emit_head)
+    if (final && prog_total > 0) prog_wait(base, P, cancel, emit_head ? &id : nullptr);
+    else if (emit_head)
       CK(hipMemcpy(&id, d_argmax, 4, hipMemcpyDeviceToHost));
     else if (final)
       // prog_wait observes the last layer, not the later tap/state copies.
@@ -9448,7 +9483,7 @@ struct GpuModel {
   X(mrope_active_) X(rope_delta_) X(mrope_pos_) X(mrope_grids_) X(d_rdelta)   \
   X(img_inj) X(img_hash_) X(d_img_emb) X(img_emb_rows) X(img_emb_cap)         \
   X(mtp_tap_capture) X(spec_snap) X(ngram_verify_active) X(spec_fp32_active)                      \
-  X(prog_total) X(prog_base) X(prog_last_est) X(prog_req) X(prog_t0)          \
+  X(prog_ev) X(prog_total) X(prog_base) X(prog_last_est) X(prog_req) X(prog_t0)          \
   X(prog_last) X(last_spec_rounds) X(last_spec_commit) X(last_spec_rollbacks) \
   X(last_spec_proposed) X(live_spec_rounds) X(live_spec_commits)              \
   X(live_spec_proposed) X(g1_exec) X(g2_exec)                                 \
