@@ -9,6 +9,11 @@ from hashlib import sha256
 from threading import Lock
 from types import MappingProxyType
 
+if __package__:
+    from .read_policy import InvalidTurn, valid_read_paths
+else:
+    from read_policy import InvalidTurn, valid_read_paths
+
 
 def digest(data):
     return sha256(data).hexdigest()
@@ -103,6 +108,40 @@ class EditGuard:
             except Exception:
                 return self._stop("verification_failed")
             return reply
+
+    def read_batch(self, paths):
+        """Read serially under one lock. Publish no read receipts on partial failure."""
+        with self._lock:
+            paths = tuple(paths)
+            if self.stop_reason or not valid_read_paths(paths, self._history):
+                raise InvalidTurn("invalid read batch")
+            for k in paths:
+                self._read.pop(k, None)
+
+            def rejected(reason):
+                return [{"error": reason, "hint": "本批读取作废，未写入，请逐个重新读取。"}
+                        for _ in paths]
+
+            try:
+                versions = {k: self._snapshot(k) for k in paths}
+                for k in paths:
+                    result = self._dispatch("read_file", {"path": k})
+                    if result.get("ok") is not True:
+                        return rejected("batch_read_failed")
+                    if versions[k].decode("utf8").replace("\r\n", "\n") != result.get("content"):
+                        return rejected("version_changed")
+                if any(self._snapshot(k) != versions[k] for k in paths):
+                    return rejected("version_changed")
+            except (OSError, UnicodeError):
+                return rejected("batch_read_failed")
+            self._read.update({k: digest(v) for k, v in versions.items()})
+            try:
+                self._accept()
+            except Exception:
+                self._stop("verification_failed")
+                return rejected("verification_failed")
+            return [{"ok": True, "content": versions[k].decode("utf8").replace("\r\n", "\n")}
+                    for k in paths]
 
     def _edit(self, k, args):
         if set(args) != {"path", "old_string", "new_string"}:

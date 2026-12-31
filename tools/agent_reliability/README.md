@@ -161,10 +161,20 @@ result = run_edit_task(
   The client checks snapshots, but cannot make an external filesystem write
   atomic. Do not share a guard across conversations. Use an exclusive sandbox.
 - `request(body)` returns an HTTP status and a parsed, complete, non-streaming
-  Chat Completions envelope. Only a single completed call may dispatch. No
-  writes are attempted after truncation, a rejected turn, or a transport
-  exception. Rejected calls may use the bounded feedback policy. Optional
-  `first_read=True` names the first tool only; later calls stay automatic.
+  Chat Completions envelope. The default XML profile uses automatic tool
+  choice. For JSON file tasks offering `read_file`, the first request names
+  that tool. The model supplies the path. Later turns use automatic choice.
+  Set `first_read=False` for automatic choice throughout or `True` to request
+  a named first read in either format.
+- A completed turn may contain one call or up to four distinct allowlisted
+  reads. Set `allow_read_batch=False` for single-call mode. The API flag
+  `parallel_tool_calls` lets the model propose a batch. The client validates
+  the complete turn before dispatch and executes reads serially under the
+  task lock. A partial or stale batch gives no read permits for those files.
+  The host must expose side-effect-free reads. Mixed batches, multiple writes,
+  duplicate IDs within a batch, duplicate paths, ambiguous arguments and
+  truncated responses never dispatch a prefix. Existing write checks and
+  host-owned deletion authorization still apply to every individual edit.
 - A replay of the last successful edit against its own result, or a no-op,
   stops with `duplicate_write`. A proposal that would restore an earlier
   recorded version of that file stops with `write_oscillation`. Unexpected
@@ -194,4 +204,53 @@ automatically in external applications.
 ```text
 python -B tools/agent_reliability/test_edit_guard.py
 python -B tools/agent_reliability/test_code_action_guard.py
+```
+
+## Disposable DeepSeek Harness checks
+
+`harness_headless.run_headless` is a Windows test adapter for DSH headless
+(native registry, tested with 0.4.1-alpha.1). Use trusted UTF-8 fixtures,
+a new directory below a private scratch root, the installed CLI path and
+an isolated, unauthenticated Qwenox Flash Next loopback test port. Keep one
+writer per workspace. The caller owns the scratch directory and its cleanup.
+From the repository root a test can call the adapter as follows.
+
+```python
+from tools.agent_reliability.harness_headless import run_headless
+
+
+def check_client(cli_path, scratch_root, api_port, fmt):
+    outcome = run_headless(
+        cli_path, scratch_root / fmt, api_port,
+        {"src/range.py": b"def in_range(x, lo, hi):\n    return lo < x < hi\n"},
+        "Read src/range.py, make the lower bound inclusive using edit, then read it again.",
+        fmt, lambda files: b"lo <= x < hi" in files["src/range.py"],
+    )
+    assert outcome["completed"], outcome["failures"]
+    assert outcome["files"]["src/range.py"] == (
+        b"def in_range(x, lo, hi):\n    return lo <= x < hi\n"
+    )
+```
+
+The adapter creates a private profile and workspace, starts a loopback
+provider with a per-session token, and launches the installed CLI. Its
+model-facing prompt is specific to this one task. It checks the original
+user message, selects the native read/edit subset, enumerates fixture paths,
+and summarizes validated receipts without DSH's absolute workspace paths or
+unavailable tools. XML and JSON select the Qwenox tool-call format. The
+bridge buffers each non-streaming response before emitting SSE to DSH.
+DSH performs the native operations. Each edit needs a matching full read
+and one unique nonempty replacement. This profile has no deletion grant.
+A failed or stale receipt stops the session. A trusted local verifier can
+send a labeled completion receipt to DSH after all current files are read.
+Check `completed` and the final files independently of CLI exit status.
+
+This is an opt-in native-tool integration test. It does not install a
+provider, change desktop or PTC defaults, provide transactional file locks,
+or support untrusted workspaces. Keep raw event logs private.
+Run the offline checks from the repository root.
+
+```text
+python -B tools/agent_reliability/test_read_policy.py
+python -B tools/agent_reliability/test_harness_policy.py
 ```

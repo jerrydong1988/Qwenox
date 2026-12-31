@@ -7,35 +7,37 @@ import json
 import time
 
 if __package__:
+    from .read_policy import InvalidTurn, admit, read_choice
     from .edit_guard import EditGuard
     from .tool_recovery import ToolRecovery
 else:
+    from read_policy import InvalidTurn, admit, read_choice
     from edit_guard import EditGuard
     from tool_recovery import ToolRecovery
 
 
 def run_edit_task(request, *, model, messages, tools, targets, snapshot, dispatch,
                   verify, fmt="xml", confirmation=None, max_turns=10, max_tokens=384,
-                  first_read=False):
+                  first_read=None, allow_read_batch=True):
     """Run one isolated task; only verified_complete is a success.
 
     request(payload) returns (status, decoded JSON) for a completed response.
-    Never replay transport exceptions or execute partial/parallel responses.
+    Only bounded, prevalidated reads may share a turn. Writes stay single.
     confirmation() is a trusted host callback, never a model argument.
     """
     if fmt not in ("xml", "json") or max_turns < 1 or max_tokens < 1:
         raise ValueError("invalid format or budget")
+    targets = tuple(targets)
+    has_read = any(t.get("function", {}).get("name") == "read_file" for t in tools)
     guard = EditGuard(targets, snapshot, dispatch, verify)
     history = list(messages)
     recovery = ToolRecovery(2)
     steps, errors = [], []
     finish = "limit"
     for turn in range(1, max_turns + 1):
-        choice = "auto"
-        if first_read and turn == 1:
-            choice = {"type": "function", "function": {"name": "read_file"}}
+        choice = read_choice(fmt, "read_file", turn == 1 and has_read, first_read)
         body = dict(model=model, messages=history.copy(), tools=tools, tool_choice=choice,
-                    tool_call_format=fmt, strict_tool_validation=True, parallel_tool_calls=False,
+                    tool_call_format=fmt, strict_tool_validation=True, parallel_tool_calls=allow_read_batch,
                     temperature=0, max_tokens=max_tokens, enable_thinking=False)
         approved = confirmation() if confirmation else None
         if approved:
@@ -72,29 +74,38 @@ def run_edit_task(request, *, model, messages, tools, targets, snapshot, dispatc
         if not calls:
             finish = "unverified_final"
             break
-        if len(calls) != 1 or ch["finish_reason"] != "tool_calls":
+        if ch["finish_reason"] != "tool_calls":
             finish = "invalid_batch"
             break
-        call = calls[0]
-        fn = call["function"]
-        args = json.loads(fn["arguments"])
-        step.update(tool=fn["name"], args=args)
-        result = guard.call(fn["name"], args)
-        step["result"] = result
-        if result.get("error"):
-            errors.append(result["error"])
-            step["error"] = result["error"]
+        try:
+            decoded = admit(calls, targets, allow_batch=allow_read_batch)
+        except InvalidTurn:
+            finish = "invalid_batch"
+            break
+        if len(decoded) == 1:
+            name, args = decoded[0]
+            results = [guard.call(name, args)]
+            step.update(tool=name, args=args, result=results[0])
+        else:
+            results = guard.read_batch([args["path"] for _, args in decoded])
+            step["batch"] = [dict(tool=n, args=a, result=v)
+                             for (n, a), v in zip(decoded, results)]
+        failures = [v["error"] for v in results if v.get("error")]
+        if failures:
+            errors.append(failures[0])
+            step["error"] = failures[0]
         if guard.stop_reason:
             finish = guard.stop_reason
             break
-        if result.get("error") == "client_denied":
+        if "client_denied" in failures:
             finish = "client_block"
             break
         if len(errors) >= 4:
             finish = "errors"
             break
-        history.extend([dict(role="assistant", content=step["text"], tool_calls=calls),
-                        dict(role="tool", tool_call_id=call["id"],
-                             content=json.dumps(result, ensure_ascii=False, separators=(",", ":")))])
+        history.append(dict(role="assistant", content=step["text"], tool_calls=calls))
+        for call, result in zip(calls, results):
+            history.append(dict(role="tool", tool_call_id=call["id"],
+                                content=json.dumps(result, ensure_ascii=False, separators=(",", ":"))))
     return dict(steps=steps, errors=errors, finish=finish, accepted=guard.accepted,
                 success=finish == "verified_complete")
