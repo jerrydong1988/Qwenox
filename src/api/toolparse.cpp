@@ -406,13 +406,9 @@ bool valid_schema(const json& schema, const std::string& path, json* details, in
     return true;
 }
 
-// A structured XML parameter is JSON. Inspect keys before ordered_json
-// collapses them. Keep object scopes separate, including in arrays.
-json strict_value(const std::string& raw, const std::vector<std::string>& types,
-                  const std::string& path, std::string* problem, std::string* location) {
-    // Untyped XML fields and declared strings are text, including "null" and "001".
-    if (types.empty() || std::find(types.begin(), types.end(), "string") != types.end())
-        return raw;
+// Inspect keys before ordered_json collapses them, including inside arrays.
+json checked_json(const std::string& raw, const std::string& path, std::string* problem,
+                  std::string* location, bool frame) {
     // Reject embedded NUL rather than letting a parser treat it as end-of-input.
     if (raw.find('\0') != std::string::npos) {
         *problem = "invalidJson";
@@ -426,6 +422,7 @@ json strict_value(const std::string& raw, const std::vector<std::string>& types,
         std::unordered_set<std::string> keys;
     };
     std::vector<Scope> stack;
+    size_t key_count = 0;
     using Event = json::parse_event_t;
     struct Stop {};
     auto inspect = [&](int depth, Event event, json& data) {
@@ -436,6 +433,10 @@ json strict_value(const std::string& raw, const std::vector<std::string>& types,
         if (event == Event::object_end || event == Event::array_end) {
             stack.pop_back();
         } else if (event == Event::key) {
+            if (frame && ++key_count > 4096) {
+                *problem = "keyLimit";
+                throw Stop{};
+            }
             auto& parent = stack.back();
             parent.key = data.get<std::string>();
             if (!parent.keys.insert(parent.key).second) {
@@ -460,6 +461,10 @@ json strict_value(const std::string& raw, const std::vector<std::string>& types,
         json value = json::parse(raw, inspect, false);
         if (!value.is_discarded()) return value;
     } catch (const Stop&) {
+        return nullptr;
+    }
+    if (frame) {
+        *problem = "invalidJson";
         return nullptr;
     }
     // Plain, unquoted XML text remains a string. Type mismatches are
@@ -539,7 +544,7 @@ std::string message_role(const json& message) {
 
 }  // namespace
 
-bool validate_schemas(const json& tools, json* details) {
+bool validate_schemas(const json& tools, json* details, bool check_parameters) {
     std::unordered_set<std::string> names;
     for (size_t i = 0; i < tools.size(); ++i) {
         const auto& fn = tools[i]["function"];
@@ -551,24 +556,37 @@ bool validate_schemas(const json& tools, json* details) {
             (*details)["keyword"] = "duplicateTool";
             return false;
         }
-        if (fn.contains("parameters") &&
+        if (check_parameters && fn.contains("parameters") &&
             !valid_schema(fn["parameters"], path + ".parameters", details, 0)) return false;
     }
     return true;
 }
 
-std::string ToolChoice::parser_prefix() const {
+std::string ToolChoice::parser_prefix(bool json_calls) const {
     if (!forced()) return {};
+    if (json_calls) {
+        std::string prefix = "<tool_call>\n";
+        if (!name.empty()) {
+            // Keep user-supplied names out of the control-token alphabet.
+            std::string escaped;
+            for (char c : quote_json(name)) {
+                if (c == '<') escaped += "\\u003c";
+                else escaped += c;
+            }
+            prefix += "{\"name\":" + escaped + ",\"arguments\":";
+        }
+        return prefix;
+    }
     std::string result = "<tool_call>\n<function=";
     if (!name.empty()) result += name + ">\n";
     return result;
 }
 
-std::string ToolChoice::prompt_suffix(bool thinking_enabled) const {
+std::string ToolChoice::prompt_suffix(bool thinking_enabled, bool json_calls) const {
     if (!forced()) return {};
     std::string result;
     if (thinking_enabled) result = "</think>\n\n";
-    result += parser_prefix();
+    result += parser_prefix(json_calls);
     return result;
 }
 
@@ -728,6 +746,7 @@ StreamParser::StreamParser(json tools, IdFactory make_id, bool enabled, Validati
       validation_(std::move(validation)) {}
 
 std::vector<Event> StreamParser::feed(std::string_view piece) {
+    if (validation_.json_calls && state_ == State::Broken) return {};
     buffer_.append(piece.data(), piece.size());
     return pump(false);
 }
@@ -803,7 +822,11 @@ bool StreamParser::finish_parameter(std::string raw, std::vector<Event>* events)
         if (validation_.strict) {
             const auto root = property_path("$", parameter_key_);
             std::string problem, path = root;
-            value = strict_value(raw, parameter_types_, root, &problem, &path);
+            if (parameter_types_.empty() ||
+                std::find(parameter_types_.begin(), parameter_types_.end(), "string") != parameter_types_.end())
+                value = raw;
+            else
+                value = checked_json(raw, root, &problem, &path, false);
             if (!problem.empty()) {
                 set_error("Invalid tool arguments at " + quote_json(path) + ": " + problem,
                           problem, path);
@@ -827,9 +850,54 @@ bool StreamParser::finish_parameter(std::string raw, std::vector<Event>* events)
     return true;
 }
 
-bool StreamParser::valid_call() {
-    json args = json::parse(current_.arguments + (argument_count_ == 0 ? "{}" : "}"),
-                            nullptr, false);
+bool StreamParser::valid_name(const std::string& name) {
+    if (!function_exists(tools_, name)) {
+        set_error("Unknown tool function: " + diagnostic_name(name), "unknownTool");
+    } else if ((validation_.strict || validation_.json_calls) && !validation_.parallel && next_index_) {
+        set_error("Multiple tool calls are disabled", "parallel_tool_calls");
+    } else if ((validation_.strict || validation_.json_calls) &&
+               !validation_.named.empty() && name != validation_.named) {
+        set_error("Unexpected named tool", "tool_choice");
+    } else {
+        return true;
+    }
+    error_details_["tool"] = bounded_text(name);
+    return false;
+}
+
+bool StreamParser::parse_json_call(const std::string& body) {
+    std::string problem, path = "$";
+    const json call = checked_json(body, "$", &problem, &path, true);
+    if (!problem.empty()) {
+        // Report argument paths relative to the arguments object, as for XML.
+        if (path.rfind("$.arguments.", 0) == 0 || path.rfind("$.arguments[", 0) == 0)
+            path.erase(1, sizeof(".arguments") - 1);
+        set_error("Invalid JSON tool call at " + quote_json(path) + ": " + problem, problem, path);
+        return false;
+    }
+    if (!call.is_object() || !call.contains("name") || !call["name"].is_string()) {
+        set_error("JSON tool call requires a function name", "framing", "$.name");
+        return false;
+    }
+    const auto& name = call["name"].get_ref<const std::string&>();
+    if (!valid_name(name)) return false;
+    current_.index = next_index_;
+    current_.name = name;
+    if (!call.contains("arguments") || !call["arguments"].is_object()) {
+        set_error("JSON tool call requires an arguments object", "argumentsObject", "$.arguments");
+        return false;
+    }
+    if (call.size() != 2) {
+        set_error("Unexpected JSON tool call envelope field", "additionalProperties");
+        return false;
+    }
+    if (!valid_call(call["arguments"])) return false;
+    current_.arguments = json_py::dumps(call["arguments"], false);
+    // Allocate the ID and publish only after the closing tag has also arrived.
+    return true;
+}
+
+bool StreamParser::valid_call(const json& args) {
     if (!args.is_object()) {
         set_error("Tool arguments for " + diagnostic_name(current_.name) +
                   " are not a valid JSON object.", "argumentsObject");
@@ -853,9 +921,15 @@ bool StreamParser::valid_call() {
 }
 
 bool StreamParser::finish_call(std::vector<Event>* events) {
-    if (!valid_call()) return false;
-    emit_arguments(argument_count_ == 0 ? "{}" : "}", events);
-    if (validation_.strict) {
+    if (validation_.json_calls) {
+        current_.id = make_id_ ? make_id_() : std::string();
+        ++next_index_;
+    } else {
+        const char* suffix = argument_count_ == 0 ? "{}" : "}";
+        if (!valid_call(json::parse(current_.arguments + suffix, nullptr, false))) return false;
+        emit_arguments(suffix, events);
+    }
+    if (validation_.strict || validation_.json_calls) {
         events->push_back(Event{EventType::CallStart, current_.index, current_.id, current_.name, {}});
         events->push_back(Event{EventType::ArgumentsDelta, current_.index, current_.id,
                                 current_.name, current_.arguments});
@@ -890,6 +964,10 @@ std::vector<std::string> StreamParser::schema_types(
 }
 
 bool StreamParser::can_resume_call() const {
+    // The resume stop is a literal closing tag. It is only safe outside
+    // JSON strings and after the full object has passed schema validation.
+    if (validation_.json_calls)
+        return enabled_ && !partial_ && error_.empty() && state_ == State::ToolTail;
     return enabled_ && !partial_ && error_.empty() && state_ != State::Broken &&
            (state_ != State::Text || buffer_.find(kToolOpen) != std::string::npos);
 }
@@ -905,8 +983,51 @@ std::vector<Event> StreamParser::pump(bool final) {
     while (true) {
         if (state_ == State::Broken) {
             partial_ = true;
-            if (final) buffer_.clear();
+            if (final || validation_.json_calls) buffer_.clear();
             break;
+        }
+
+        if (state_ == State::JsonBody) {
+            // Find the end of the outer object incrementally. Only the JSON
+            // parser decides validity; a tag inside a string is ordinary data.
+            while (json_offset_ < buffer_.size()) {
+                if (json_offset_ >= 1024 * 1024) {
+                    set_error("JSON tool call exceeds 1 MiB", "frameLimit");
+                    state_ = State::Broken;
+                    break;
+                }
+                char c = buffer_[json_offset_++];
+                if (json_string_) {
+                    if (json_escape_) json_escape_ = false;
+                    else if (c == '\\') json_escape_ = true;
+                    else if (c == '"') json_string_ = false;
+                    continue;
+                }
+                if (!json_depth_ && ascii_space(c)) continue;
+                if (!json_depth_ && c != '{') {
+                    set_error("Expected one JSON object inside tool_call", "framing");
+                    state_ = State::Broken;
+                    break;
+                }
+                if (c == '"') json_string_ = true;
+                else if (c == '{' || c == '[') {
+                    if (++json_depth_ > 64) {
+                        set_error("JSON tool call exceeds depth limit", "validationDepth");
+                        state_ = State::Broken;
+                        break;
+                    }
+                } else if ((c == '}' || c == ']') && --json_depth_ == 0) {
+                    state_ = parse_json_call(buffer_.substr(0, json_offset_))
+                        ? State::ToolTail : State::Broken;
+                    buffer_.erase(0, json_offset_);
+                    break;
+                }
+            }
+            if (state_ == State::JsonBody) {
+                if (final) state_ = State::Broken;
+                else break;
+            }
+            continue;
         }
 
         if (state_ == State::Text) {
@@ -931,6 +1052,18 @@ std::vector<Event> StreamParser::pump(bool final) {
             buffer_.erase(0, content_end);
             const size_t open_at = marker - content_end;
             size_t at = open_at + std::char_traits<char>::length(kToolOpen);
+            if (validation_.json_calls) {
+                if (next_index_ >= 64) {
+                    set_error("Too many JSON tool calls", "callLimit");
+                    state_ = State::Broken;
+                    continue;
+                }
+                buffer_.erase(0, at);
+                json_offset_ = json_depth_ = 0;
+                json_string_ = json_escape_ = false;
+                state_ = State::JsonBody;
+                continue;
+            }
             while (at < buffer_.size() && ascii_space(buffer_[at])) ++at;
             const std::string_view rest(buffer_.data() + at, buffer_.size() - at);
             if (rest.size() < std::char_traits<char>::length(kFunctionOpen)) {
@@ -954,24 +1087,12 @@ std::vector<Event> StreamParser::pump(bool final) {
                 state_ = State::Broken;
                 continue;
             }
-            if (!function_exists(tools_, buffer_.substr(at, close - at))) {
-                const std::string name = buffer_.substr(at, close - at);
-                set_error("Unknown tool function: " + diagnostic_name(name), "unknownTool");
-                error_details_["tool"] = bounded_text(name);
+            std::string name = buffer_.substr(at, close - at);
+            if (!valid_name(name)) {
                 state_ = State::Broken;
                 continue;
             }
-            const bool extra = !validation_.parallel && next_index_ != 0;
-            const bool unexpected = !validation_.named.empty() &&
-                                    buffer_.compare(at, close - at, validation_.named) != 0;
-            if (validation_.strict && (extra || unexpected)) {
-                set_error(extra ? "Multiple tool calls are disabled" : "Unexpected named tool",
-                          extra ? "parallel_tool_calls" : "tool_choice");
-                error_details_["tool"] = bounded_text(buffer_.substr(at, close - at));
-                state_ = State::Broken;
-                continue;
-            }
-            start_call(buffer_.substr(at, close - at), &events);
+            start_call(std::move(name), &events);
             buffer_.erase(0, close + 1);
             state_ = State::Between;
             continue;

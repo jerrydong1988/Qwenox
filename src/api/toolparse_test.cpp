@@ -423,6 +423,58 @@ int main() {
     check(strings.calls().size() == 1 && json::parse(strings.calls()[0].arguments)["path"] == "null",
           "declared string null stays text");
 
+    toolparse::Validation as_json;
+    as_json.json_calls = true;
+    auto frame = [](const std::string& s) { return "<tool_call>\n" + s + "\n</tool_call>"; };
+    auto bad_json = [&](const std::string& payload, const char* keyword) {
+        toolparse::StreamParser p(tools(), make_id, true, as_json);
+        check(p.feed(frame(payload)).empty() && p.finish().empty() &&
+              p.has_partial_call() && p.calls().empty() && !p.can_resume_call() &&
+              p.error_details()["keyword"] == keyword && p.error_details()["call_index"] == 0 &&
+              p.error().find("DO_NOT_ECHO") == std::string::npos, keyword);
+    };
+    bad_json(R"({"name":"write_file","arguments":{"path":"DO_NOT_ECHO","pa\u0074h":2}})", "duplicateParameter");
+    bad_json(R"({"name":"read_file","name":"write_file","arguments":{}})", "duplicateParameter");
+    bad_json(R"({"name":"read_file"})", "argumentsObject");
+    bad_json(R"({"name":"read_file","arguments":"{}"})", "argumentsObject");
+    bad_json(R"({"name":"read_file","arguments":null})", "argumentsObject");
+    bad_json(R"({"name":"write_file","arguments":{"mode":"7"}})", "type");
+    bad_json(R"({"name":"bogus","arguments":{}})", "unknownTool");
+    bad_json(R"({"name":"write_file","arguments":{},"extra":1})", "additionalProperties");
+    bad_json(R"({"name":"read_file","arguments":{},})", "invalidJson");
+    bad_json(R"(oops {"name":"read_file","arguments":{}})", "framing");
+    bad_json(R"({"name":"read_file","arguments":{}}{})", "framing");
+    bad_json(R"({"name":"read_file","arguments":{"a":)" + std::string(70, '['), "validationDepth");
+    bad_json(R"({"name":"read_file","arguments":{"a":")" + std::string(1024 * 1024, 'x'), "frameLimit");
+    json many = json::object();
+    for (int i = 0; i < 4100; ++i) many[std::to_string(i)] = i;
+    bad_json(json{{"name", "read_file"}, {"arguments", many}}.dump(), "keyLimit");
+
+    const json json_args = {{"content", body + " escaped \\\" }</tool_call> 中文"},
+                            {"mode", 7}, {"flag", true}, {"items", {1, nullptr, 3}}};
+    const auto object = json{{"name", "write_file"}, {"arguments", json_args}}.dump();
+    const auto complete = frame(object);
+    toolparse::StreamParser chunks(tools(), make_id, true, as_json);
+    bool early = false;
+    for (size_t i = 0; i + 1 < complete.size(); ++i)
+        if (!chunks.feed(std::string_view(complete).substr(i, 1)).empty()) early = true;
+    auto received = chunks.feed(">");
+    check(!early && received.size() == 3 && received[0].id == received[2].id &&
+          json::parse(received[1].data) == json_args && chunks.finish().empty() &&
+          chunks.calls().size() == 1, "JSON 128 KiB bytewise, escaped closer and typed arguments");
+    toolparse::StreamParser partial_json(tools(), make_id, true, as_json);
+    partial_json.feed("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"x\":\"abc");
+    check(!partial_json.can_resume_call() && partial_json.finish().empty() &&
+          partial_json.has_partial_call(), "never resume inside JSON payload");
+    toolparse::StreamParser full_json(tools(), make_id, true, as_json);
+    full_json.feed("<tool_call>" + object);
+    check(full_json.calls().empty() && full_json.can_resume_call() &&
+          full_json.feed("</tool_call>").size() == 3, "resume validated JSON missing only closing tag");
+    toolparse::StreamParser limit(tools(), make_id, true, as_json);
+    for (int i = 0; i < 65; ++i) limit.feed(frame(R"({"name":"read_file","arguments":{}})"));
+    check(limit.calls().size() == 64 && limit.error_details()["keyword"] == "callLimit",
+          "bounded number of JSON calls");
+
     std::puts("RESULT PASS");
     return 0;
 }

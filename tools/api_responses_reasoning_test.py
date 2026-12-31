@@ -39,7 +39,7 @@ def wire(port):
 
 
 @contextmanager
-def server(api, slots, *, trace_dir=None):
+def server(api, slots, *, trace_dir=None, template=None):
     ep, ap = free_port(), free_port()
     while ep == ap:
         ap = free_port()
@@ -58,6 +58,8 @@ def server(api, slots, *, trace_dir=None):
             "{{ c.function.arguments.get('input', '') }}{% endfor %}<|im_end|>"
             "{% endfor %}<|im_start|>assistant\n"
             "{% if enable_thinking %}<think>{% endif %}", encoding='utf8')
+        if template is not None:
+            (root / 'tokenizer/chat_template.jinja').write_text(template, encoding='utf8')
         env = {k: v for k, v in os.environ.items() if not k.startswith(('GDEC_', 'QWENOX_'))}
         env.update(GDEC_API_TOKCACHE_FILE='', GDEC_API_TOKCACHE='0',
                    GDEC_API_ADMIN_KEY='', GDEC_REQSTAT='0', ROPE_FACTOR='1')

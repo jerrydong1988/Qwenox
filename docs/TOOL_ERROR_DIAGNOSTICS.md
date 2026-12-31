@@ -3,6 +3,64 @@
 API 继续以 `invalid_tool_call` 报告模型生成的非法工具调用。默认模式保留兼容行为，
 不改变工具校验、流式发送顺序、失败状态或输出预算分类，也不执行工具、自动改写参数或重试。
 
+## 可选 JSON 工具格式
+
+Chat Completions 和 Responses 的请求顶层可指定 `"tool_call_format": "json"`。
+省略该字段或填 `"xml"` 使用原有 XML 工具格式。其余取值返回 HTTP 400。
+Messages 保持 XML，不接受 JSON 格式。此选项只改变模型提示、历史调用回放和生成内容的解析。
+客户端仍读取 Chat 的 `message.tool_calls`、Responses 的 `function_call` 以及各自原有的流式事件。
+
+以下为 Chat 请求示例。严格校验是独立选项，可按需要开启。
+
+```json
+{
+  "messages": [{"role":"user","content":"查询杭州天气"}],
+  "tool_call_format": "json",
+  "strict_tool_validation": true,
+  "tools": [{
+    "type": "function",
+    "function": {
+      "name": "weather",
+      "parameters": {
+        "type": "object", "required": ["city"],
+        "properties": {"city": {"type": "string"}},
+        "additionalProperties": false
+      }
+    }
+  }]
+}
+```
+
+模型每次调用应独立生成一个块。下列内容是模型内部格式，不是客户端的请求体。
+
+```text
+<tool_call>
+{"name":"weather","arguments":{"city":"杭州"}}
+</tool_call>
+```
+
+- 每个块只接受一个含 name 与 arguments 的对象。无参函数使用空对象。拒绝多余外层字段、
+  重复键、字符串化参数对象、非法 JSON、未知工具和错误的指定工具。模型输出保留 JSON 类型，
+  不通过 XML 转换数字或布尔值。沿用当前参数校验器；只有开启严格选项才预检不支持的 Schema 规则。
+- 工具名不得重复。支持 auto、none、required 和指定函数。设置
+  `parallel_tool_calls: false` 后最多允许一次调用。每个响应最多 64 次 JSON 调用，
+  每帧 JSON 主体最多 1 MiB、嵌套 64 层、累计 4096 个对象键。
+- 解析器增量识别字符串与转义。完整对象通过校验且结束标记到达后才发送工具事件。
+  普通文本仍可流式输出。每个有效调用独立提交，后续错误不会撤回之前的合法调用。
+  不从错误片段中猜测下一次调用，也不自动降级到 XML。仅完整且已验证的对象缺失结束标记时
+  可进入原有一次续写流程，仍受预算、停止序列及强制选择等限制。
+- 标准构建使用内置提示。35B 构建需要能按 tool_call_format 切换格式、渲染工具说明与历史的
+  Jinja 模板。缺少变量、仍输出 XML 函数标记、或启用工具时缺少调用标记的模板会被拒绝。
+  该检查只筛查明显的不匹配，无法保证任意自定义模板或模型都能正确生成调用。
+  不支持时请省略该字段，继续使用默认路径。
+
+回归测试使用本机临时端口及双槽模拟引擎。第二条命令还验证不兼容模板的拒绝行为。
+
+```text
+python tools/api_json_tools_test.py --api build/qwenox-win.exe
+python tools/api_json_tools_test.py --api build/qwenox-api-35b-win.exe --jinja
+```
+
 ## 可选的请求级严格校验
 
 在 Chat Completions、Responses 或 Messages 的请求顶层加入

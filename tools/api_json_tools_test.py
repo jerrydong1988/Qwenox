@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Exercise JSON inside tool_call tags; public HTTP and SSE envelopes stay native."""
+import argparse
+import json
+from concurrent.futures import ThreadPoolExecutor
+from api_regression_test import request
+from api_responses_reasoning_test import frames, server, wire
+
+CHAT = '/v1/chat/completions'
+RESP = '/v1/responses'
+ARGS = {'text': '中文 "quote" \\ </tool_call> }', 'n': 7, 'list': [False, None]}
+WRITE = dict(name='write', parameters={
+    'type': 'object', 'required': ['text'], 'additionalProperties': False,
+    'properties': {'text': {'type': 'string'}, 'n': {'type': 'integer'}, 'list': {'type': 'array'}}})
+PING = dict(name='ping', parameters={'type': 'object', 'additionalProperties': False})
+# Model-provided template with explicit format selection, used only by the Jinja build.
+TEMPLATE = """{% if tools %}{% if tool_call_format == 'json' %}<tool_call>{"name":"write","arguments":{}}</tool_call>
+{% else %}<tool_call><function=write></function></tool_call>{% endif %}{% endif %}
+{% for m in messages %}{{ m.content }}{% for c in m.get('tool_calls', []) %}
+{% if tool_call_format == 'json' %}<tool_call>{{ c.function | tojson }}</tool_call>{% endif %}
+{% endfor %}{% endfor %}<|im_start|>assistant
+"""
+
+
+def payload(path, case, stream, **kwargs):
+    tools = [dict(type='function', function=f) if path == CHAT else dict(type='function', **f)
+             for f in (WRITE, PING)]
+    b = dict(model='test', seed=717200 + case, temperature=0.5, enable_thinking=False,
+             tools=tools, stream=stream, tool_call_format='json')
+    if path == CHAT:
+        b.update(messages=[{'role': 'user', 'content': 'test'}], max_tokens=1024)
+    else:
+        b.update(input='test', max_output_tokens=1024)
+    b.update(kwargs)
+    return b
+
+
+def check(base, path, case, stream, expected=None, error=None, index=0, **kw):
+    status, mime, raw = request(base, path, payload(path, case, stream, **kw))
+    assert b'private-value' not in raw
+    assert status == 200 or (error and path == CHAT and status == 502), (case, status, raw[:600])
+    sse = stream and status == 200
+    if sse:
+        assert 'event-stream' in mime
+    rows = frames(raw) if sse else [json.loads(raw)]
+    terminal = rows[-1]
+    if error:
+        errors = [r.get('error') or r.get('response', {}).get('error') for r in rows]
+        err, = [e for e in errors if e]
+        assert err['code'] == 'invalid_tool_call', err
+        assert err['details']['keyword'] == error and err['details']['call_index'] == index, err
+        if not index:
+            assert all(k not in raw for k in (b'"tool_calls"', b'"function_call"', b'arguments.delta'))
+        elif sse:
+            if path == CHAT:
+                deltas = [t for e in rows for c in e.get('choices', [])
+                          for t in c['delta'].get('tool_calls', [])]
+                assert deltas and {t['index'] for t in deltas} == {0}
+            else:
+                added = [e for e in rows if e['type'] == 'response.output_item.added'
+                         and e['item']['type'] == 'function_call']
+                assert len(added) == 1
+        if path == RESP:
+            assert (terminal.get('response') or terminal)['status'] == 'failed'
+        return
+    calls = []
+    if path == RESP:
+        if sse:
+            assert [r['sequence_number'] for r in rows] == list(range(len(rows)))
+            assert terminal['type'] == ('response.incomplete' if case == 10 else 'response.completed')
+            terminal = terminal['response']
+        assert terminal['status'] == ('incomplete' if case == 10 else 'completed')
+        for item in terminal['output']:
+            if item['type'] != 'function_call':
+                continue
+            if sse:
+                events = [r for r in rows if r.get('item_id') == item['id']]
+                parts = [r['delta'] for r in events if r['type'] == 'response.function_call_arguments.delta']
+                done, = [r for r in events if r['type'] == 'response.function_call_arguments.done']
+                assert ''.join(parts) == done['arguments'] == item['arguments']
+            calls.append((item['call_id'], item['name'], json.loads(item['arguments'])))
+    else:
+        choices = [c for row in rows for c in row.get('choices', [])]
+        finishes = [c['finish_reason'] for c in choices if c.get('finish_reason')]
+        assert finishes == ['length' if case == 10 else 'tool_calls' if expected else 'stop'], finishes
+        if sse:
+            assert raw.rstrip().endswith(b'[DONE]')
+            grouped = {}
+            for c in choices:
+                for tc in c['delta'].get('tool_calls', []):
+                    i, f = tc['index'], tc['function']
+                    if 'name' in f:
+                        assert i == len(grouped)
+                        grouped[i] = [tc['id'], f['name'], '']
+                    grouped[i][2] += f['arguments']
+            calls = [(i, name, json.loads(args)) for i, name, args in grouped.values()]
+        else:
+            calls = [(c['id'], c['function']['name'], json.loads(c['function']['arguments']))
+                     for c in choices[0]['message'].get('tool_calls', [])]
+    assert [(n, a) for _, n, a in calls] == (expected or []), (path, case, calls)
+    assert all(i for i, _, _ in calls) and len({i for i, _, _ in calls}) == len(calls)
+    return calls
+
+
+def prompt(ep):
+    ids, = wire(ep)
+    return bytes(t - 1024 for t in ids if 1024 <= t < 1280).decode()
+
+
+def checks(base, ep):
+    good = [('write', ARGS)]
+    xml = [('write', {'text': 'xml'})]
+    for path in (CHAT, RESP):
+        wire(ep)
+        explicit = payload(path, 9, False, tool_call_format='xml')
+        del explicit['tool_call_format']
+        assert request(base, path, explicit)[0] == 200
+        default_prompt = prompt(ep)
+        check(base, path, 9, False, xml, tool_call_format='xml')
+        assert prompt(ep) == default_prompt and '<function=' in default_prompt
+        check(base, path, 0, False, good)
+        instructions = prompt(ep)
+        assert '<tool_call>' in instructions and '"arguments"' in instructions and '<function=' not in instructions
+        # Round trip assistant history; arguments must not turn into a quoted JSON string.
+        old = {'name': 'write', 'arguments': '{"text":"history-unique"}'}
+        if path == CHAT:
+            history = dict(messages=explicit['messages'] + [
+                dict(role='assistant', content='', tool_calls=[dict(type='function', id='old', function=old)]),
+                dict(role='tool', tool_call_id='old', content='done'), dict(role='user', content='next')])
+        else:
+            history = dict(input=[dict(role='user', content='start'),
+                                  dict(type='function_call', call_id='old', **old),
+                                  dict(type='function_call_output', call_id='old', output='done'),
+                                  dict(role='user', content='next')])
+        check(base, path, 0, False, good, **history)
+        previous = prompt(ep).split('<tool_call>')[-1].split('</tool_call>')[0]
+        assert json.loads(previous)['arguments'] == {'text': 'history-unique'}, previous
+        for invalid in ('yaml', 1, None, {}):
+            assert request(base, path, payload(path, 0, False, tool_call_format=invalid))[0] == 400
+        assert not wire(ep)
+        for stream in (False, True):
+            check(base, path, 0, stream, good, strict_tool_validation=True)
+            check(base, path, 1, stream, good + [('ping', {})])
+            check(base, path, 1, stream, error='parallel_tool_calls', index=1, parallel_tool_calls=False)
+            check(base, path, 6, stream, tool_choice='none')
+            check(base, path, 10, stream)
+            wire(ep)
+            check(base, path, 16, stream, good)
+            assert len(wire(ep)) == 2  # exactly one continuation for a missing closing tag
+            check(base, path, 17, stream, error='framing')
+            assert len(wire(ep)) == 1  # an unfinished string cannot be safely resumed
+            check(base, path, 3, stream, error='duplicateParameter')
+            assert len(wire(ep)) == 1
+            choice = dict(type='function', name='write')
+            if path == CHAT:
+                choice = dict(type='function', function=dict(name='write'))
+            wire(ep)
+            check(base, path, 7, stream, good, tool_choice=choice)
+            assert prompt(ep).endswith('<tool_call>\n{"name":"write","arguments":')
+            check(base, path, 8, stream, good, tool_choice='required')
+            assert prompt(ep).endswith('<tool_call>\n')
+            check(base, path, 14, stream, error='tool_choice', index=1, tool_choice=choice)
+            for case, keyword in [(2, 'required'), (3, 'duplicateParameter'), (4, 'unknownTool'),
+                                  (5, 'required'), (9, 'framing'), (11, 'type'), (15, 'framing')]:
+                check(base, path, case, stream, error=keyword, index=int(case == 5))
+            check(base, path, 0, stream, error='framing', tool_call_format='xml',
+                  strict_tool_validation=True)
+    msg = dict(model='test', messages=[dict(role='user', content='test')], max_tokens=512,
+               tool_call_format='json')
+    assert request(base, '/v1/messages', msg)[0] == 400
+    # Both requests have to be inside the fake engine at the same time.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for first, second in [(CHAT, RESP), (RESP, CHAT), (CHAT, CHAT), (RESP, RESP)]:
+            for a, b in [(False, False), (True, True), (False, True), (True, False)]:
+                left = pool.submit(check, base, first, 12, a, good, strict_tool_validation=True)
+                right = pool.submit(check, base, second, 13, b, xml, tool_call_format='xml')
+                assert left.result()[0][0] != right.result()[0][0]
+    print('PASS JSON and XML, Chat/Responses, SSE, history, invalid frames, 16 concurrent pairs')
+
+
+if __name__ == '__main__':
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--api', required=True)
+    ap.add_argument('--jinja', action='store_true')
+    args = ap.parse_args()
+    if args.jinja:
+        with server(args.api, 2) as (base, ep):
+            assert request(base, CHAT, payload(CHAT, 0, False))[0] == 400
+            assert not wire(ep)
+        xml_only = '{# tool_call_format #}<tool_call><function=write></function></tool_call>'
+        with server(args.api, 2, template=xml_only) as (base, ep):
+            assert request(base, RESP, payload(RESP, 0, False))[0] == 400
+            assert not wire(ep)
+    with server(args.api, 2, template=TEMPLATE if args.jinja else None) as (base, ep):
+        checks(base, ep)

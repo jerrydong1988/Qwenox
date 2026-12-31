@@ -27,6 +27,7 @@ TRACE = []
 TRACE_LOCK = threading.Lock()
 IDS_LOG = []  # Test-only wire evidence for count/literal-range requests.
 RESUME_LOG = []
+JSON_PAIR = threading.Barrier(2)
 
 
 def handle(conn):
@@ -244,6 +245,45 @@ def handle(conn):
                 tokens = [1024 + b for b in text.encode()][:cap]
                 for token in tokens:
                     send_line(conn, f"T {req} {token} -0.1")
+                send_line(conn, f"D {req} {reason} {n_ids} {len(tokens)} 1.0 2.0 0 0 0 0 0")
+                continue
+            # Distinct seeds let tests reconstruct raw frames independently of the
+            # API. The barrier requires two simultaneous GENs, not just two clients.
+            if 717200 <= seed <= 717217:
+                if seed in (717212, 717213):
+                    JSON_PAIR.wait(timeout=6)
+                payload = {"text": '中文 "quote" \\ </tool_call> }', "n": 7, "list": [False, None]}
+                def obj(args, name="write"):
+                    return json.dumps({"name": name, "arguments": args}, ensure_ascii=False)
+
+                def wrap(data):
+                    return "<tool_call>\n" + data + "\n</tool_call>"
+
+                good = wrap(obj(payload))
+                open_call = good.removesuffix("</tool_call>")
+                bad = wrap(obj({"n": 7}))
+                xml = ("<tool_call>\n<function=write>\n<parameter=text>\nxml\n</parameter>\n"
+                       "</function>\n</tool_call>")
+                content = {
+                    0: good, 1: good + "\n" + wrap(obj({}, "ping")), 2: bad,
+                    3: wrap('{"name":"write","arguments":{"text":"private-value","text":"x"}}'),
+                    4: wrap(obj({}, "missing")), 5: good + bad, 6: "plain text",
+                    7: json.dumps(payload, ensure_ascii=False) + "}\n</tool_call>",
+                    8: obj(payload) + "\n</tool_call>", 9: xml,
+                    10: good.split('中文')[0], 11: wrap(obj({"text": "ok", "n": "7"})),
+                    12: good, 13: xml, 14: good + wrap(obj({}, "ping")),
+                    15: wrap('{"name":"ping","arguments":{}} trailing'),
+                    16: "</tool_call>" if prompt.endswith(open_call) else open_call,
+                    17: good.split('中文')[0],
+                }[seed - 717200]
+                if seed == 717214:
+                    content = content.split('"arguments": ', 1)[1]
+                tokens = [1024 + b for b in content.encode()][:int(fields[2])]
+                for pos, token in enumerate(tokens):
+                    send_line(conn, f"T {req} {token} -0.1")
+                    if seed in (717212, 717213) and pos == len(tokens) // 2:
+                        JSON_PAIR.wait(timeout=6)  # neither lane can finish before the other is mid-call
+                reason = "length" if seed == 717210 else "done"
                 send_line(conn, f"D {req} {reason} {n_ids} {len(tokens)} 1.0 2.0 0 0 0 0 0")
                 continue
             # api_tool_failure_test uses the byte-only synthetic tokenizer.

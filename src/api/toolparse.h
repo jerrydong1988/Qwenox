@@ -19,8 +19,8 @@ struct ToolChoice {
 
     bool tools_enabled() const { return mode != Mode::None; }
     bool forced() const { return mode == Mode::Required || mode == Mode::Named; }
-    std::string parser_prefix() const;
-    std::string prompt_suffix(bool thinking_enabled) const;
+    std::string parser_prefix(bool json_calls = false) const;
+    std::string prompt_suffix(bool thinking_enabled, bool json_calls = false) const;
 };
 
 // Convert Chat Completions or Responses tool definitions to the canonical
@@ -40,10 +40,11 @@ struct Validation {
     bool strict = false;
     bool parallel = true;
     std::string named;
+    bool json_calls = false;
 };
 
 // Check normalized definitions before rendering a prompt or starting inference.
-bool validate_schemas(const json& tools, json* details);
+bool validate_schemas(const json& tools, json* details, bool check_parameters = true);
 
 struct ToolCall {
     size_t index = 0;
@@ -65,7 +66,9 @@ struct Event {
 // Incremental parser for Qwen's
 // <tool_call><function=name><parameter=key>\nvalue\n</parameter>...</function>
 // format. The framing newlines are removed, but string values are not trimmed.
-// Declared string parameters stream before their closing tag arrives;
+// JSON mode accepts a single {"name": ..., "arguments": {...}} inside
+// each tool_call block. Only complete and validated calls produce events.
+// In default XML mode, declared string parameters stream before their closing tag arrives;
 // structured values wait for closure so schema coercion cannot change bytes
 // that were already sent to a client. Strict calls defer all tool events until validation.
 class StreamParser {
@@ -90,7 +93,7 @@ class StreamParser {
     const json& error_details() const { return error_details_; }
 
   private:
-    enum class State { Text, Between, Parameter, ToolTail, Broken };
+    enum class State { Text, Between, Parameter, JsonBody, ToolTail, Broken };
 
     std::vector<Event> pump(bool final);
     void emit_content(std::string text, std::vector<Event>* events);
@@ -99,7 +102,9 @@ class StreamParser {
     bool start_parameter(std::string key, std::vector<Event>* events);
     bool finish_parameter(std::string raw, std::vector<Event>* events);
     bool finish_call(std::vector<Event>* events);
-    bool valid_call();
+    bool valid_call(const json& args);
+    bool valid_name(const std::string& name);
+    bool parse_json_call(const std::string& body);
     void set_error(std::string message, const std::string& keyword,
                    const std::string& path = "$");
     std::vector<std::string> schema_types(const std::string& function,
@@ -110,6 +115,11 @@ class StreamParser {
     bool enabled_ = true;
     Validation validation_;
     State state_ = State::Text;
+    // Scan each byte once; the normal ToolTail state handles the closing tag.
+    size_t json_offset_ = 0;
+    size_t json_depth_ = 0;
+    bool json_string_ = false;
+    bool json_escape_ = false;
     std::string buffer_;
     std::string content_;
     std::vector<ToolCall> calls_;

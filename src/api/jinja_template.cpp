@@ -38,6 +38,12 @@ RenderResult render_jinja_chat_template(const std::string& source, const json* m
                                         const Options& opts) {
     RenderResult result;
     try {
+        // Never ask an XML-only model template to produce JSON calls.
+        const bool json_calls = opts.tool_call_format && *opts.tool_call_format == "json";
+        if (json_calls && source.find("tool_call_format") == std::string::npos) {
+            result.error = "This model template does not support tool_call_format=json";
+            return result;
+        }
         const jinja::program* program = compile_template(source);
         jinja::context ctx(source);
         if (messages != nullptr)
@@ -69,11 +75,17 @@ RenderResult render_jinja_chat_template(const std::string& source, const json* m
         jinja::runtime runtime(ctx);
         jinja::value_string parts =
             jinja::runtime::gather_string_parts(runtime.execute(*program));
+        // Inspect template literals only. A user mentioning XML in a message
+        // must not change whether the model's tool format is accepted.
+        std::string markup;
         for (const jinja::string_part& part : parts->val_str.parts) {
             if (part.val.empty()) continue;
             const size_t at = result.text.size();
             result.text += part.val;
-            if (!part.is_input()) continue;
+            if (!part.is_input()) {
+                if (json_calls) markup += part.val;
+                continue;
+            }
             const bool keep_plain = (part.mark & kAssistantInput) != 0;
             if (!result.literal.empty() && result.literal.back().end == at &&
                 result.literal.back().keep_plain == keep_plain) {
@@ -81,6 +93,12 @@ RenderResult render_jinja_chat_template(const std::string& source, const json* m
             } else {
                 result.literal.push_back({at, result.text.size(), keep_plain});
             }
+        }
+
+        if (json_calls && (markup.find("<function=") != std::string::npos ||
+                           (opts.tools && markup.find("<tool_call>") == std::string::npos))) {
+            result.error = "Expected a JSON tool_call template, not XML function markup";
+            return result;
         }
 
         const size_t turn = result.text.rfind("<|im_start|>assistant\n");

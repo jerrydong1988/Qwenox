@@ -27,11 +27,11 @@ int main() {
             if (const auto* src = pick("chat_template")) opts.jinja_source = &src->get_ref<const std::string&>();
             opts.preserve_reasoning = pick("preserve_reasoning");
             opts.auto_disable_thinking_with_tools = pick("auto_disable_thinking_with_tools");
-            opts.tool_call_format = pick("tool_call_format");
             opts.max_tool_arg_chars = pick("max_tool_arg_chars");
             opts.max_tool_response_chars = pick("max_tool_response_chars");
 #endif
             opts.tools = pick("tools");
+            opts.tool_call_format = pick("tool_call_format");
             opts.add_generation_prompt = pick("add_generation_prompt");
             opts.reasoning_effort = pick("reasoning_effort");
             opts.enable_thinking = pick("enable_thinking");

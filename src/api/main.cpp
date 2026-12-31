@@ -1156,21 +1156,19 @@ bool stream_wants_usage(const json& body) {
 
 chat_template::Options model_chat_options(const json& body) {
     chat_template::Options opts;
+    if (body.contains("tool_call_format")) opts.tool_call_format = &body["tool_call_format"];
 #ifdef QWENOX_QWEN4_API
     opts.jinja_source = &g_tok.chat_template();
     require_optional_boolean(body, "preserve_reasoning");
     require_optional_boolean(body, "auto_disable_thinking_with_tools");
     if (body.contains("preserve_reasoning")) opts.preserve_reasoning = &body["preserve_reasoning"];
     if (body.contains("auto_disable_thinking_with_tools")) opts.auto_disable_thinking_with_tools = &body["auto_disable_thinking_with_tools"];
-    if (body.contains("tool_call_format")) opts.tool_call_format = &body["tool_call_format"];
     for (const char* key : {"max_tool_arg_chars", "max_tool_response_chars"}) {
         if (body.contains(key) && (!body[key].is_number_integer() || body[key] < 0))
             http::fail(400, std::string(key) + " must be a non-negative integer");
     }
     if (body.contains("max_tool_arg_chars")) opts.max_tool_arg_chars = &body["max_tool_arg_chars"];
     if (body.contains("max_tool_response_chars")) opts.max_tool_response_chars = &body["max_tool_response_chars"];
-#else
-    (void)body;
 #endif
     return opts;
 }
@@ -1709,14 +1707,18 @@ ToolSetup parse_tool_setup(const json& body) {
         http::fail(400, error);
     if (body.contains("strict_tool_validation") && !body["strict_tool_validation"].is_boolean())
         http::fail(400, "strict_tool_validation must be a boolean");
-    if (body.value("strict_tool_validation", false)) {
+    if (body.contains("tool_call_format") && body["tool_call_format"] != "xml" &&
+        body["tool_call_format"] != "json")
+        http::fail(400, "tool_call_format must be xml or json");
+    result.validation.json_calls = body.contains("tool_call_format") && body["tool_call_format"] == "json";
+    result.validation.strict = body.value("strict_tool_validation", false);
+    if (result.validation.strict || result.validation.json_calls) {
         json details;
-        if (!toolparse::validate_schemas(result.tools, &details)) {
+        if (!toolparse::validate_schemas(result.tools, &details, result.validation.strict)) {
             const std::string message = "Invalid tool definition at " + details["path"].dump() +
                 ": " + details["keyword"].dump();
             http::fail(400, message, "invalid_request_error", "invalid_tool_schema", details);
         }
-        result.validation.strict = true;
         result.validation.parallel = bool_field(body, "parallel_tool_calls", true);
         result.validation.named = result.choice.name;
     }
@@ -2742,7 +2744,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
     chat_template::RenderResult rr = chat_template::render_chat_template(&messages, opts);
     if (!rr.ok) http::fail(400, rr.error);
     const bool thinking_enabled = rr.thinking_enabled;
-    rr.text += tool_setup.choice.prompt_suffix(thinking_enabled);
+    rr.text += tool_setup.choice.prompt_suffix(thinking_enabled, tool_setup.validation.json_calls);
 
     GenSpec spec;
     std::vector<size_t> starts;
@@ -2791,7 +2793,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
             split_reasoning(o.text, thinking_enabled, &reasoning, &answer);
         toolparse::StreamParser parser(
             tool_setup.tools, []() { return make_id("call_"); }, tool_setup.enabled(), tool_setup.validation);
-        parser.feed(tool_setup.choice.parser_prefix());
+        parser.feed(tool_setup.choice.parser_prefix(tool_setup.validation.json_calls));
         parser.feed(answer);
         parser.finish();
         // A malformed call after a normal model stop is not token exhaustion.
@@ -2859,7 +2861,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
         }
         return true;
     };
-    if (!dispatch_tool_events(parser.feed(tool_setup.choice.parser_prefix()))) return;
+    if (!dispatch_tool_events(parser.feed(tool_setup.choice.parser_prefix(tool_setup.validation.json_calls)))) return;
     auto on_wait = [&]() {
         if (st->disconnected()) return false;
         return send_frame(st, text_chunk("content", ""));
@@ -2954,7 +2956,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
     chat_template::RenderResult rr = chat_template::render_chat_template(&messages, opts);
     if (!rr.ok) http::fail(400, rr.error);
     const bool thinking_enabled = rr.thinking_enabled;
-    rr.text += tool_setup.choice.prompt_suffix(thinking_enabled);
+    rr.text += tool_setup.choice.prompt_suffix(thinking_enabled, tool_setup.validation.json_calls);
 
     GenSpec spec;
     std::vector<size_t> starts;
@@ -3049,7 +3051,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
             split_reasoning(o.text, thinking_enabled, &reasoning, &answer);
         toolparse::StreamParser parser(
             tool_setup.tools, []() { return make_id("call_"); }, tool_setup.enabled(), tool_setup.validation);
-        parser.feed(tool_setup.choice.parser_prefix());
+        parser.feed(tool_setup.choice.parser_prefix(tool_setup.validation.json_calls));
         parser.feed(answer);
         parser.finish();
 
@@ -3282,7 +3284,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
     ThinkSplitter splitter(thinking_enabled);
     toolparse::StreamParser parser(
         tool_setup.tools, []() { return make_id("call_"); }, tool_setup.enabled(), tool_setup.validation);
-    if (!dispatch_tool_events(parser.feed(tool_setup.choice.parser_prefix()))) return;
+    if (!dispatch_tool_events(parser.feed(tool_setup.choice.parser_prefix(tool_setup.validation.json_calls)))) return;
     auto on_wait = [&]() {
         if (st->disconnected()) return false;
         // No response item exists until generation starts, so use a standard
