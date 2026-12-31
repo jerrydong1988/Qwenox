@@ -228,6 +228,7 @@ class Renderer {
 
         // --- system / tools header ----------------------------------------
         // `tools and tools is iterable and tools is not mapping`
+        const bool json_calls = str_eq(opts_.tool_call_format, "json");
         const json* tools = opts_.tools;
         const bool tools_block =
             tools != nullptr && truthy(tools) && (tools->is_array() || tools->is_string());
@@ -257,7 +258,13 @@ class Renderer {
                 }
             }
             out += "\n</tools>";
-            out +=
+            if (json_calls) {
+                out += "\n\nWhen calling tools, emit one block per call, for example:\n"
+                       "<tool_call>\n{\"name\":\"example_function_name\",\"arguments\":{\"key\":\"value\"}}\n"
+                       "</tool_call>\nUse exactly two fields: name and arguments. "
+                       "Use a JSON object for arguments, including {} for no arguments. "
+                       "Include all required arguments. Do not wrap calls in Markdown.";
+            } else out +=
                 "\n\nIf you choose to call a function ONLY reply in the following format "
                 "with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n"
                 "<parameter=example_parameter_1>\nvalue_1\n</parameter>\n"
@@ -387,6 +394,18 @@ class Renderer {
                         if (!name->is_string()) {
                             raise(std::string("can only concatenate str (not \"") +
                                   py_type_name(*name) + "\") to str");
+                        }
+                        if (json_calls) {
+                            const json* args = get_attr(tc, "arguments");
+                            if (args && !args->is_object()) raise("Expected a tool arguments object.");
+                            if (tc_index) out += "\n";
+                            else if (!content.empty()) out += "\n\n";
+                            out += "<tool_call>\n";
+                            const json call = {{"name", *name}, {"arguments", args ? *args : json::object()}};
+                            append_content(out, json_py::dumps(call, false), false);
+                            out += "\n</tool_call>";
+                            ++tc_index;
+                            continue;
                         }
                         if (tc_index == 0) {
                             if (!content.empty()) {

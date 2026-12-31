@@ -63,19 +63,21 @@ int main() {
           "schema coercion");
 
     ids = 0;
-    toolparse::StreamParser bytewise(tools(), make_id);
+    json closed = tools();
+    closed[0]["function"]["parameters"]["additionalProperties"] = false;
+    toolparse::StreamParser bytewise(closed, make_id);
     std::string streamed_args;
     bool opened_before_close = false;
-    for (char c : raw) {
-        for (const auto& event : bytewise.feed(std::string(1, c))) {
+    for (size_t i = 0; i < raw.size(); ++i) {
+        for (const auto& event : bytewise.feed(std::string_view(raw).substr(i, 1))) {
             if (event.type == toolparse::EventType::ArgumentsDelta) streamed_args += event.data;
             if (event.type == toolparse::EventType::CallStart &&
-                raw.find("</function>") != std::string::npos)
+                i < raw.find("</function>"))
                 opened_before_close = true;
         }
     }
     bytewise.finish();
-    check(opened_before_close, "call opens incrementally");
+    check(opened_before_close, "closed non-edit XML call opens incrementally");
     check(bytewise.calls().size() == 1 && streamed_args == bytewise.calls()[0].arguments,
           "streamed arguments equal final JSON");
 
@@ -144,7 +146,7 @@ int main() {
           "CRLF framing preserves content");
 
     ids = 0;
-    toolparse::StreamParser partial(tools(), make_id);
+    toolparse::StreamParser partial(closed, make_id);
     std::string partial_args;
     const std::string unfinished =
         "<tool_call>\n<function=write_file>\n<parameter=content>\n" +
@@ -156,6 +158,11 @@ int main() {
         if (event.type == toolparse::EventType::ArgumentsDelta) partial_args += event.data;
     check(partial.has_partial_call() && partial.calls().empty(), "incomplete call state");
     check(partial_args.size() > 150, "incomplete string streams early");
+
+    toolparse::StreamParser open_partial(tools(), make_id);
+    check(open_partial.feed(unfinished).empty() && open_partial.can_resume_call() &&
+          open_partial.finish().empty() && open_partial.has_partial_call(),
+          "open XML call withholds partial strings even when the tool has typed properties");
 
     toolparse::StreamParser empty_partial(tools(), make_id);
     empty_partial.feed("<tool_call>\n<function=write_file>\n<parameter=content>\n");
@@ -255,6 +262,22 @@ int main() {
     validate({{"type","number"}}, "9223372036854775808", true, "large number avoids signed cast overflow");
     validate({{"type","string"},{"enum",json::array({"test","replace"})}}, "delete", false, "reject bad enum");
     validate({{"type","string"},{"enum",json::array({"test","replace"})}}, "test", true, "accept enum");
+    const json literal = json::parse(R"({"a":[{"x":1,"y":false},null],"b":"ok"})");
+    for (const char* keyword : {"const", "enum"}) {
+        const json constraint = {{keyword, std::string(keyword) == "const"
+                                           ? literal : json::array({nullptr, literal})}};
+        const json schema = {{"type", "object"}, {"allOf", json::array({constraint})}};
+        validate(schema, R"({"b":"ok","a":[{"y":false,"x":1},null]})", true,
+                 "object order is irrelevant at every level");
+        validate(schema, R"({"b":"ok","a":[null,{"x":1,"y":false}]})", false,
+                 "array order remains significant");
+        validate(schema, R"({"a":[{"x":"1","y":false},null],"b":"ok"})", false,
+                 "nested string and number remain distinct");
+        validate(schema, R"({"a":[{"x":1,"y":0},null],"b":"ok"})", false,
+                 "nested boolean and number remain distinct");
+        validate(schema, R"({"a":[{"x":1,"y":false},null],"c":"ok"})", false,
+                 "different keys with identical values are not equal");
+    }
     validate({{"type","object"},{"properties",{{"n",{{"type","integer"}}}}},
               {"required",json::array({"n"})},{"additionalProperties",false}},
              "{\"n\":\"secret-value\"}", false, "reject nested wrong type");
@@ -367,6 +390,213 @@ int main() {
     unicode_name.finish();
     check(unicode_name.has_partial_call() && unicode_name.error().size() < 200,
           "bounded UTF-8 diagnostic does not split or throw");
+    // Strict mode must not emit tool events before both the XML frame and
+    // the arguments have been validated, even with byte-oriented input.
+    const toolparse::Validation strict{true, true, {}};
+    auto wire = [](const std::string& key, const std::string& text) {
+        return "<tool_call>\n<function=write_file>\n<parameter=" + key + ">\n" +
+               text + "\n</parameter>\n</function>\n</tool_call>";
+    };
+    const std::string body(128 * 1024, 'x');
+    const std::string large = wire("content", body);
+    toolparse::StreamParser atomic(tools(), make_id, true, strict);
+    bool premature = false;
+    for (size_t i = 0; i + 1 < large.size(); ++i)
+        if (!atomic.feed(std::string_view(large).substr(i, 1)).empty()) premature = true;
+    check(!premature && atomic.calls().empty() && atomic.can_resume_call(),
+          "strict call waits for last delimiter byte");
+    auto events = atomic.feed(">");
+    check(events.size() == 3 && events[0].type == toolparse::EventType::CallStart &&
+          events[1].type == toolparse::EventType::ArgumentsDelta &&
+          events[2].type == toolparse::EventType::CallEnd &&
+          events[0].id == events[2].id && events[1].data == events[2].data &&
+          json::parse(events[1].data)["content"] == body && atomic.finish().empty(),
+          "128 KiB strict argument delivered intact in order");
+    auto reject_strict = [&](const std::string& key, const std::string& text,
+                             const char* keyword, const char* path) {
+        toolparse::StreamParser p(tools(), make_id, true, strict);
+        check(p.feed(wire(key, text)).empty() && p.finish().empty() && !p.can_resume_call() &&
+              p.calls().empty() && p.has_partial_call() && p.error_details()["keyword"] == keyword &&
+              p.error_details()["path"] == path && p.error_details()["call_index"] == 0,
+              keyword);
+    };
+    reject_strict("items", R"([{"a.b":1,"a\u002eb":2}])", "duplicateParameter", "$.items[0][\"a.b\"]");
+    reject_strict("items", std::string(70, '[') + std::string(70, ']'), "validationDepth", "$.items");
+    reject_strict("mode", "01", "type", "$.mode");
+    reject_strict("flag", "TRUE", "type", "$.flag");
+    reject_strict("flag", "1", "type", "$.flag");
+    reject_strict("items", "[True]", "type", "$.items");
+    toolparse::StreamParser truncated(tools(), make_id, true, strict);
+    check(truncated.feed("<tool_call>\n<function=write_file>\n<parameter=path>\nprivate").empty() &&
+          truncated.finish().empty() && truncated.error_details()["keyword"] == "framing",
+          "incomplete strict call emits no partial payload");
+    auto choice_tools = tools();
+    auto& props = choice_tools[0]["function"]["parameters"]["properties"];
+    props["mode"] = json::parse(R"({"oneOf":[{"type":"integer"},{"type":"null"}]})");
+    for (const std::string& text : {std::string("7"), std::string("null")}) {
+        toolparse::StreamParser p(choice_tools, make_id, true, strict);
+        p.feed(wire("mode", text));
+        p.finish();
+        check(p.calls().size() == 1 && json::parse(p.calls()[0].arguments)["mode"] == json::parse(text),
+              "strict oneOf accepts exactly one alternative");
+    }
+    toolparse::StreamParser strings(tools(), make_id, true, strict);
+    strings.feed(wire("path", "null"));
+    strings.finish();
+    check(strings.calls().size() == 1 && json::parse(strings.calls()[0].arguments)["path"] == "null",
+          "declared string null stays text");
+
+    toolparse::Validation as_json;
+    as_json.json_calls = true;
+    auto frame = [](const std::string& s) { return "<tool_call>\n" + s + "\n</tool_call>"; };
+    auto bad_json = [&](const std::string& payload, const char* keyword) {
+        toolparse::StreamParser p(tools(), make_id, true, as_json);
+        check(p.feed(frame(payload)).empty() && p.finish().empty() &&
+              p.has_partial_call() && p.calls().empty() && !p.can_resume_call() &&
+              p.error_details()["keyword"] == keyword && p.error_details()["call_index"] == 0 &&
+              p.error().find("DO_NOT_ECHO") == std::string::npos, keyword);
+    };
+    bad_json(R"({"name":"write_file","arguments":{"path":"DO_NOT_ECHO","pa\u0074h":2}})", "duplicateParameter");
+    bad_json(R"({"name":"read_file","name":"write_file","arguments":{}})", "duplicateParameter");
+    bad_json(R"({"name":"read_file"})", "argumentsObject");
+    bad_json(R"({"name":"read_file","arguments":"{}"})", "argumentsObject");
+    bad_json(R"({"name":"read_file","arguments":null})", "argumentsObject");
+    bad_json(R"({"name":"write_file","arguments":{"mode":"7"}})", "type");
+    bad_json(R"({"name":"bogus","arguments":{}})", "unknownTool");
+    bad_json(R"({"name":"write_file","arguments":{},"extra":1})", "additionalProperties");
+    bad_json(R"({"name":"read_file","arguments":{},})", "invalidJson");
+    bad_json(R"(oops {"name":"read_file","arguments":{}})", "framing");
+    bad_json(R"({"name":"read_file","arguments":{}}{})", "framing");
+    bad_json(R"({"name":"read_file","arguments":{"a":)" + std::string(70, '['), "validationDepth");
+    bad_json(R"({"name":"read_file","arguments":{"a":")" + std::string(1024 * 1024, 'x'), "frameLimit");
+    json many = json::object();
+    for (int i = 0; i < 4100; ++i) many[std::to_string(i)] = i;
+    bad_json(json{{"name", "read_file"}, {"arguments", many}}.dump(), "keyLimit");
+
+    const json json_args = {{"content", body + " escaped \\\" }</tool_call> 中文"},
+                            {"mode", 7}, {"flag", true}, {"items", {1, nullptr, 3}}};
+    const auto object = json{{"name", "write_file"}, {"arguments", json_args}}.dump();
+    const auto complete = frame(object);
+    toolparse::StreamParser chunks(tools(), make_id, true, as_json);
+    bool early = false;
+    for (size_t i = 0; i + 1 < complete.size(); ++i)
+        if (!chunks.feed(std::string_view(complete).substr(i, 1)).empty()) early = true;
+    auto received = chunks.feed(">");
+    check(!early && received.size() == 3 && received[0].id == received[2].id &&
+          json::parse(received[1].data) == json_args && chunks.finish().empty() &&
+          chunks.calls().size() == 1, "JSON 128 KiB bytewise, escaped closer and typed arguments");
+    toolparse::StreamParser partial_json(tools(), make_id, true, as_json);
+    partial_json.feed("<tool_call>{\"name\":\"read_file\",\"arguments\":{\"x\":\"abc");
+    check(!partial_json.can_resume_call() && partial_json.finish().empty() &&
+          partial_json.has_partial_call(), "never resume inside JSON payload");
+    toolparse::StreamParser full_json(tools(), make_id, true, as_json);
+    full_json.feed("<tool_call>" + object);
+    check(full_json.calls().empty() && full_json.can_resume_call() &&
+          full_json.feed("</tool_call>").size() == 3, "resume validated JSON missing only closing tag");
+    toolparse::StreamParser limit(tools(), make_id, true, as_json);
+    for (int i = 0; i < 65; ++i) limit.feed(frame(R"({"name":"read_file","arguments":{}})"));
+    check(limit.calls().size() == 64 && limit.error_details()["keyword"] == "callLimit",
+          "bounded number of JSON calls");
+
+    // Empty file replacement needs client confirmation. The parser must not
+    // release any prefix to streaming clients, even without strict validation.
+    json edits = json::parse(R"([{"type":"function","function":{"name":"edit_file","parameters":{
+        "type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},
+        "new_string":{"type":"string"}}}}}])");
+    const std::string erase =
+        "<tool_call>\n<function=edit_file>\n<parameter=path>\na.txt\n</parameter>\n"
+        "<parameter=old_string>\nprivate text\n</parameter>\n"
+        "<parameter=new_string>\n\n</parameter>\n</function>\n</tool_call>";
+    toolparse::StreamParser blocked(edits, make_id);
+    bool leaked = false;
+    for (char c : erase)
+        if (!blocked.feed(std::string_view(&c, 1)).empty()) leaked = true;
+    check(!leaked && blocked.finish().empty() && blocked.calls().empty() &&
+          blocked.has_partial_call() && !blocked.can_resume_call() &&
+          blocked.error_details()["keyword"] == "emptyReplacement" &&
+          blocked.error_details()["path"] == "$.new_string" &&
+          blocked.error_details().dump().find("private text") == std::string::npos,
+          "unconfirmed bytewise edit blocked with no events and no sensitive data");
+
+    std::string custom = erase;
+    custom.replace(custom.find("edit_file"), 9, "my_patch");
+    for (const char* schema : {
+             "null", "{}", R"({"type":"object","additionalProperties":true})",
+             R"({"additionalProperties":{"type":"string"}})",
+             R"({"properties":{"path":{"type":"string"}}})",
+             R"({"allOf":[{"type":"object"}]})", R"({"anyOf":[{}]})", R"({"oneOf":[{}]})",
+             R"({"patternProperties":{".*":{"type":"string"}},"additionalProperties":false})"}) {
+        json fn = {{"name", "my_patch"}};
+        if (std::string(schema) != "null") fn["parameters"] = json::parse(schema);
+        const json defs = json::array({{{"type", "function"}, {"function", fn}}});
+        toolparse::StreamParser denied(defs, make_id);
+        bool early_event = false;
+        for (char c : custom)
+            if (!denied.feed(std::string_view(&c, 1)).empty()) early_event = true;
+        check(!early_event && denied.finish().empty() && denied.calls().empty() &&
+              denied.error_details()["keyword"] == "emptyReplacement",
+              "unknown edit shape cannot publish any XML tool event");
+    }
+
+    // Ordinary content and a previous valid call have independent lifetimes.
+    json combined = closed;
+    combined.push_back(json::parse(R"({"type":"function","function":{"name":"my_patch"}})"));
+    toolparse::StreamParser mixed(combined, make_id);
+    auto plain = mixed.feed("ready");
+    check(plain.size() == 1 && plain[0].type == toolparse::EventType::Content,
+          "plain content streams without waiting for the next tool");
+    auto prior = mixed.feed(code_call);
+    check(!prior.empty() && mixed.calls().size() == 1 && mixed.feed(custom).empty() &&
+          mixed.finish().empty() && mixed.calls().size() == 1 &&
+          mixed.error_details()["call_index"] == 1,
+          "late rejection publishes no second call and preserves the first");
+
+    std::string safe = custom;
+    safe.insert(safe.rfind("\n</parameter>"), "updated");
+    toolparse::StreamParser delayed(combined, make_id);
+    check(delayed.feed(safe.substr(0, safe.size() - 1)).empty() && delayed.calls().empty(),
+          "open nonempty edit waits for the final delimiter byte");
+    const auto batch = delayed.feed(">");
+    check(batch.size() == 3 && batch[0].type == toolparse::EventType::CallStart &&
+          batch[1].type == toolparse::EventType::ArgumentsDelta &&
+          batch[2].type == toolparse::EventType::CallEnd && delayed.calls().size() == 1 &&
+          batch[1].data == delayed.calls()[0].arguments &&
+          json::parse(batch[1].data)["new_string"] == "updated" && delayed.finish().empty(),
+          "open nonempty edit publishes one complete validated call");
+
+    toolparse::StreamParser standalone(combined, make_id);
+    standalone.feed("<tool_call>\n<function=my_patch>\n<parameter=new_string>\n\n"
+                    "</parameter>\n</function>\n</tool_call>");
+    standalone.finish();
+    check(standalone.calls().size() == 1 &&
+          json::parse(standalone.calls()[0].arguments)["new_string"] == "",
+          "deferring an open schema must not turn standalone text into a deletion");
+
+    toolparse::Validation approved;
+    approved.confirmed_empty_edit = toolparse::EmptyEdit{"edit_file", "a.txt", "private text"};
+    toolparse::StreamParser once(edits, make_id, true, approved);
+    auto first_edit = once.feed(erase);
+    check(first_edit.size() == 3 && once.feed(erase).empty() &&
+          once.error_details()["call_index"] == 1 && once.calls().size() == 1,
+          "one deletion confirmation cannot cover a second edit");
+    toolparse::StreamParser wrong_tool(edits, make_id, true, [] {
+        toolparse::Validation v;
+        v.confirmed_empty_edit = toolparse::EmptyEdit{"another_tool", "a.txt", "private text"};
+        return v;
+    }());
+    check(wrong_tool.feed(erase).empty() && wrong_tool.has_partial_call(), "confirmation binds tool name");
+
+    toolparse::Validation json_edit;
+    json_edit.json_calls = true;
+    toolparse::StreamParser misplaced(edits, make_id, true, json_edit);
+    check(misplaced.feed(frame(R"({"name":"edit_file","arguments":{},"path":"a.txt","old_string":"x","new_string":"y"})")).empty() &&
+          misplaced.error_details()["keyword"] == "additionalProperties" && misplaced.calls().empty(),
+          "never flatten misplaced sibling arguments into an executable edit");
+    toolparse::StreamParser empty_object(edits, make_id, true, json_edit);
+    check(empty_object.feed(frame(R"({"name":"edit_file","arguments":{"path":"a.txt","old_string":"x","new_string":""}})")).empty() &&
+          empty_object.error_details()["keyword"] == "emptyReplacement" && !empty_object.can_resume_call(),
+          "JSON empty edit rejected before resume");
+
     std::puts("RESULT PASS");
     return 0;
 }

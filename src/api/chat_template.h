@@ -66,6 +66,7 @@ using json = nlohmann::ordered_json;
 // same as undefined — see note 3 above.
 struct Options {
     const json* tools = nullptr;
+    const json* tool_call_format = nullptr;
     const json* add_generation_prompt = nullptr;
     const json* reasoning_effort = nullptr;
     const json* enable_thinking = nullptr;
@@ -75,7 +76,6 @@ struct Options {
     const std::string* jinja_source = nullptr;
     const json* preserve_reasoning = nullptr;
     const json* auto_disable_thinking_with_tools = nullptr;
-    const json* tool_call_format = nullptr;
     const json* max_tool_arg_chars = nullptr;
     const json* max_tool_response_chars = nullptr;
 #endif

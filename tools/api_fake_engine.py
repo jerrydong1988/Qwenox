@@ -27,6 +27,7 @@ TRACE = []
 TRACE_LOCK = threading.Lock()
 IDS_LOG = []  # Test-only wire evidence for count/literal-range requests.
 RESUME_LOG = []
+JSON_PAIR = threading.Barrier(2)
 
 
 def handle(conn):
@@ -246,7 +247,107 @@ def handle(conn):
                     send_line(conn, f"T {req} {token} -0.1")
                 send_line(conn, f"D {req} {reason} {n_ids} {len(tokens)} 1.0 2.0 0 0 0 0 0")
                 continue
+            if 717230 <= seed <= 717251:
+                # Simulate exact edits in both model formats, one UTF-8 byte per token.
+                # 250/251 repeat custom XML/JSON case 8 with two live GENs.
+                paired = seed in (717250, 717251)
+                edit_seed = {717250: 717238, 717251: 717248}.get(seed, seed)
+                if paired:
+                    JSON_PAIR.wait(timeout=6)
+                n = (edit_seed - 717230) % 10
+                fn = "my_patch" if n == 8 else "edit_file"
+                args = {"path": "demo.txt", "old_string": "private-original", "new_string": ""}
+                if n == 1:
+                    args["new_string"] = "replacement"
+                elif n == 2:
+                    args["replace_all"] = True
+                elif n == 3:
+                    args["file_path"] = args.pop("path")
+                elif n == 4:
+                    args["old_string"] = "wrong-original"
+                elif n == 5:
+                    args["path"] = "other.txt"
+                elif n == 6:
+                    args["new_string"] = "   "
+                elif n == 9:
+                    args["confirmed_empty_edit"] = True
+                if edit_seed >= 717240:
+                    block = json.dumps({"name": fn, "arguments": args})
+                else:
+                    params = "".join(f"<parameter={k}>\n{str(v).lower() if isinstance(v, bool) else v}\n</parameter>\n"
+                                     for k, v in args.items())
+                    block = f"<function={fn}>\n{params}</function>"
+                answer = f"<tool_call>\n{block}\n</tool_call>"
+                if n == 7:
+                    answer += "\n" + answer
+                tokens = [1024 + b for b in answer.encode()][:int(fields[2])]
+                for pos, token in enumerate(tokens):
+                    send_line(conn, f"T {req} {token} -0.1")
+                    if paired and pos == len(tokens) // 2:
+                        JSON_PAIR.wait(timeout=6)
+                send_line(conn, f"D {req} done {n_ids} {len(tokens)} 1.0 2.0 0 0 0 0 0")
+                continue
+            # Distinct seeds let tests reconstruct raw frames independently of the
+            # API. The barrier requires two simultaneous GENs, not just two clients.
+            if 717200 <= seed <= 717217:
+                if seed in (717212, 717213):
+                    JSON_PAIR.wait(timeout=6)
+                payload = {"text": '中文 "quote" \\ </tool_call> }', "n": 7, "list": [False, None]}
+                def obj(args, name="write"):
+                    return json.dumps({"name": name, "arguments": args}, ensure_ascii=False)
+
+                def wrap(data):
+                    return "<tool_call>\n" + data + "\n</tool_call>"
+
+                good = wrap(obj(payload))
+                open_call = good.removesuffix("</tool_call>")
+                bad = wrap(obj({"n": 7}))
+                xml = ("<tool_call>\n<function=write>\n<parameter=text>\nxml\n</parameter>\n"
+                       "</function>\n</tool_call>")
+                content = {
+                    0: good, 1: good + "\n" + wrap(obj({}, "ping")), 2: bad,
+                    3: wrap('{"name":"write","arguments":{"text":"private-value","text":"x"}}'),
+                    4: wrap(obj({}, "missing")), 5: good + bad, 6: "plain text",
+                    7: json.dumps(payload, ensure_ascii=False) + "}\n</tool_call>",
+                    8: obj(payload) + "\n</tool_call>", 9: xml,
+                    10: good.split('中文')[0], 11: wrap(obj({"text": "ok", "n": "7"})),
+                    12: good, 13: xml, 14: good + wrap(obj({}, "ping")),
+                    15: wrap('{"name":"ping","arguments":{}} trailing'),
+                    16: "</tool_call>" if prompt.endswith(open_call) else open_call,
+                    17: good.split('中文')[0],
+                }[seed - 717200]
+                if seed == 717214:
+                    content = content.split('"arguments": ', 1)[1]
+                tokens = [1024 + b for b in content.encode()][:int(fields[2])]
+                for pos, token in enumerate(tokens):
+                    send_line(conn, f"T {req} {token} -0.1")
+                    if seed in (717212, 717213) and pos == len(tokens) // 2:
+                        JSON_PAIR.wait(timeout=6)  # neither lane can finish before the other is mid-call
+                reason = "length" if seed == 717210 else "done"
+                send_line(conn, f"D {req} {reason} {n_ids} {len(tokens)} 1.0 2.0 0 0 0 0 0")
+                continue
             # api_tool_failure_test uses the byte-only synthetic tokenizer.
+            if 717120 <= seed <= 717128:
+                def edit(value):
+                    return ("<tool_call>\n<function=edit>\n<parameter=new_string>\n" + value +
+                            "\n</parameter>\n</function>\n</tool_call>")
+
+                def payload(value):
+                    return edit("ok").replace("</function>", "<parameter=payload>\n" +
+                                              value + "\n</parameter>\n</function>")
+
+                good = edit("")
+                bad = "<tool_call>\n<function=edit>\n</function>\n</tool_call>"
+                other = good.replace("function=edit", "function=other")
+                variants = [good, bad, payload('[{"x":1,"\\u0078":2}]'),
+                            payload('[{"x":1},{"x":2}]'), payload('[{"x":"secret-value"}]'),
+                            good + bad, good + good, good.split("<function=edit>\n", 1)[1] + other,
+                            edit("  文本  ")]
+                tokens = [1024 + b for b in variants[seed - 717120].encode()]
+                for token in tokens:
+                    send_line(conn, f"T {req} {token} -0.1")
+                send_line(conn, f"D {req} done {n_ids} {len(tokens)} 1.0 2.0 0 0 0 0 0")
+                continue
             if 717100 <= seed <= 717116:
                 valid = "<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>"
                 unknown = valid.replace("read_file", "unknown_file")
