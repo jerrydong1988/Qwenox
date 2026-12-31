@@ -1,7 +1,57 @@
 # 工具调用错误诊断
 
-API 继续以 `invalid_tool_call` 报告模型生成的非法工具调用。本次改进只增加诊断，
+API 继续以 `invalid_tool_call` 报告模型生成的非法工具调用。默认模式保留兼容行为，
 不改变工具校验、流式发送顺序、失败状态或输出预算分类，也不执行工具、自动改写参数或重试。
+
+## 可选的请求级严格校验
+
+在 Chat Completions、Responses 或 Messages 的请求顶层加入
+`"strict_tool_validation": true`，对本次请求的全部函数工具生效。
+省略或设为 `false` 时保留原有的参数转换和流式发送行为。客户端已有的
+`function.strict` 元数据不会单独触发本扩展。此开关要求布尔值。
+没有更改模型模板或工具调用的 XML 格式，也不要求客户端切换响应协议。
+
+例如下面的 Chat 请求允许用空字符串删除文本，但不能省略 `new_string`。
+
+```json
+{
+  "strict_tool_validation": true,
+  "messages": [{"role": "user", "content": "删除示例文本"}],
+  "tools": [{"type": "function", "function": {
+    "name": "edit",
+    "parameters": {
+      "type": "object",
+      "properties": {"new_string": {"type": "string"}},
+      "required": ["new_string"],
+      "additionalProperties": false
+    }
+  }}]
+}
+```
+
+- 推理前检查归一化后的函数名称是否重复、参数定义的形状及支持范围。
+  预检失败返回 HTTP 400 和 `invalid_tool_schema`，附带 `tool`、`tool_index`、
+  `path`、`keyword`。路径以归一化工具列表为准。原有请求格式错误仍走原有 400 诊断。
+- 参数定义支持 `type`、`nullable`、`properties`、`required`、`additionalProperties`、
+  `items`、`enum`、`const`、`allOf`、`anyOf`、`oneOf` 及布尔子模式。
+  允许 description、title、default、examples 注释，但不填入默认值。
+  未支持的约束（如 `$ref`、`pattern` 和 `minimum`）会被拒绝。
+  要禁止额外属性，请显式设置 `additionalProperties: false`。
+- 请在顶层 properties 里明确声明每个 XML 参数的类型。未指定类型或允许字符串时优先保留原文，
+  包括空白和字面文本 `null`。数字、布尔和结构化值采用 JSON 字面量；
+  不再把 `TRUE`、`1` 转换为布尔值，也不接受对象中的 Python 字面量。
+  解析模型输出的结构化参数时检查嵌套重复键，深度限制为 64。
+  此检查不追溯已经解析的 HTTP 请求原文，也不会拿当前工具定义重新校验历史调用。
+- 指定函数后，每次调用都必须匹配。Chat 和 Responses 的 `parallel_tool_calls: false`
+  以及 Messages 的 `tool_choice.disable_parallel_tool_use: true` 限制单次响应最多一个调用。
+- 每个调用在完整闭合并校验通过后才发送开始、参数及结束事件。普通文本仍可流式输出。
+  这会推迟工具首个事件。后续调用失败不会撤回已发送的合法调用。
+  失败时仍遵循各端点已有终态以及长度截断规则。Messages 的严格模式工具错误在原有
+  `error.type` 和 `error.message` 外附加 `code` 与 `details`。
+  这是模型输出检查，不提供约束解码或工具执行保证。
+
+使用隔离测试程序运行 `python tools/api_strict_validation_test.py --api <candidate-api-executable>`。
+测试启动两个本地模拟槽位，覆盖三种 API、流式与非流式、定义预检、错误定位和兼容模式。
 
 ## 示例：文件交付时传入多余字段
 

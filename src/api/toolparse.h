@@ -35,6 +35,16 @@ bool parse_tool_choice(const json* input, const json& tools, ToolChoice* output,
 // results back into the order declared by the preceding tool_calls array.
 bool normalize_messages(json* messages, std::string* error);
 
+// Opt in per request. The existing function.strict metadata stays compatible.
+struct Validation {
+    bool strict = false;
+    bool parallel = true;
+    std::string named;
+};
+
+// Check normalized definitions before rendering a prompt or starting inference.
+bool validate_schemas(const json& tools, json* details);
+
 struct ToolCall {
     size_t index = 0;
     std::string id;
@@ -57,12 +67,13 @@ struct Event {
 // format. The framing newlines are removed, but string values are not trimmed.
 // Declared string parameters stream before their closing tag arrives;
 // structured values wait for closure so schema coercion cannot change bytes
-// that were already sent to a client.
+// that were already sent to a client. Strict calls defer all tool events until validation.
 class StreamParser {
   public:
     using IdFactory = std::function<std::string()>;
 
-    StreamParser(json tools, IdFactory make_id, bool enabled = true);
+    StreamParser(json tools, IdFactory make_id, bool enabled = true,
+                 Validation validation = {});
 
     std::vector<Event> feed(std::string_view piece);
     std::vector<Event> finish();
@@ -86,7 +97,7 @@ class StreamParser {
     void emit_arguments(std::string text, std::vector<Event>* events);
     void start_call(std::string name, std::vector<Event>* events);
     bool start_parameter(std::string key, std::vector<Event>* events);
-    void finish_parameter(std::string raw, std::vector<Event>* events);
+    bool finish_parameter(std::string raw, std::vector<Event>* events);
     bool finish_call(std::vector<Event>* events);
     bool valid_call();
     void set_error(std::string message, const std::string& keyword,
@@ -97,6 +108,7 @@ class StreamParser {
     json tools_;
     IdFactory make_id_;
     bool enabled_ = true;
+    Validation validation_;
     State state_ = State::Text;
     std::string buffer_;
     std::string content_;

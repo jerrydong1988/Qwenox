@@ -49,7 +49,15 @@ def server(api, slots, *, trace_dir=None):
         make_tokenizer(root / 'tokenizer')
         # The 35B build also reads a template beside the synthetic vocabulary.
         (root / 'tokenizer/chat_template.jinja').write_text(
-            '{{ messages[0].content }}<|im_end|><|im_start|>assistant\n', encoding='utf8')
+            # Mirror the request's thinking and history flags. A fixed first-message
+            # template cannot exercise reasoning replay or custom tool history.
+            "{% for m in messages %}"
+            "{% if preserve_thinking and m.reasoning_content is defined %}"
+            "{{ m.reasoning_content }}{% endif %}"
+            "{{ m.content }}{% for c in m.get('tool_calls', []) %}"
+            "{{ c.function.arguments.get('input', '') }}{% endfor %}<|im_end|>"
+            "{% endfor %}<|im_start|>assistant\n"
+            "{% if enable_thinking %}<think>{% endif %}", encoding='utf8')
         env = {k: v for k, v in os.environ.items() if not k.startswith(('GDEC_', 'QWENOX_'))}
         env.update(GDEC_API_TOKCACHE_FILE='', GDEC_API_TOKCACHE='0',
                    GDEC_API_ADMIN_KEY='', GDEC_REQSTAT='0', ROPE_FACTOR='1')

@@ -367,6 +367,62 @@ int main() {
     unicode_name.finish();
     check(unicode_name.has_partial_call() && unicode_name.error().size() < 200,
           "bounded UTF-8 diagnostic does not split or throw");
+    // Strict mode must not emit tool events before both the XML frame and
+    // the arguments have been validated, even with byte-oriented input.
+    const toolparse::Validation strict{true, true, {}};
+    auto wire = [](const std::string& key, const std::string& text) {
+        return "<tool_call>\n<function=write_file>\n<parameter=" + key + ">\n" +
+               text + "\n</parameter>\n</function>\n</tool_call>";
+    };
+    const std::string body(128 * 1024, 'x');
+    const std::string large = wire("content", body);
+    toolparse::StreamParser atomic(tools(), make_id, true, strict);
+    bool premature = false;
+    for (size_t i = 0; i + 1 < large.size(); ++i)
+        if (!atomic.feed(std::string_view(large).substr(i, 1)).empty()) premature = true;
+    check(!premature && atomic.calls().empty() && atomic.can_resume_call(),
+          "strict call waits for last delimiter byte");
+    auto events = atomic.feed(">");
+    check(events.size() == 3 && events[0].type == toolparse::EventType::CallStart &&
+          events[1].type == toolparse::EventType::ArgumentsDelta &&
+          events[2].type == toolparse::EventType::CallEnd &&
+          events[0].id == events[2].id && events[1].data == events[2].data &&
+          json::parse(events[1].data)["content"] == body && atomic.finish().empty(),
+          "128 KiB strict argument delivered intact in order");
+    auto reject_strict = [&](const std::string& key, const std::string& text,
+                             const char* keyword, const char* path) {
+        toolparse::StreamParser p(tools(), make_id, true, strict);
+        check(p.feed(wire(key, text)).empty() && p.finish().empty() && !p.can_resume_call() &&
+              p.calls().empty() && p.has_partial_call() && p.error_details()["keyword"] == keyword &&
+              p.error_details()["path"] == path && p.error_details()["call_index"] == 0,
+              keyword);
+    };
+    reject_strict("items", R"([{"a.b":1,"a\u002eb":2}])", "duplicateParameter", "$.items[0][\"a.b\"]");
+    reject_strict("items", std::string(70, '[') + std::string(70, ']'), "validationDepth", "$.items");
+    reject_strict("mode", "01", "type", "$.mode");
+    reject_strict("flag", "TRUE", "type", "$.flag");
+    reject_strict("flag", "1", "type", "$.flag");
+    reject_strict("items", "[True]", "type", "$.items");
+    toolparse::StreamParser truncated(tools(), make_id, true, strict);
+    check(truncated.feed("<tool_call>\n<function=write_file>\n<parameter=path>\nprivate").empty() &&
+          truncated.finish().empty() && truncated.error_details()["keyword"] == "framing",
+          "incomplete strict call emits no partial payload");
+    auto choice_tools = tools();
+    auto& props = choice_tools[0]["function"]["parameters"]["properties"];
+    props["mode"] = json::parse(R"({"oneOf":[{"type":"integer"},{"type":"null"}]})");
+    for (const std::string& text : {std::string("7"), std::string("null")}) {
+        toolparse::StreamParser p(choice_tools, make_id, true, strict);
+        p.feed(wire("mode", text));
+        p.finish();
+        check(p.calls().size() == 1 && json::parse(p.calls()[0].arguments)["mode"] == json::parse(text),
+              "strict oneOf accepts exactly one alternative");
+    }
+    toolparse::StreamParser strings(tools(), make_id, true, strict);
+    strings.feed(wire("path", "null"));
+    strings.finish();
+    check(strings.calls().size() == 1 && json::parse(strings.calls()[0].arguments)["path"] == "null",
+          "declared string null stays text");
+
     std::puts("RESULT PASS");
     return 0;
 }

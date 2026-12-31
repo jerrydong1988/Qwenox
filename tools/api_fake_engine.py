@@ -247,6 +247,27 @@ def handle(conn):
                 send_line(conn, f"D {req} {reason} {n_ids} {len(tokens)} 1.0 2.0 0 0 0 0 0")
                 continue
             # api_tool_failure_test uses the byte-only synthetic tokenizer.
+            if 717120 <= seed <= 717128:
+                def edit(value):
+                    return ("<tool_call>\n<function=edit>\n<parameter=new_string>\n" + value +
+                            "\n</parameter>\n</function>\n</tool_call>")
+
+                def payload(value):
+                    return edit("ok").replace("</function>", "<parameter=payload>\n" +
+                                              value + "\n</parameter>\n</function>")
+
+                good = edit("")
+                bad = "<tool_call>\n<function=edit>\n</function>\n</tool_call>"
+                other = good.replace("function=edit", "function=other")
+                variants = [good, bad, payload('[{"x":1,"\\u0078":2}]'),
+                            payload('[{"x":1},{"x":2}]'), payload('[{"x":"secret-value"}]'),
+                            good + bad, good + good, good.split("<function=edit>\n", 1)[1] + other,
+                            edit("  文本  ")]
+                tokens = [1024 + b for b in variants[seed - 717120].encode()]
+                for token in tokens:
+                    send_line(conn, f"T {req} {token} -0.1")
+                send_line(conn, f"D {req} done {n_ids} {len(tokens)} 1.0 2.0 0 0 0 0 0")
+                continue
             if 717100 <= seed <= 717116:
                 valid = "<tool_call>\n<function=read_file>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>"
                 unknown = valid.replace("read_file", "unknown_file")

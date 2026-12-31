@@ -10,6 +10,7 @@
 #include <limits>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "json_py.h"
 
@@ -94,7 +95,7 @@ std::string escape_json_fragment(const std::string& value) {
     return quoted.substr(1, quoted.size() - 2);
 }
 
-void collect_schema_types(const json& schema, std::vector<std::string>* result) {
+void collect_schema_types(const json& schema, std::vector<std::string>* result, bool strict) {
     if (!schema.is_object()) return;
     auto type = schema.find("type");
     if (type != schema.end()) {
@@ -104,9 +105,11 @@ void collect_schema_types(const json& schema, std::vector<std::string>* result) 
                 if (item.is_string()) result->push_back(item.get<std::string>());
         }
     }
-    auto any_of = schema.find("anyOf");
-    if (any_of != schema.end() && any_of->is_array()) {
-        for (const auto& item : *any_of) collect_schema_types(item, result);
+    for (const char* kind : {"anyOf", "oneOf", "allOf"}) {
+        auto branches = schema.find(kind);
+        if (branches != schema.end() && branches->is_array())
+            for (const auto& item : *branches) collect_schema_types(item, result, strict);
+        if (!strict) break;  // Legacy coercion only uses anyOf.
     }
     auto nullable = schema.find("nullable");
     if (nullable != schema.end() && nullable->is_boolean() && nullable->get<bool>() &&
@@ -348,6 +351,122 @@ bool check_value(const json& value, const json& schema, const std::string& path,
     return true;
 }
 
+// Only accept schema forms understood by check_value. In compatibility mode
+// unsupported constraints retain the historical best-effort behavior.
+bool valid_schema(const json& schema, const std::string& path, json* details, int depth) {
+    auto reject = [&](const std::string& key) {
+        (*details)["path"] = key.empty() ? path : property_path(path, key);
+        (*details)["keyword"] = key.empty() ? "schema" : bounded_text(key);
+        return false;
+    };
+    if (depth > 64 || (!schema.is_boolean() && !schema.is_object())) return reject("");
+    if (schema.is_boolean()) return true;
+    for (auto it = schema.begin(); it != schema.end(); ++it) {
+        const auto& key = it.key();
+        const auto& v = it.value();
+        const auto child = property_path(path, key);
+        if (key == "properties") {
+            if (!v.is_object()) return reject(key);
+            for (auto prop = v.begin(); prop != v.end(); ++prop)
+                if (!valid_schema(prop.value(), property_path(child, prop.key()), details, depth + 1))
+                    return false;
+        } else if (key == "items" || key == "additionalProperties") {
+            if (!valid_schema(v, child, details, depth + 1)) return false;
+        } else if (key == "oneOf" || key == "anyOf" || key == "allOf") {
+            if (!v.is_array() || v.empty()) return reject(key);
+            for (size_t i = 0; i < v.size(); ++i)
+                if (!valid_schema(v[i], bounded_text(child + "[" + std::to_string(i) + "]", 512),
+                                  details, depth + 1)) return false;
+        } else if (key == "type" || key == "required") {
+            static const std::unordered_set<std::string> types{
+                "string", "integer", "number", "object", "array", "boolean", "null"};
+            if (key == "type" && v.is_string()) {
+                if (!types.count(v.get_ref<const std::string&>())) return reject(key);
+                if (!depth && v != "object") return reject(key);
+                continue;
+            }
+            if (!v.is_array() || (key == "type" && v.empty())) return reject(key);
+            std::unordered_set<std::string> seen;
+            for (const auto& x : v) {
+                if (!x.is_string()) return reject(key);
+                const auto& name = x.get_ref<const std::string&>();
+                if (!seen.insert(name).second || (key == "type" && !types.count(name)))
+                    return reject(key);
+            }
+            if (!depth && key == "type" && !seen.count("object")) return reject(key);
+        } else if (key == "enum") {
+            if (!v.is_array() || v.empty()) return reject(key);
+        } else if (key == "nullable") {
+            if (!v.is_boolean()) return reject(key);
+        } else if (key != "const" && key != "description" && key != "title" &&
+                   key != "default" && key != "examples") {
+            return reject(key);
+        }
+    }
+    return true;
+}
+
+// A structured XML parameter is JSON. Inspect keys before ordered_json
+// collapses them. Keep object scopes separate, including in arrays.
+json strict_value(const std::string& raw, const std::vector<std::string>& types,
+                  const std::string& path, std::string* problem, std::string* location) {
+    // Untyped XML fields and declared strings are text, including "null" and "001".
+    if (types.empty() || std::find(types.begin(), types.end(), "string") != types.end())
+        return raw;
+    // Reject embedded NUL rather than letting a parser treat it as end-of-input.
+    if (raw.find('\0') != std::string::npos) {
+        *problem = "invalidJson";
+        return nullptr;
+    }
+    struct Scope {
+        std::string path;
+        bool array;
+        size_t index = 0;
+        std::string key;
+        std::unordered_set<std::string> keys;
+    };
+    std::vector<Scope> stack;
+    using Event = json::parse_event_t;
+    struct Stop {};
+    auto inspect = [&](int depth, Event event, json& data) {
+        if (depth > 64) {
+            *problem = "validationDepth";
+            throw Stop{};
+        }
+        if (event == Event::object_end || event == Event::array_end) {
+            stack.pop_back();
+        } else if (event == Event::key) {
+            auto& parent = stack.back();
+            parent.key = data.get<std::string>();
+            if (!parent.keys.insert(parent.key).second) {
+                *problem = "duplicateParameter";
+                *location = property_path(parent.path, parent.key);
+                throw Stop{};
+            }
+        } else {
+            std::string here = path;
+            if (!stack.empty()) {
+                auto& parent = stack.back();
+                here = parent.array
+                    ? bounded_text(parent.path + "[" + std::to_string(parent.index++) + "]", 512)
+                    : property_path(parent.path, parent.key);
+            }
+            if (event == Event::object_start || event == Event::array_start)
+                stack.push_back({here, event == Event::array_start, 0, {}, {}});
+        }
+        return true;
+    };
+    try {
+        json value = json::parse(raw, inspect, false);
+        if (!value.is_discarded()) return value;
+    } catch (const Stop&) {
+        return nullptr;
+    }
+    // Plain, unquoted XML text remains a string. Type mismatches are
+    // reported by the existing validator without repeating raw values.
+    return raw;
+}
+
 bool append_function(const json& source, json* output, std::string* error) {
     json function;
     if (source.contains("function")) {
@@ -419,6 +538,24 @@ std::string message_role(const json& message) {
 }
 
 }  // namespace
+
+bool validate_schemas(const json& tools, json* details) {
+    std::unordered_set<std::string> names;
+    for (size_t i = 0; i < tools.size(); ++i) {
+        const auto& fn = tools[i]["function"];
+        const auto& name = fn["name"].get_ref<const std::string&>();
+        const auto path = "$.tools[" + std::to_string(i) + "]";
+        *details = {{"tool", bounded_text(name)}, {"tool_index", i}};
+        if (!names.insert(name).second) {
+            (*details)["path"] = path + ".name";
+            (*details)["keyword"] = "duplicateTool";
+            return false;
+        }
+        if (fn.contains("parameters") &&
+            !valid_schema(fn["parameters"], path + ".parameters", details, 0)) return false;
+    }
+    return true;
+}
 
 std::string ToolChoice::parser_prefix() const {
     if (!forced()) return {};
@@ -586,8 +723,9 @@ bool normalize_messages(json* messages, std::string* error) {
     return true;
 }
 
-StreamParser::StreamParser(json tools, IdFactory make_id, bool enabled)
-    : tools_(std::move(tools)), make_id_(std::move(make_id)), enabled_(enabled) {}
+StreamParser::StreamParser(json tools, IdFactory make_id, bool enabled, Validation validation)
+    : tools_(std::move(tools)), make_id_(std::move(make_id)), enabled_(enabled),
+      validation_(std::move(validation)) {}
 
 std::vector<Event> StreamParser::feed(std::string_view piece) {
     buffer_.append(piece.data(), piece.size());
@@ -613,6 +751,7 @@ void StreamParser::emit_content(std::string text, std::vector<Event>* events) {
 void StreamParser::emit_arguments(std::string text, std::vector<Event>* events) {
     if (text.empty()) return;
     current_.arguments += text;
+    if (validation_.strict) return;  // Replayed only by finish_call after validation.
     events->push_back(
         Event{EventType::ArgumentsDelta, current_.index, current_.id, current_.name,
               std::move(text)});
@@ -625,6 +764,7 @@ void StreamParser::start_call(std::string name, std::vector<Event>* events) {
     current_.name = std::move(name);
     argument_count_ = 0;
     parameter_keys_.clear();
+    if (validation_.strict) return;
     events->push_back(Event{EventType::CallStart, current_.index, current_.id,
                             current_.name, {}});
 }
@@ -654,15 +794,27 @@ bool StreamParser::start_parameter(std::string key, std::vector<Event>* events) 
     return true;
 }
 
-void StreamParser::finish_parameter(std::string raw, std::vector<Event>* events) {
+bool StreamParser::finish_parameter(std::string raw, std::vector<Event>* events) {
     if (stream_parameter_) {
         emit_arguments(escape_json_fragment(raw), events);
         emit_arguments("\"", events);
     } else {
-        std::string trimmed = raw;
-        trim_ascii(&trimmed);
-        json value = coerce_value(trimmed, parameter_types_);
-        if (value.is_string()) value = raw;
+        json value;
+        if (validation_.strict) {
+            const auto root = property_path("$", parameter_key_);
+            std::string problem, path = root;
+            value = strict_value(raw, parameter_types_, root, &problem, &path);
+            if (!problem.empty()) {
+                set_error("Invalid tool arguments at " + quote_json(path) + ": " + problem,
+                          problem, path);
+                return false;
+            }
+        } else {
+            std::string trimmed = raw;
+            trim_ascii(&trimmed);
+            value = coerce_value(trimmed, parameter_types_);
+            if (value.is_string()) value = raw;
+        }
         std::string encoded = argument_count_++ == 0 ? "{" : ",";
         encoded += quote_json(parameter_key_) + ":";
         encoded += json_py::dumps(value, /*spaced=*/false);
@@ -672,6 +824,7 @@ void StreamParser::finish_parameter(std::string raw, std::vector<Event>* events)
     parameter_types_.clear();
     stream_parameter_ = false;
     value_started_ = false;
+    return true;
 }
 
 bool StreamParser::valid_call() {
@@ -702,6 +855,11 @@ bool StreamParser::valid_call() {
 bool StreamParser::finish_call(std::vector<Event>* events) {
     if (!valid_call()) return false;
     emit_arguments(argument_count_ == 0 ? "{}" : "}", events);
+    if (validation_.strict) {
+        events->push_back(Event{EventType::CallStart, current_.index, current_.id, current_.name, {}});
+        events->push_back(Event{EventType::ArgumentsDelta, current_.index, current_.id,
+                                current_.name, current_.arguments});
+    }
     calls_.push_back(current_);
     events->push_back(Event{EventType::CallEnd, current_.index, current_.id,
                             current_.name, current_.arguments});
@@ -725,7 +883,7 @@ std::vector<std::string> StreamParser::schema_types(
             !fn["parameters"]["properties"].contains(parameter))
             continue;
         std::vector<std::string> result;
-        collect_schema_types(fn["parameters"]["properties"][parameter], &result);
+        collect_schema_types(fn["parameters"]["properties"][parameter], &result, validation_.strict);
         return result;
     }
     return {};
@@ -803,6 +961,16 @@ std::vector<Event> StreamParser::pump(bool final) {
                 state_ = State::Broken;
                 continue;
             }
+            const bool extra = !validation_.parallel && next_index_ != 0;
+            const bool unexpected = !validation_.named.empty() &&
+                                    buffer_.compare(at, close - at, validation_.named) != 0;
+            if (validation_.strict && (extra || unexpected)) {
+                set_error(extra ? "Multiple tool calls are disabled" : "Unexpected named tool",
+                          extra ? "parallel_tool_calls" : "tool_choice");
+                error_details_["tool"] = bounded_text(buffer_.substr(at, close - at));
+                state_ = State::Broken;
+                continue;
+            }
             start_call(buffer_.substr(at, close - at), &events);
             buffer_.erase(0, close + 1);
             state_ = State::Between;
@@ -870,8 +1038,7 @@ std::vector<Event> StreamParser::pump(bool final) {
             if (close != std::string::npos) {
                 std::string raw = buffer_.substr(0, close);
                 buffer_.erase(0, close + close_len);
-                finish_parameter(std::move(raw), &events);
-                state_ = State::Between;
+                state_ = finish_parameter(std::move(raw), &events) ? State::Between : State::Broken;
                 continue;
             }
             if (!stream_parameter_) {

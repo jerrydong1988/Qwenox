@@ -1693,6 +1693,7 @@ void handle_presets_apply(const http::Request& q, http::Response* r, http::Strea
 struct ToolSetup {
     json tools = json::array();
     toolparse::ToolChoice choice;
+    toolparse::Validation validation;
 
     bool enabled() const { return choice.tools_enabled() && !tools.empty(); }
 };
@@ -1706,6 +1707,19 @@ ToolSetup parse_tool_setup(const json& body) {
     const json* raw_choice = body.contains("tool_choice") ? &body["tool_choice"] : nullptr;
     if (!toolparse::parse_tool_choice(raw_choice, result.tools, &result.choice, &error))
         http::fail(400, error);
+    if (body.contains("strict_tool_validation") && !body["strict_tool_validation"].is_boolean())
+        http::fail(400, "strict_tool_validation must be a boolean");
+    if (body.value("strict_tool_validation", false)) {
+        json details;
+        if (!toolparse::validate_schemas(result.tools, &details)) {
+            const std::string message = "Invalid tool definition at " + details["path"].dump() +
+                ": " + details["keyword"].dump();
+            http::fail(400, message, "invalid_request_error", "invalid_tool_schema", details);
+        }
+        result.validation.strict = true;
+        result.validation.parallel = bool_field(body, "parallel_tool_calls", true);
+        result.validation.named = result.choice.name;
+    }
     return result;
 }
 
@@ -2613,7 +2627,7 @@ GenOutcome run_tool_generation(GenSpec& spec, const ToolSetup& tools, bool think
     if (out.client_gone || out.hit_stop || out.reason != "stop") return out;
     std::string reasoning, answer;
     split_reasoning(out.text, thinking, &reasoning, &answer);
-    toolparse::StreamParser probe(tools.tools, nullptr);
+    toolparse::StreamParser probe(tools.tools, nullptr, true, tools.validation);
     probe.feed(answer);
     if (!probe.can_resume_call()) return out;
 
@@ -2776,7 +2790,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
         else
             split_reasoning(o.text, thinking_enabled, &reasoning, &answer);
         toolparse::StreamParser parser(
-            tool_setup.tools, []() { return make_id("call_"); }, tool_setup.enabled());
+            tool_setup.tools, []() { return make_id("call_"); }, tool_setup.enabled(), tool_setup.validation);
         parser.feed(tool_setup.choice.parser_prefix());
         parser.feed(answer);
         parser.finish();
@@ -2820,7 +2834,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
     r->sse = true;
     ThinkSplitter splitter(thinking_enabled);
     toolparse::StreamParser parser(
-        tool_setup.tools, []() { return make_id("call_"); }, tool_setup.enabled());
+        tool_setup.tools, []() { return make_id("call_"); }, tool_setup.enabled(), tool_setup.validation);
     auto dispatch_tool_events = [&](const std::vector<toolparse::Event>& events) {
         for (const auto& event : events) {
             if (event.type == toolparse::EventType::Content) {
@@ -3034,7 +3048,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
         else
             split_reasoning(o.text, thinking_enabled, &reasoning, &answer);
         toolparse::StreamParser parser(
-            tool_setup.tools, []() { return make_id("call_"); }, tool_setup.enabled());
+            tool_setup.tools, []() { return make_id("call_"); }, tool_setup.enabled(), tool_setup.validation);
         parser.feed(tool_setup.choice.parser_prefix());
         parser.feed(answer);
         parser.finish();
@@ -3267,7 +3281,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
 
     ThinkSplitter splitter(thinking_enabled);
     toolparse::StreamParser parser(
-        tool_setup.tools, []() { return make_id("call_"); }, tool_setup.enabled());
+        tool_setup.tools, []() { return make_id("call_"); }, tool_setup.enabled(), tool_setup.validation);
     if (!dispatch_tool_events(parser.feed(tool_setup.choice.parser_prefix()))) return;
     auto on_wait = [&]() {
         if (st->disconnected()) return false;

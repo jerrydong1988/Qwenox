@@ -217,6 +217,7 @@ json anthropic_to_chat(const json& in, std::string* prefill) {
     json out = json::object();
     out["messages"] = anthropic_messages(in);
     if (in.contains("model")) out["model"] = in["model"];
+    if (in.contains("strict_tool_validation")) out["strict_tool_validation"] = in["strict_tool_validation"];
     if (in.contains("tool_call_format")) out["tool_call_format"] = in["tool_call_format"];
     for (const char* key : {"preserve_reasoning", "auto_disable_thinking_with_tools",
                             "max_tool_arg_chars", "max_tool_response_chars", "think_guard_test_cut"})
@@ -283,6 +284,12 @@ json anthropic_to_chat(const json& in, std::string* prefill) {
         if (!c.is_object() || !c.contains("type") || !c["type"].is_string())
             http::fail(400, "tool_choice must be an object with a string type");
         const std::string type = c["type"].get<std::string>();
+        if (in.value("strict_tool_validation", json(false)) == true &&
+            c.contains("disable_parallel_tool_use")) {
+            if (!c["disable_parallel_tool_use"].is_boolean())
+                http::fail(400, "disable_parallel_tool_use must be a boolean");
+            out["parallel_tool_calls"] = !c["disable_parallel_tool_use"].get<bool>();
+        }
         if (type == "auto") out["tool_choice"] = "auto";
         else if (type == "any") out["tool_choice"] = "required";
         else if (type == "none") out["tool_choice"] = "none";
@@ -444,7 +451,7 @@ void messages_impl(const http::Request& q, http::Response* r, http::Stream* st) 
     };
     auto make_parser = [&]() {
         return toolparse::StreamParser(
-            tool_setup.tools, []() { return make_id("toolu_"); }, tool_setup.enabled());
+            tool_setup.tools, []() { return make_id("toolu_"); }, tool_setup.enabled(), tool_setup.validation);
     };
 
     if (!stream) {
@@ -459,7 +466,7 @@ void messages_impl(const http::Request& q, http::Response* r, http::Stream* st) 
         parser.finish();
         if (parser.has_partial_call() && o.reason != "length")
             http::fail(502, parser.error(), "model_output_error", "invalid_tool_call",
-                       parser.error_details());
+                       tool_setup.validation.strict ? parser.error_details() : json(nullptr));
 
         json content = json::array();
         if (!reasoning.empty())
@@ -617,7 +624,7 @@ void messages_impl(const http::Request& q, http::Response* r, http::Stream* st) 
     if (!dispatch_tool_events(parser.finish())) return;
         if (parser.has_partial_call() && o.reason != "length")
             http::fail(502, parser.error(), "model_output_error", "invalid_tool_call",
-                       parser.error_details());
+                       tool_setup.validation.strict ? parser.error_details() : json(nullptr));
 
     // A tool block still open_kind here was cut off mid-call.
     const bool partial_call = parser.has_partial_call() || open_kind == Block::Tool;
@@ -646,24 +653,29 @@ void with_anthropic_errors(void (*impl)(const http::Request&, http::Response*, h
                            const http::Request& q, http::Response* r, http::Stream* st) {
     int status = 0;
     std::string message;
+    json diagnostic;
     try {
         impl(q, r, st);
         return;
     } catch (const http::Error& e) {
         status = e.status;
         message = e.message;
+        if ((e.code == "invalid_tool_schema" || e.code == "invalid_tool_call") && !e.details.is_null())
+            diagnostic = {{"code", e.code}, {"details", e.details}};
     } catch (const std::exception& e) {
         status = 500;
         message = std::string("internal error: ") + e.what();
     }
+    json envelope = anthropic_error_json(status, message);
+    if (!diagnostic.is_null()) envelope["error"].update(diagnostic);
     if (st != nullptr && st->started()) {
-        send_anthropic_event(st, "error", anthropic_error_json(status, message));
+        send_anthropic_event(st, "error", envelope);
         return;  // r->sse is still set: the server closes the chunked body
     }
     r->sse = false;
     r->status = status;
     r->content_type = "application/json";
-    r->body = json_py::dumps(anthropic_error_json(status, message), /*spaced=*/false);
+    r->body = json_py::dumps(envelope, /*spaced=*/false);
 }
 
 // POST /v1/messages
