@@ -133,3 +133,65 @@ evidence manifest; it makes no model calls and never reruns failed cases.
 
 See [R23 protocol and results](../../docs/TASK_RELIABILITY_R23.md). Primary policy
 pairs, selected exact regressions and timing repeats have separate denominators.
+
+## File edits and completion (client side)
+
+The P0 API can reject unsafe tool arguments, but the client owns the actual
+files. Use `file_agent.run_edit_task` for a **single task** with the existing
+`read_file(path)` and `edit_file(path, old_string, new_string)` tool schemas.
+It accepts a transport callback, for example:
+
+```python
+result = run_edit_task(
+    request=chat, model=model, messages=messages, tools=tools, fmt="json",
+    targets=allowed_file_ids, snapshot=sandbox.read_bytes,
+    dispatch=sandbox.dispatch, verify=check_public_contract,
+    confirmation=sandbox.confirm_empty_edit,
+)
+```
+
+- The host supplies the allowlist, not the model. Give each target exactly one
+  stable ID. The snapshot callback returns current UTF-8 **bytes**. A read
+  returns `{"ok": true, "content": ...}` (CRLF exposed as LF). An edit replaces
+  one unique literal and keeps the original newline convention. A confirmed
+  success returns `{"ok": true}`. An error result must mean no write occurred.
+- The host still enforces path and link safety, write permissions, exclusive
+  ownership or compare-and-write, size limits, and independent deletion
+  confirmation. Do not forward a confirmation from generated tool arguments.
+  The client checks snapshots, but cannot make an external filesystem write
+  atomic. Do not share a guard across conversations. Use an exclusive sandbox.
+- `request(body)` returns an HTTP status and a parsed, complete, non-streaming
+  Chat Completions envelope. Only a single completed call may dispatch. No
+  writes are attempted after truncation, a rejected turn, or a transport
+  exception. Rejected calls may use the bounded feedback policy. Optional
+  `first_read=True` names the first tool only; later calls stay automatic.
+- A replay of the last successful edit against its own result, or a no-op,
+  stops with `duplicate_write`. A proposal that would restore an earlier
+  recorded version of that file stops with `write_oscillation`. Unexpected
+  write outcomes stop with `write_uncertain`. Review before authorizing a
+  deliberate rollback as a new task. These stops are **not** success. A
+  rejected busy write does not enter history. A version mismatch requires
+  another read. Version checks compare exact bytes, not normalized ASTs.
+- The independent verifier takes a read-only mapping of target IDs to bytes.
+  It must use trusted acceptance criteria and return the boolean True only for
+  the complete task. Never pass a hidden grading oracle or execute arbitrary
+  model output. After every target has a current read, and again after the
+  verifier passes, all versions must still match. Then `verified_complete`
+  stops the loop immediately. No extra model confirmation is requested.
+  A bare DONE, a missing verifier, a failed test, or an exception cannot
+  certify success. Callers should retain `accepted` digests and revalidate
+  them before delivery if another process can change the files.
+
+The R14/R23 **code** runner uses the same revision history for its fixed
+`parser.py` exercise. It ends an in-flight tool batch after a duplicate,
+cycle, uncertain write, or verified submission. A verified submission
+requires the prerequisite reads, baseline test, changed source, successful
+public tests against the current version, and a stored positive submission.
+The independent final grader, including private tests, still determines task
+success. The office path is unchanged. These client checks are not installed
+automatically in external applications.
+
+```text
+python -B tools/agent_reliability/test_edit_guard.py
+python -B tools/agent_reliability/test_code_action_guard.py
+```

@@ -34,6 +34,7 @@ class ToolCallRejected(FatalError):
 
 
 from tool_recovery import ToolRecovery
+from code_action_guard import CodeActionGuard
 from budget_recovery import BudgetRecovery
 
 
@@ -325,7 +326,7 @@ class LocalAPI:
             conn.close()
 
 
-def tool_response(fixture, scenario, call, run_dir, allowed):
+def tool_response(fixture, scenario, call, run_dir, allowed, guard=None):
     started = time.perf_counter()
     function = call['function']
     entry = {'call': copy.deepcopy(call), 'started_utc': now(), 'error': None}
@@ -336,7 +337,10 @@ def tool_response(fixture, scenario, call, run_dir, allowed):
         entry['parsed_arguments'] = args
         if function['name'] not in allowed:
             raise ValueError(f'Unknown tool: {function["name"]}')
-        value = fixture.dispatch(scenario, function['name'], args, run_dir)
+        if guard is None:
+            value = fixture.dispatch(scenario, function['name'], args, run_dir)
+        else:
+            value = guard.dispatch(fixture, scenario, function['name'], args, run_dir)
         content = value if isinstance(value, str) else encoded(value).decode('utf-8')
         entry['result'] = value
         # Returned business/tool errors remain unchanged, even if the model recovers.
@@ -406,6 +410,7 @@ def execute(args):
                 task_dir.mkdir()
                 run_dir = task_dir / 'fixture'
                 fixture.create_run(scenario, run_dir)
+                code_guard = CodeActionGuard(run_dir) if scenario == 'code' else None
                 setup = fixture.SCENARIOS[scenario]
                 messages = [{'role': 'system', 'content': setup['system_prompt']},
                             {'role': 'user', 'content': setup['user_prompt']}]
@@ -495,10 +500,16 @@ def execute(args):
                             agent_finished = model_completed
                             break
                         for call in calls:
-                            entry, response = tool_response(fixture, scenario, call, run_dir, allowed)
+                            entry, response = tool_response(fixture, scenario, call, run_dir, allowed, code_guard)
                             entry['turn'] = index
                             task['tool_results'].append(entry)
                             messages.append(response)
+                            if code_guard and code_guard.stop_reason:
+                                task['finish'] = code_guard.stop_reason
+                                break
+                        if code_guard and code_guard.stop_reason:
+                            agent_finished = time.perf_counter()
+                            break
                         agent_finished = time.perf_counter()
                         stop_hook = getattr(fixture, 'task_stop_reason', None)
                         if stop_hook and stop_hook(scenario, run_dir):
@@ -535,7 +546,7 @@ def execute(args):
                     require(isinstance(evaluation, dict) and type(evaluation.get('success')) is bool,
                             'Fixture evaluate must return a boolean success')
                     task['evaluation'] = evaluation
-                    task['success'] = task['finish'] == 'natural_final' and evaluation['success']
+                    task['success'] = task['finish'] in ('natural_final', 'verified_submission') and evaluation['success']
                 except Exception as error:
                     task['evaluation'] = {'success': False, 'details': {'error_type': type(error).__name__, 'error': str(error)}}
                 task.update(status='complete', finished_utc=now(), scoring_wall_s=time.perf_counter() - scoring_start,
