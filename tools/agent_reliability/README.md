@@ -155,6 +155,11 @@ result = run_edit_task(
   returns `{"ok": true, "content": ...}` (CRLF exposed as LF). An edit replaces
   one unique literal and keeps the original newline convention. A confirmed
   success returns `{"ok": true}`. An error result must mean no write occurred.
+- Both file guards check every possible literal start, including overlaps.
+  For example, `aa` in `aaa` starts at offsets 0 and 1, so no edit is
+  dispatched. Repeating the last committed edit on its resulting version
+  stops with `duplicate_write`, even when the old text has disappeared.
+  This check precedes missing-text feedback and consumes no retry budget.
 - The host still enforces path and link safety, write permissions, exclusive
   ownership or compare-and-write, size limits, and independent deletion
   confirmation. Do not forward a confirmation from generated tool arguments.
@@ -361,6 +366,7 @@ python -B tools/agent_reliability/test_read_policy.py
 python -B tools/agent_reliability/test_harness_policy.py
 python -B tools/agent_reliability/test_qwenox_stream.py
 python -B tools/agent_reliability/test_versioned_file.py
+python -B tools/agent_reliability/test_unique_edit.py
 python -B tools/agent_reliability/test_ptc_program.py
 python -B tools/agent_reliability/test_ptc_worker.py
 ```

@@ -170,6 +170,39 @@ class DirectTests(unittest.TestCase):
         self.assertEqual(self.guard.recovery.used, 1)
         self.assertEqual(self.files["a"], b"old\n")
 
+    def test_replay_after_readback_is_terminal_even_when_old_text_is_gone(self):
+        self.send([program(READ)])
+        self.send([program(EDIT, "first")], [reading("a", "old")])
+        self.files["a"] = b"new\n"
+        self.send([program(READ, "again")], [receipt("first", "written")])
+        with self.assertRaisesRegex(InvalidTurn, "^duplicate_write$"):
+            self.send([program(EDIT, "replay")], [reading("again", "new")])
+        self.assertFalse(self.guard.pending)
+        self.assertNotIn("replay", self.guard.issued)
+        self.assertEqual(self.guard.recovery.used, 0)
+        self.assertEqual(len(self.sent), 4)
+        self.assertFalse(self.guard.completed)
+
+    def test_replay_without_readback_does_not_request_repair(self):
+        self.send([program(READ)])
+        self.send([program(EDIT, "first")], [reading("a", "old")])
+        self.files["a"] = b"new\n"
+        with self.assertRaisesRegex(InvalidTurn, "^duplicate_write$"):
+            self.send([program(EDIT, "replay")], [receipt("first", "written")])
+        self.assertEqual(self.guard.recovery.used, 0)
+        self.assertFalse(self.guard.pending)
+
+    def test_external_version_does_not_inherit_replay_identity(self):
+        self.send([program(READ)])
+        self.send([program(EDIT, "first")], [reading("a", "old")])
+        self.files["a"] = b"new\n"
+        self.send([program(READ, "again")], [receipt("first", "written")])
+        self.guard._settle([reading("again", "new")])
+        self.files["a"] = b"old in a different revision\n"
+        with self.assertRaisesRegex(InvalidTurn, "^read required$"):
+            self.send([program(EDIT, "stale")])
+        self.assertFalse(self.guard.pending)
+
     def test_repeated_missing_text_stops_without_any_dispatch(self):
         self.send([program(READ)])
         bad = EDIT.replace("'old'", "'absent'")

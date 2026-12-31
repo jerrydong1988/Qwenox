@@ -19,14 +19,31 @@ def digest(data):
     return sha256(data).hexdigest()
 
 
+def literal_match_count(data, old, *, limit=None):
+    """Count all literal start offsets, including overlapping occurrences."""
+    if not old:
+        raise ValueError("expected nonempty search text")
+    count = start = 0
+    while (pos := data.find(old, start)) != -1:
+        count += 1
+        if count == limit:
+            break
+        start = pos + 1
+    return count
+
+
 @dataclass
 class RevisionHistory:
     """Only committed versions are recorded. A blocked write is not a success."""
     seen: set = field(default_factory=set)
     last_edit: tuple | None = None
 
+    def is_replay(self, before, operation):
+        """Check the last committed edit even when its old text is gone."""
+        return self.last_edit == (before, operation)
+
     def conflict(self, before, after, operation):
-        if before == after or self.last_edit == (before, operation):
+        if before == after or self.is_replay(before, operation):
             return "duplicate_write"
         if after in self.seen:
             return "write_oscillation"
@@ -160,14 +177,14 @@ class EditGuard:
 
         old, new = encode(old), encode(new)
         operation = (digest(old), digest(new))
-        if history.last_edit == (before, operation):
+        if history.is_replay(before, operation):
             return self._stop("duplicate_write")
         if k not in self._read:
             return {"error": "read_required", "hint": "先读取此文件。"}
         if before != self._read[k]:
             self._read.pop(k)
             return {"error": "version_changed", "hint": "请重新读取并保留并发修改。"}
-        matches = data.count(old)
+        matches = literal_match_count(data, old)
         if matches != 1:
             return {"error": "not_unique", "matches": matches, "hint": "没有写入，请核对文件并用唯一的原文片段。"}
         proposed = data.replace(old, new, 1)

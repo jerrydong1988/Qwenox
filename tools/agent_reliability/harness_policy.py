@@ -4,12 +4,12 @@ from types import MappingProxyType
 
 if __package__:
     from .ptc_program import InvalidLiteral, direct_tools, inspect_calls, instruction
-    from .edit_guard import RevisionHistory, digest
+    from .edit_guard import RevisionHistory, digest, literal_match_count
     from .read_policy import InvalidTurn, admit, read_choice
     from .tool_recovery import ToolRecovery
 else:
     from ptc_program import InvalidLiteral, direct_tools, inspect_calls, instruction
-    from edit_guard import RevisionHistory, digest
+    from edit_guard import RevisionHistory, digest, literal_match_count
     from read_policy import InvalidTurn, admit, read_choice
     from tool_recovery import ToolRecovery
 
@@ -202,13 +202,20 @@ class HarnessPolicy:
             op = None
             if name == "edit":
                 old, new = args["old_string"].encode(), args["new_string"].encode()
-                if (self.direct_ptc and not multiple and old and new and self.reads.get(path) == before
-                        and old not in data):
-                    raise _NotDispatched("old_string_not_found",
-                                         "没有执行编辑。old_string 未匹配。请从工具读回的 content 中逐字引用包含目标的完整一行作为原文，保留这一行的其他字符。")
-                if not old or not new or data.count(old) != 1:
+                if not old or not new:
                     raise InvalidTurn("empty or ambiguous replacement")
                 op = (digest(old), digest(new))
+                # A replay is terminal. Never spend a retry or ask the model
+                # to find different text after the original was replaced.
+                if self.history[path].is_replay(before, op):
+                    raise InvalidTurn("duplicate_write")
+                matches = literal_match_count(data, old, limit=2)
+                if (matches == 0 and self.direct_ptc and not multiple
+                        and self.reads.get(path) == before):
+                    raise _NotDispatched("old_string_not_found",
+                                         "没有执行编辑。old_string 未匹配。请从工具读回的 content 中逐字引用包含目标的完整一行作为原文，保留这一行的其他字符。")
+                if matches != 1:
+                    raise InvalidTurn("empty or ambiguous replacement")
                 after = digest(data.replace(old, new, 1))
                 conflict = self.history[path].conflict(before, after, op)
                 if conflict:
