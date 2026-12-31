@@ -3,6 +3,48 @@
 API 继续以 `invalid_tool_call` 报告模型生成的非法工具调用。默认模式保留兼容行为，
 不改变工具校验、流式发送顺序、失败状态或输出预算分类，也不执行工具、自动改写参数或重试。
 
+## 防止非预期的空替换
+
+此保护不依赖严格模式。文件编辑工具将 `new_string` 设为空字符串时，API 默认返回
+`invalid_tool_call`，诊断为 `keyword=emptyReplacement`、`path=$.new_string`。
+受保护的 XML 调用也会等到参数校验完成才发送工具事件。模型提示、工具输出、
+历史消息、先前失败记录都不能授权本轮删除。
+
+确实需要删除时，可信客户端必须在核对文件版本、路径、原文唯一匹配和用户授权后，
+在本轮请求**顶层**加入如下字段。请勿从模型输出自动复制确认，不要盲目重发带确认的请求。
+
+```json
+{
+  "confirmed_empty_edit": {
+    "tool": "edit_file",
+    "path": "src/config.txt",
+    "old_string": "debug=true"
+  }
+}
+```
+
+- 确认只匹配指定函数名、逐字相同的 `path` 或 `file_path`、非空且逐字相同的
+  `old_string`。允许的工具参数仅为这三个编辑字段（路径、原文、空替换），
+  以及可选的布尔 `replace_all: false`。不接受额外选项、双路径字段或批量删除。
+  每个响应至多匹配一次；不同请求不会共享确认，重发请求需要客户端重新判断。
+- 保护覆盖顶层字段 `new_string` 配合 `old_string` 或路径的调用，
+  以及 `edit_file`、`Edit`、`replace_in_file` 和声明相应参数的自定义工具。
+  非文件工具的独立空文本、仅含空格的替换和普通非空编辑不按空删除处理。
+  不覆盖其他参数方言、嵌套批量编辑、任意 shell 命令或非空但语义错误的替换。
+- API 不访问目标文件，不执行调用，也不鉴别调用者是否真正得到用户授权。
+  客户端仍须等到成功终态，在执行前检查差异及目标版本，防止重复执行。
+- Chat Completions、Responses 和 Messages 沿用各自的失败语义。长度截断不视作有效调用。
+  Messages 对该保护返回错误码和详情，即使未开启严格模式。
+
+## JSON 指定函数
+
+显式按名称选择 JSON 函数时，只向模型展示指定函数定义，保留原有 JSON 前缀。
+解析和校验仍使用完整注册表，并检查调用名称。自动选择、未指定名称的 required 和 XML
+沿用原工具列表。若生成了空 arguments 并把参数放在外层，仍会拒绝，不自动搬运或丢弃字段。
+
+回归入口为 `python tools/api_empty_edit_test.py --api <candidate-api-executable>`，
+以及下方的 JSON 格式回归。
+
 ## 可选 JSON 工具格式
 
 Chat Completions 和 Responses 的请求顶层可指定 `"tool_call_format": "json"`。
@@ -69,14 +111,14 @@ python tools/api_json_tools_test.py --api build/qwenox-api-35b-win.exe --jinja
 `function.strict` 元数据不会单独触发本扩展。此开关要求布尔值。
 没有更改模型模板或工具调用的 XML 格式，也不要求客户端切换响应协议。
 
-例如下面的 Chat 请求允许用空字符串删除文本，但不能省略 `new_string`。
+以下为独立文本字段的校验示例，允许空值但不能省略 `new_string`。文件替换另受前述保护。
 
 ```json
 {
   "strict_tool_validation": true,
-  "messages": [{"role": "user", "content": "删除示例文本"}],
+  "messages": [{"role": "user", "content": "请将示例文本字段设为空字符串"}],
   "tools": [{"type": "function", "function": {
-    "name": "edit",
+    "name": "set_text",
     "parameters": {
       "type": "object",
       "properties": {"new_string": {"type": "string"}},

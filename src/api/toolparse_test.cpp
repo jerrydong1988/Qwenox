@@ -475,6 +475,51 @@ int main() {
     check(limit.calls().size() == 64 && limit.error_details()["keyword"] == "callLimit",
           "bounded number of JSON calls");
 
+    // Empty file replacement needs client confirmation. The parser must not
+    // release any prefix to streaming clients, even without strict validation.
+    json edits = json::parse(R"([{"type":"function","function":{"name":"edit_file","parameters":{
+        "type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},
+        "new_string":{"type":"string"}}}}}])");
+    const std::string erase =
+        "<tool_call>\n<function=edit_file>\n<parameter=path>\na.txt\n</parameter>\n"
+        "<parameter=old_string>\nprivate text\n</parameter>\n"
+        "<parameter=new_string>\n\n</parameter>\n</function>\n</tool_call>";
+    toolparse::StreamParser blocked(edits, make_id);
+    bool leaked = false;
+    for (char c : erase)
+        if (!blocked.feed(std::string_view(&c, 1)).empty()) leaked = true;
+    check(!leaked && blocked.finish().empty() && blocked.calls().empty() &&
+          blocked.has_partial_call() && !blocked.can_resume_call() &&
+          blocked.error_details()["keyword"] == "emptyReplacement" &&
+          blocked.error_details()["path"] == "$.new_string" &&
+          blocked.error_details().dump().find("private text") == std::string::npos,
+          "unconfirmed bytewise edit blocked with no events and no sensitive data");
+
+    toolparse::Validation approved;
+    approved.confirmed_empty_edit = toolparse::EmptyEdit{"edit_file", "a.txt", "private text"};
+    toolparse::StreamParser once(edits, make_id, true, approved);
+    auto first_edit = once.feed(erase);
+    check(first_edit.size() == 3 && once.feed(erase).empty() &&
+          once.error_details()["call_index"] == 1 && once.calls().size() == 1,
+          "one deletion confirmation cannot cover a second edit");
+    toolparse::StreamParser wrong_tool(edits, make_id, true, [] {
+        toolparse::Validation v;
+        v.confirmed_empty_edit = toolparse::EmptyEdit{"another_tool", "a.txt", "private text"};
+        return v;
+    }());
+    check(wrong_tool.feed(erase).empty() && wrong_tool.has_partial_call(), "confirmation binds tool name");
+
+    toolparse::Validation json_edit;
+    json_edit.json_calls = true;
+    toolparse::StreamParser misplaced(edits, make_id, true, json_edit);
+    check(misplaced.feed(frame(R"({"name":"edit_file","arguments":{},"path":"a.txt","old_string":"x","new_string":"y"})")).empty() &&
+          misplaced.error_details()["keyword"] == "additionalProperties" && misplaced.calls().empty(),
+          "never flatten misplaced sibling arguments into an executable edit");
+    toolparse::StreamParser empty_object(edits, make_id, true, json_edit);
+    check(empty_object.feed(frame(R"({"name":"edit_file","arguments":{"path":"a.txt","old_string":"x","new_string":""}})")).empty() &&
+          empty_object.error_details()["keyword"] == "emptyReplacement" && !empty_object.can_resume_call(),
+          "JSON empty edit rejected before resume");
+
     std::puts("RESULT PASS");
     return 0;
 }

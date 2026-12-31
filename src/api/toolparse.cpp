@@ -156,6 +156,23 @@ json coerce_value(const std::string& raw, const std::vector<std::string>& types)
     return raw;
 }
 
+// A declared text-only field may legitimately be empty. Recognize file
+// edits before emitting any XML events, including callers with custom names.
+bool file_edit(const json& tools, const std::string& name) {
+    if (name == "edit_file" || name == "Edit" || name == "replace_in_file") return true;
+    for (const auto& t : tools) {
+        const auto& fn = t["function"];
+        if (fn["name"] != name || !fn.contains("parameters")) continue;
+        const auto& schema = fn["parameters"];
+        if (!schema.contains("properties")) continue;
+        const auto& props = schema["properties"];
+        if (props.contains("new_string") &&
+            (props.contains("old_string") || props.contains("path") || props.contains("file_path")))
+            return true;
+    }
+    return false;
+}
+
 bool function_exists(const json& tools, const std::string& name) {
     for (const auto& tool : tools) {
         if (tool.is_object() && tool.contains("function") && tool["function"].is_object() &&
@@ -770,7 +787,7 @@ void StreamParser::emit_content(std::string text, std::vector<Event>* events) {
 void StreamParser::emit_arguments(std::string text, std::vector<Event>* events) {
     if (text.empty()) return;
     current_.arguments += text;
-    if (validation_.strict) return;  // Replayed only by finish_call after validation.
+    if (defer_xml_) return;  // Replayed only by finish_call after validation.
     events->push_back(
         Event{EventType::ArgumentsDelta, current_.index, current_.id, current_.name,
               std::move(text)});
@@ -783,7 +800,8 @@ void StreamParser::start_call(std::string name, std::vector<Event>* events) {
     current_.name = std::move(name);
     argument_count_ = 0;
     parameter_keys_.clear();
-    if (validation_.strict) return;
+    defer_xml_ = validation_.strict || current_.name == "edit" || file_edit(tools_, current_.name);
+    if (defer_xml_) return;
     events->push_back(Event{EventType::CallStart, current_.index, current_.id,
                             current_.name, {}});
 }
@@ -897,6 +915,29 @@ bool StreamParser::parse_json_call(const std::string& body) {
     return true;
 }
 
+bool StreamParser::check_empty_edit(const json& args) {
+    if (!args.contains("new_string") || args["new_string"] != "") return true;
+    // A standalone text field can legitimately be empty. Require confirmation
+    // for replacement calls, including a missing target on the file edit tool.
+    if (!file_edit(tools_, current_.name) && !args.contains("old_string") &&
+        !args.contains("path") && !args.contains("file_path")) return true;
+
+    auto& confirmation = validation_.confirmed_empty_edit;
+    const char* key = args.contains("file_path") ? "file_path" : "path";
+    const bool single = !args.contains("replace_all") ||
+                        (args["replace_all"].is_boolean() && !args["replace_all"].get<bool>());
+    if (confirmation && confirmation->tool == current_.name && single &&
+        args.size() == (args.contains("replace_all") ? 4u : 3u) &&
+        args.contains(key) && args[key] == confirmation->path &&
+        args.contains("old_string") && args["old_string"] == confirmation->old_string) {
+        confirmation.reset();
+        return true;
+    }
+    set_error("Empty replacement blocked. Supply the intended text or obtain explicit "
+              "client confirmation for this deletion.", "emptyReplacement", "$.new_string");
+    return false;
+}
+
 bool StreamParser::valid_call(const json& args) {
     if (!args.is_object()) {
         set_error("Tool arguments for " + diagnostic_name(current_.name) +
@@ -907,9 +948,9 @@ bool StreamParser::valid_call(const json& args) {
         const json& function = tool["function"];
         if (function["name"] != current_.name) continue;
         if (!function.contains("parameters") || !function["parameters"].is_object())
-            return true;
+            return check_empty_edit(args);
         const json& schema = function["parameters"];
-        if (check_value(args, schema, "$", &error_, &error_details_)) return true;
+        if (check_value(args, schema, "$", &error_, &error_details_)) return check_empty_edit(args);
         error_details_["tool"] = bounded_text(current_.name);
         error_details_["call_index"] = current_.index;
         error_.insert(std::string("Invalid tool arguments").size(),
@@ -929,7 +970,7 @@ bool StreamParser::finish_call(std::vector<Event>* events) {
         if (!valid_call(json::parse(current_.arguments + suffix, nullptr, false))) return false;
         emit_arguments(suffix, events);
     }
-    if (validation_.strict || validation_.json_calls) {
+    if (defer_xml_ || validation_.json_calls) {
         events->push_back(Event{EventType::CallStart, current_.index, current_.id, current_.name, {}});
         events->push_back(Event{EventType::ArgumentsDelta, current_.index, current_.id,
                                 current_.name, current_.arguments});

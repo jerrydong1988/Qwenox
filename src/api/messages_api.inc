@@ -217,6 +217,7 @@ json anthropic_to_chat(const json& in, std::string* prefill) {
     json out = json::object();
     out["messages"] = anthropic_messages(in);
     if (in.contains("model")) out["model"] = in["model"];
+    if (in.contains("confirmed_empty_edit")) out["confirmed_empty_edit"] = in["confirmed_empty_edit"];
     if (in.contains("strict_tool_validation")) out["strict_tool_validation"] = in["strict_tool_validation"];
     if (in.contains("tool_call_format")) out["tool_call_format"] = in["tool_call_format"];
     for (const char* key : {"preserve_reasoning", "auto_disable_thinking_with_tools",
@@ -466,7 +467,8 @@ void messages_impl(const http::Request& q, http::Response* r, http::Stream* st) 
         parser.finish();
         if (parser.has_partial_call() && o.reason != "length")
             http::fail(502, parser.error(), "model_output_error", "invalid_tool_call",
-                       tool_setup.validation.strict ? parser.error_details() : json(nullptr));
+                       tool_setup.validation.strict || parser.error_details()["keyword"] == "emptyReplacement"
+                           ? parser.error_details() : json(nullptr));
 
         json content = json::array();
         if (!reasoning.empty())
@@ -624,7 +626,8 @@ void messages_impl(const http::Request& q, http::Response* r, http::Stream* st) 
     if (!dispatch_tool_events(parser.finish())) return;
         if (parser.has_partial_call() && o.reason != "length")
             http::fail(502, parser.error(), "model_output_error", "invalid_tool_call",
-                       tool_setup.validation.strict ? parser.error_details() : json(nullptr));
+                       tool_setup.validation.strict || parser.error_details()["keyword"] == "emptyReplacement"
+                           ? parser.error_details() : json(nullptr));
 
     // A tool block still open_kind here was cut off mid-call.
     const bool partial_call = parser.has_partial_call() || open_kind == Block::Tool;

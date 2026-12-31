@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -35,12 +36,21 @@ bool parse_tool_choice(const json* input, const json& tools, ToolChoice* output,
 // results back into the order declared by the preceding tool_calls array.
 bool normalize_messages(json* messages, std::string* error);
 
+// A client-side confirmation is scoped to one exact edit in one response.
+// It never becomes part of the model prompt or a tool argument.
+struct EmptyEdit {
+    std::string tool;
+    std::string path;
+    std::string old_string;
+};
+
 // Opt in per request. The existing function.strict metadata stays compatible.
 struct Validation {
     bool strict = false;
     bool parallel = true;
     std::string named;
     bool json_calls = false;
+    std::optional<EmptyEdit> confirmed_empty_edit;
 };
 
 // Check normalized definitions before rendering a prompt or starting inference.
@@ -103,6 +113,7 @@ class StreamParser {
     bool finish_parameter(std::string raw, std::vector<Event>* events);
     bool finish_call(std::vector<Event>* events);
     bool valid_call(const json& args);
+    bool check_empty_edit(const json& args);
     bool valid_name(const std::string& name);
     bool parse_json_call(const std::string& body);
     void set_error(std::string message, const std::string& keyword,
@@ -114,6 +125,7 @@ class StreamParser {
     IdFactory make_id_;
     bool enabled_ = true;
     Validation validation_;
+    bool defer_xml_ = false;
     State state_ = State::Text;
     // Scan each byte once; the normal ToolTail state handles the closing tag.
     size_t json_offset_ = 0;

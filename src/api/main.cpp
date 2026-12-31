@@ -1692,6 +1692,9 @@ struct ToolSetup {
     json tools = json::array();
     toolparse::ToolChoice choice;
     toolparse::Validation validation;
+    json named_tools = nullptr;
+
+    const json& prompt_tools() const { return named_tools.is_null() ? tools : named_tools; }
 
     bool enabled() const { return choice.tools_enabled() && !tools.empty(); }
 };
@@ -1721,6 +1724,33 @@ ToolSetup parse_tool_setup(const json& body) {
         }
         result.validation.parallel = bool_field(body, "parallel_tool_calls", true);
         result.validation.named = result.choice.name;
+        // Limit the prompt to the one callable function. Keep the full registry
+        // for validation (including named-choice diagnostics on subsequent calls).
+        if (result.validation.json_calls && result.choice.mode == toolparse::ToolChoice::Mode::Named) {
+            for (const auto& tool : result.tools) {
+                if (tool["function"]["name"] == result.choice.name) {
+                    result.named_tools = json::array({tool});
+                    break;
+                }
+            }
+        }
+    }
+    if (body.contains("confirmed_empty_edit")) {
+        const auto& c = body["confirmed_empty_edit"];
+        const auto nonempty = [&](const char* key) {
+            return c.contains(key) && c[key].is_string() &&
+                   !c[key].get_ref<const std::string&>().empty();
+        };
+        if (!c.is_object() || c.size() != 3 || !nonempty("tool") ||
+            !nonempty("path") || !nonempty("old_string"))
+            http::fail(400, "confirmed_empty_edit requires exactly tool, path and old_string as nonempty strings");
+        if (!result.enabled() || (!result.choice.name.empty() && result.choice.name != c["tool"]) ||
+            std::count_if(result.tools.begin(), result.tools.end(), [&](const json& t) {
+                return t["function"]["name"] == c["tool"];
+            }) != 1)
+            http::fail(400, "confirmed_empty_edit must identify one available function");
+        result.validation.confirmed_empty_edit = toolparse::EmptyEdit{
+            c["tool"].get<std::string>(), c["path"].get<std::string>(), c["old_string"].get<std::string>()};
     }
     return result;
 }
@@ -2725,7 +2755,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
 
     ToolSetup tool_setup = parse_tool_setup(body);
     chat_template::Options opts = model_chat_options(body);
-    if (tool_setup.enabled()) opts.tools = &tool_setup.tools;
+    if (tool_setup.enabled()) opts.tools = &tool_setup.prompt_tools();
     static const json kTrue = true;
     opts.add_generation_prompt = &kTrue;
     json normalized_effort;
@@ -2933,7 +2963,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
     chat_template::Options opts = model_chat_options(body);
     static const json kTrue = true;
     opts.add_generation_prompt = &kTrue;
-    if (tool_setup.enabled()) opts.tools = &tool_setup.tools;
+    if (tool_setup.enabled()) opts.tools = &tool_setup.prompt_tools();
     if (body.contains("enable_thinking") && !body["enable_thinking"].is_null())
         opts.enable_thinking = &body["enable_thinking"];
     if (body.contains("preserve_thinking") && !body["preserve_thinking"].is_null())

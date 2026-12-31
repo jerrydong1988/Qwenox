@@ -14,7 +14,7 @@ WRITE = dict(name='write', parameters={
     'properties': {'text': {'type': 'string'}, 'n': {'type': 'integer'}, 'list': {'type': 'array'}}})
 PING = dict(name='ping', parameters={'type': 'object', 'additionalProperties': False})
 # Model-provided template with explicit format selection, used only by the Jinja build.
-TEMPLATE = """{% if tools %}{% if tool_call_format == 'json' %}<tool_call>{"name":"write","arguments":{}}</tool_call>
+TEMPLATE = """{% if tools %}{% for t in tools %}{{ t.function.name }}{% endfor %}{% if tool_call_format == 'json' %}<tool_call>{"name":"write","arguments":{}}</tool_call>
 {% else %}<tool_call><function=write></function></tool_call>{% endif %}{% endif %}
 {% for m in messages %}{{ m.content }}{% for c in m.get('tool_calls', []) %}
 {% if tool_call_format == 'json' %}<tool_call>{{ c.function | tojson }}</tool_call>{% endif %}
@@ -156,9 +156,12 @@ def checks(base, ep):
                 choice = dict(type='function', function=dict(name='write'))
             wire(ep)
             check(base, path, 7, stream, good, tool_choice=choice)
-            assert prompt(ep).endswith('<tool_call>\n{"name":"write","arguments":')
+            forced_prompt = prompt(ep)
+            assert forced_prompt.endswith('<tool_call>\n{"name":"write","arguments":')
+            assert 'ping' not in forced_prompt and 'write' in forced_prompt
             check(base, path, 8, stream, good, tool_choice='required')
-            assert prompt(ep).endswith('<tool_call>\n')
+            required_prompt = prompt(ep)
+            assert required_prompt.endswith('<tool_call>\n') and 'ping' in required_prompt
             check(base, path, 14, stream, error='tool_choice', index=1, tool_choice=choice)
             for case, keyword in [(2, 'required'), (3, 'duplicateParameter'), (4, 'unknownTool'),
                                   (5, 'required'), (9, 'framing'), (11, 'type'), (15, 'framing')]:

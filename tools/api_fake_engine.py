@@ -247,6 +247,39 @@ def handle(conn):
                     send_line(conn, f"T {req} {token} -0.1")
                 send_line(conn, f"D {req} {reason} {n_ids} {len(tokens)} 1.0 2.0 0 0 0 0 0")
                 continue
+            if 717230 <= seed <= 717249:
+                # Simulate exact edits in both model formats, one UTF-8 byte per token.
+                n = (seed - 717230) % 10
+                fn = "my_patch" if n == 8 else "edit_file"
+                args = {"path": "demo.txt", "old_string": "private-original", "new_string": ""}
+                if n == 1:
+                    args["new_string"] = "replacement"
+                elif n == 2:
+                    args["replace_all"] = True
+                elif n == 3:
+                    args["file_path"] = args.pop("path")
+                elif n == 4:
+                    args["old_string"] = "wrong-original"
+                elif n == 5:
+                    args["path"] = "other.txt"
+                elif n == 6:
+                    args["new_string"] = "   "
+                elif n == 9:
+                    args["confirmed_empty_edit"] = True
+                if seed >= 717240:
+                    block = json.dumps({"name": fn, "arguments": args})
+                else:
+                    params = "".join(f"<parameter={k}>\n{str(v).lower() if isinstance(v, bool) else v}\n</parameter>\n"
+                                     for k, v in args.items())
+                    block = f"<function={fn}>\n{params}</function>"
+                answer = f"<tool_call>\n{block}\n</tool_call>"
+                if n == 7:
+                    answer += "\n" + answer
+                tokens = [1024 + b for b in answer.encode()][:int(fields[2])]
+                for token in tokens:
+                    send_line(conn, f"T {req} {token} -0.1")
+                send_line(conn, f"D {req} done {n_ids} {len(tokens)} 1.0 2.0 0 0 0 0 0")
+                continue
             # Distinct seeds let tests reconstruct raw frames independently of the
             # API. The barrier requires two simultaneous GENs, not just two clients.
             if 717200 <= seed <= 717217:
