@@ -14,12 +14,14 @@ import threading
 import time
 
 if __package__:
+    from .qwenox_stream import collect
     from .harness_policy import HarnessPolicy, InvalidTurn, digest
 else:
+    from qwenox_stream import collect
     from harness_policy import HarnessPolicy, InvalidTurn, digest
 
 
-def profile(port):
+def profile(port, *, ptc=False):
     provider = dict(api="openai-completions", baseURL=f"http://127.0.0.1:{port}/v1",
                     apiKeyEnv="QX_LOCAL_STUB", displayName="Qwenox local test",
                     models=[dict(id="qwen3.8-flash-next", name="Flash Next",
@@ -27,12 +29,16 @@ def profile(port):
     disabled = ("tool-registry-ptc tool-bash tool-pwsh tool-jobs tool-web tool-agent-team "
                 "tool-subagent-control tool-subagent tool-subagent-fork tool-skill tool-todo "
                 "tool-goal tool-fs-search session-title-llm session-telemetry-otel llm-retry")
-    return [
+    patch = [
         dict(id="llm-pi-ai", config=dict(providers={"local-qx": provider})),
         dict(id="agent-default-model", config=dict(provider="local-qx", model="qwen3.8-flash-next")),
         dict(id="tool-registry-native", disabled=False),
         *[dict(id=i, disabled=True) for i in disabled.split()],
     ]
+    if ptc:
+        # Leave DSH's own registry defaults intact.
+        return [p for p in patch if not p["id"].startswith("tool-registry-")]
+    return patch
 
 
 def environment(root, token):
@@ -74,7 +80,8 @@ def stream(reply):
     yield b"data: [DONE]\n\n"
 
 
-def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150):
+def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150, *,
+                 ptc=False, streaming=False):
     """Create a new workspace, never accept an existing project as the run directory."""
     if not isinstance(task, str) or not task.strip() or type(api_port) is not int or not 0 < api_port < 65536:
         raise ValueError("expected a task and a loopback API port")
@@ -100,17 +107,28 @@ def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150):
             raise InvalidTurn("unexpected workspace identity")
         return p.read_bytes()
 
+    frames, transport = [], []
+
     def generate(body):
+        if streaming:
+            body = dict(body, stream=True, stream_options={"include_usage": True})
         conn = http.client.HTTPConnection("127.0.0.1", api_port, timeout=60)
         try:
             conn.request("POST", "/v1/chat/completions", json.dumps(body).encode(),
                          {"Content-Type": "application/json"})
             res = conn.getresponse()
+            if streaming and res.status == 200:
+                if res.headers.get_content_type() != "text/event-stream":
+                    raise InvalidTurn("expected SSE")
+                status, value = collect(res, frames)
+                transport.append(dict(status=status, events=sum(x.startswith(b"data:") for x in frames),
+                                      req=value.get("id"), usage=value.get("usage")))
+                return status, value
             return res.status, json.load(res)
         finally:
             conn.close()
 
-    policy = HarnessPolicy(files, snapshot, verify, fmt, generate, task=task)
+    policy = HarnessPolicy(files, snapshot, verify, fmt, generate, task=task, ptc=ptc)
     token = secrets.token_hex(24)
     failures = []
 
@@ -130,7 +148,15 @@ def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150):
                 if failures or not 0 < size <= 2**20:
                     raise InvalidTurn("invalid request or session closed")
                 body = json.loads(self.rfile.read(size))
-                chunks = list(stream(policy.respond(body)))
+                if streaming and body.get("stream") is not True:
+                    raise InvalidTurn("DSH did not request SSE")
+                reply = policy.respond(body)
+                # Preserve native SSE boundaries. PTC requires a schema
+                # translation and local verification has no upstream frames.
+                if streaming and not ptc and reply is not None:
+                    chunks = list(frames)
+                else:
+                    chunks = list(stream(reply))
             except Exception as exc:
                 failures.append(str(exc) if isinstance(exc, InvalidTurn) else type(exc).__name__)
                 return self.send_error(400, "Local tool policy stopped the session")
@@ -142,7 +168,7 @@ def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150):
 
     with HTTPServer(("127.0.0.1", 0), Handler) as srv:
         patch = root / "local.yml"
-        patch.write_text(json.dumps(profile(srv.server_port)), encoding="utf8")
+        patch.write_text(json.dumps(profile(srv.server_port, ptc=ptc)), encoding="utf8")
         env = environment(root, token)
         worker = threading.Thread(target=srv.serve_forever, daemon=True)
         worker.start()
@@ -169,7 +195,7 @@ def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150):
     final = {p: snapshot(p) for p in files}
     complete = (policy.completed and result.returncode == 0 and not failures and
                 all(policy.reads[p] == digest(data) for p, data in final.items()))
-    return dict(exit=result.returncode, completed=complete, failures=failures,
+    return dict(exit=result.returncode, completed=complete, failures=failures, transport=transport,
                 requests=policy.requests, events=stdout.decode("utf8", "replace").replace(token, "***"),
                 stderr=stderr.decode("utf8", "replace").replace(token, "***"),
                 files=final)

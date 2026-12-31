@@ -101,7 +101,8 @@ class NativeTests(unittest.TestCase):
         body = self.requests[-1]
         self.assertEqual(body["messages"][1], dict(role="user", content="edit a"))
         self.assertNotIn("session reminder", str(body))
-        self.assertEqual(json.loads(body["messages"][-1]["content"]), dict(ok=True, content="A\n"))
+        self.assertEqual(self.policy.receipts["1"], dict(ok=True, content="A\n"))
+        self.assertEqual(json.loads(body["messages"][-1]["content"]), dict(file_path="a", content="A\n"))
         for t in body["tools"]:
             schema = t["function"]["parameters"]
             self.assertEqual(schema["properties"]["file_path"]["enum"], ["a", "b"])

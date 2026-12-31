@@ -210,7 +210,7 @@ python -B tools/agent_reliability/test_code_action_guard.py
 
 `harness_headless.run_headless` is a Windows test adapter for DSH headless
 (native registry, tested with 0.4.1-alpha.1). Use trusted UTF-8 fixtures,
-a new directory below a private scratch root, the installed CLI path and
+a new directory below a private scratch root, a trusted CLI path and
 an isolated, unauthenticated Qwenox Flash Next loopback test port. Keep one
 writer per workspace. The caller owns the scratch directory and its cleanup.
 From the repository root a test can call the adapter as follows.
@@ -233,24 +233,84 @@ def check_client(cli_path, scratch_root, api_port, fmt):
 ```
 
 The adapter creates a private profile and workspace, starts a loopback
-provider with a per-session token, and launches the installed CLI. Its
-model-facing prompt is specific to this one task. It checks the original
-user message, selects the native read/edit subset, enumerates fixture paths,
-and summarizes validated receipts without DSH's absolute workspace paths or
-unavailable tools. XML and JSON select the Qwenox tool-call format. The
-bridge buffers each non-streaming response before emitting SSE to DSH.
-DSH performs the native operations. Each edit needs a matching full read
-and one unique nonempty replacement. This profile has no deletion grant.
-A failed or stale receipt stops the session. A trusted local verifier can
-send a labeled completion receipt to DSH after all current files are read.
-Check `completed` and the final files independently of CLI exit status.
+provider with a per-session token, and launches the CLI. It verifies the
+original task, enumerates fixture paths and checks file versions and tool
+receipts. DSH performs all file operations. An edit needs a matching full
+read and one unique nonempty replacement. No deletion authority is granted.
+Only the host verifier can send the labeled completion receipt after all
+current files have been read. Check the returned files and `completed`
+independently of CLI exit status.
 
-This is an opt-in native-tool integration test. It does not install a
-provider, change desktop or PTC defaults, provide transactional file locks,
-or support untrusted workspaces. Keep raw event logs private.
+The test adapter accepts two independent keyword options.
+
+| Option | Default | Enabled |
+|---|---|---|
+| `streaming` | Full response converted to SSE | Request real Qwenox SSE and validate deltas, IDs, finish and end marker before releasing a turn |
+| `ptc` | Native DSH read/edit registry | Leave DSH registry selection at its default, require run_code and the read/edit declarations |
+
+For example, pass `streaming=True, ptc=True` to `run_headless` for the
+default-registry test. PTC uses the same narrow model-facing tool contract.
+The bridge compiles each approved call into a single fixed
+`inspect(await tools.read(...))` or `inspect(await tools.edit(...))` statement
+using JSON literals. It never evaluates a model-generated program. It maps
+DSH receipts back to the original call IDs. This tests real PTC execution
+through the adapter. Direct model generation of arbitrary TypeScript is
+outside this contract. On Windows, a sandboxed PTC worker can fail to load
+an installation under AppData. Use an intact, independently verified copy
+in a private accessible location for this check. Keep sandbox settings and
+approval requirements intact. The host can report partial file enforcement.
+
+The native streaming path preserves original Qwenox SSE frames after
+validation. PTC translates the wire schema and emits new frames. Neither
+path dispatches a tool speculatively. Both HTTP errors and in-band error
+frames with HTTP 200 can represent rejected calls. Disconnects, malformed
+deltas, truncated calls and missing end markers cannot authorize edits.
+No first-token latency improvement is implied by this buffering.
+
+The JSON profile uses compact tool receipts after a verified read. It keeps
+the entire source as quoted tool data, labels its relative path and removes
+redundant field descriptions. Only display line endings are normalized.
+The user task, strict keys, allowed paths and byte comparisons are retained.
+No refusal is converted into a write or treated as successful completion.
+
+### Cooperating file writers
+
+`versioned_file.VersionedFile` is an opt-in storage primitive for trusted
+private test files. The host authorizes the operation, obtains a version
+from a prior complete read, and supplies the exact replacement bytes.
+
+```python
+from tools.agent_reliability.versioned_file import VersionedFile, version
+
+target = VersionedFile(workspace, "src/config.py")
+before = target.read()
+# Obtain approved_bytes from the authorized host edit path.
+target.replace(version(before), approved_bytes)
+```
+
+All participating processes must use this protocol. It uses a stable
+per-file OS lock in a reserved sibling `.qwenox-txn` directory and compares
+the version while holding that lock. On contention, a caller may retry
+only a known non-write. On version mismatch discard previous read permits.
+After an interrupted or uncertain operation stop the task, run `recover()`
+under the lock and re-read. `not_started` and `prior_intact` indicate that
+the previous operation was not published. `committed` means the new bytes
+are present. `clean` alone cannot prove whether an earlier write succeeded.
+Recheck the task contract before continuing. No edits are automatically
+replayed. Unknown versions or journal conflicts raise `RecoveryRequired`
+and require review. Leave the lock directory in place during use.
+
+This is a single-file protocol for disposable workspaces. Native DSH edits
+use the separate single-writer adapter. The protocol provides no isolation
+from unrelated editors, metadata preservation, directory durability after
+power failure, multi-file transactions or protection in hostile directories.
+Do not point these tests at an installed profile or a working project.
+
 Run the offline checks from the repository root.
 
 ```text
 python -B tools/agent_reliability/test_read_policy.py
 python -B tools/agent_reliability/test_harness_policy.py
+python -B tools/agent_reliability/test_qwenox_stream.py
+python -B tools/agent_reliability/test_versioned_file.py
 ```
