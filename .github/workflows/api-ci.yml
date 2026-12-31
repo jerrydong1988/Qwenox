@@ -1,0 +1,79 @@
+name: API regression
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: api-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  api:
+    name: API (${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [standard, 35b]
+    env:
+      VARIANT: ${{ matrix.variant }}
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install CPU dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libpng-dev libjpeg-dev libwebp-dev
+
+      # Compile only the HTTP front end. No ROCm, model weights or desktop systemd session.
+      - name: Build API
+        shell: bash
+        run: |
+          mkdir -p build
+          extra=()
+          if [[ "$VARIANT" == 35b ]]; then
+            extra=(-DQWENOX_QWEN4_API -Ithird_party/llama/common src/api/jinja_template.cpp
+                   third_party/llama/common/unicode.cpp
+                   third_party/llama/common/jinja/{lexer,parser,runtime,string,value}.cpp)
+          fi
+          g++ -std=c++17 -O1 -Isrc/api -Ithird_party "${extra[@]}" \
+            src/api/{http,engine_client,tokenizer,chat_template,json_py,toolparse}.cpp \
+            src/api/{vision,reqstat,reqstat_read,snap_cuts,main}.cpp \
+            -lpng -ljpeg -lwebp -pthread -o build/qwenox-api
+
+      - name: Parser, Messages and tool lifecycle
+        if: matrix.variant == 'standard'
+        shell: bash
+        run: |
+          g++ -std=c++17 -O1 -Isrc/api -Ithird_party \
+            src/api/{toolparse,json_py,toolparse_test}.cpp -o build/toolparse_test
+          build/toolparse_test
+          python3 tools/messages_api_test.py --api build/qwenox-api --output "$RUNNER_TEMP/messages"
+          python3 tools/api_tool_failure_test.py --api build/qwenox-api
+          python3 tools/api_tool_resume_test.py --api build/qwenox-api --slots 2
+
+      - name: Responses and tool format compatibility
+        shell: bash
+        run: |
+          python3 tools/api_responses_reasoning_test.py --api build/qwenox-api --slots 2
+          # The base branch predates strict validation. Require all four suites
+          # together as soon as the feature or any of its tests is present.
+          if grep -q strict_tool_validation src/api/main.cpp ||
+             [[ -f tools/api_strict_validation_test.py || -f tools/api_json_tools_test.py ||
+                -f tools/api_empty_edit_test.py || -f tools/api_stream_schema_test.py ]]; then
+            extra=()
+            if [[ "$VARIANT" == 35b ]]; then extra=(--jinja); fi
+            python3 tools/api_strict_validation_test.py --api build/qwenox-api
+            python3 tools/api_json_tools_test.py --api build/qwenox-api "${extra[@]}"
+            python3 tools/api_empty_edit_test.py --api build/qwenox-api
+            python3 tools/api_stream_schema_test.py --api build/qwenox-api
+          fi
