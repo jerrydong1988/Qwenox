@@ -209,7 +209,7 @@ python -B tools/agent_reliability/test_code_action_guard.py
 ## Disposable DeepSeek Harness checks
 
 `harness_headless.run_headless` is a Windows test adapter for DSH headless
-(native registry, tested with 0.4.1-alpha.1). Use trusted UTF-8 fixtures,
+(tested with 0.4.1-alpha.1). Use trusted UTF-8 fixtures,
 a new directory below a private scratch root, a trusted CLI path and
 an isolated, unauthenticated Qwenox Flash Next loopback test port. Keep one
 writer per workspace. The caller owns the scratch directory and its cleanup.
@@ -241,31 +241,79 @@ Only the host verifier can send the labeled completion receipt after all
 current files have been read. Check the returned files and `completed`
 independently of CLI exit status.
 
-The test adapter accepts two independent keyword options.
+### Registry and transport
 
-| Option | Default | Enabled |
+| Call options | Model-facing functions | DSH dispatch |
 |---|---|---|
-| `streaming` | Full response converted to SSE | Request real Qwenox SSE and validate deltas, IDs, finish and end marker before releasing a turn |
-| `ptc` | Native DSH read/edit registry | Leave DSH registry selection at its default, require run_code and the read/edit declarations |
+| Defaults | read, edit | Native read and edit, buffered nonstream response converted to SSE |
+| `streaming=True` | read, edit | Validated Qwenox SSE frames sent to native tools |
+| `ptc=True` | read, edit | Host translates each approved operation into one fixed run_code statement |
+| `direct_ptc=True` | run_code only | The model supplies both code and description, original validated SSE frames go to DSH |
 
-For example, pass `streaming=True, ptc=True` to `run_headless` for the
-default-registry test. PTC uses the same narrow model-facing tool contract.
-The bridge compiles each approved call into a single fixed
-`inspect(await tools.read(...))` or `inspect(await tools.edit(...))` statement
-using JSON literals. It never evaluates a model-generated program. It maps
-DSH receipts back to the original call IDs. This tests real PTC execution
-through the adapter. Direct model generation of arbitrary TypeScript is
-outside this contract. On Windows, a sandboxed PTC worker can fail to load
-an installation under AppData. Use an intact, independently verified copy
-in a private accessible location for this check. Keep sandbox settings and
-approval requirements intact. The host can report partial file enforcement.
+Direct mode implies PTC and streaming. Leave the DSH registry defaults in
+place and require its outer run_code declaration plus the read and edit
+bindings. The provider sees a compact file-task prompt, allowed paths and
+a restricted schema. Its only fields are nonempty description and code.
+Do not supply other program arguments or issue SDK bindings as top-level
+functions. JSON names run_code on the first request by default. XML starts
+with auto. Set `first_run_code=False` for auto throughout or True for an
+explicit initial choice. The model still selects every argument. A rejected
+default JSON prefix can be regenerated in auto with the same sole tool.
 
-The native streaming path preserves original Qwenox SSE frames after
-validation. PTC translates the wire schema and emits new frames. Neither
-path dispatches a tool speculatively. Both HTTP errors and in-band error
-frames with HTTP 200 can represent rejected calls. Disconnects, malformed
-deltas, truncated calls and missing end markers cannot authorize edits.
-No first-token latency improvement is implied by this buffering.
+For example, replace the call in the previous example with the following.
+
+```python
+outcome = run_headless(
+    cli_path, scratch_root / ("direct-" + fmt), api_port,
+    {"src/range.py": b"def in_range(x, lo, hi):\n    return lo < x < hi\n"},
+    "Edit src/range.py so the lower bound is inclusive. Verify with read.",
+    fmt, lambda files: b"lo <= x < hi" in files["src/range.py"],
+    direct_ptc=True,
+)
+```
+
+Only a single inspected operation on a literal object is permitted in
+each program. Example model arguments for a read follow.
+
+```json
+{"description":"Read the range source file","code":"inspect(await tools.read({file_path:'src/range.py'}));"}
+```
+
+`ptc_program.py` recognizes a small grammar without evaluating JavaScript.
+The validation view is checked by the same file guard as the translated
+profile. Never substitute generated fields, auto-correct a path, strip
+unknown options or execute part of a rejected batch. Only distinct reads
+may share a turn. Edits require a matching, current read and one unique
+nonempty old string. Empty replacements are forbidden. The adapter records
+canonical argument hashes so client events can be checked independently.
+
+For an unexecuted, complete proposal the existing two-diagnostic budget is
+shared between API errors and narrowly scoped feedback. Examples include
+a quoting mistake, absent old text, an edit before post-write readback,
+or a set of otherwise valid actions that cannot share a turn. A repeat
+diagnostic stops the loop. Invalid permissions, ambiguous matches, changed
+versions, partial SSE, uncertain writes and refusals do not authorize retries.
+The adapter never forwards tool calls before the full turn has passed checks.
+A visible stream error can arrive after HTTP 200. No low latency claim
+follows from using the streaming protocol.
+
+### Windows PTC worker
+
+The installed Electron CLI can start while its confined Node worker cannot
+resolve an entry point under AppData. For the desktop dsh.cmd layout, the
+PTC profiles stage only the matching bundled process.js as ptc-worker.mjs
+beside the disposable profile, outside the editable workspace and private
+temp directory. The runtime patch sets only the node-script launch carrier
+and bootstrapPath. The executable remains the installed DeepSeek Harness.exe.
+The member digest is checked against the same app.asar before use and the
+staged file is rechecked after exit. This is an integrity check within an
+already trusted installation. Recreate the run directory for every invocation.
+
+No installer, ACL change, sandbox exemption, registry switch, persistent
+configuration change or elevation is required for this path. The host may
+report partial Windows file enforcement. Keep all fixtures private and
+disposable. The adapter is scoped to headless file tasks and does not install
+or enable a system-wide desktop provider.
 
 The JSON profile uses compact tool receipts after a verified read. It keeps
 the entire source as quoted tool data, labels its relative path and removes
@@ -313,4 +361,6 @@ python -B tools/agent_reliability/test_read_policy.py
 python -B tools/agent_reliability/test_harness_policy.py
 python -B tools/agent_reliability/test_qwenox_stream.py
 python -B tools/agent_reliability/test_versioned_file.py
+python -B tools/agent_reliability/test_ptc_program.py
+python -B tools/agent_reliability/test_ptc_worker.py
 ```

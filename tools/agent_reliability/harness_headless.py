@@ -14,9 +14,11 @@ import threading
 import time
 
 if __package__:
+    from .ptc_worker import stage_worker, verify_worker
     from .qwenox_stream import collect
     from .harness_policy import HarnessPolicy, InvalidTurn, digest
 else:
+    from ptc_worker import stage_worker, verify_worker
     from qwenox_stream import collect
     from harness_policy import HarnessPolicy, InvalidTurn, digest
 
@@ -81,10 +83,12 @@ def stream(reply):
 
 
 def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150, *,
-                 ptc=False, streaming=False):
+                 ptc=False, streaming=False, direct_ptc=False, first_run_code=None):
     """Create a new workspace, never accept an existing project as the run directory."""
     if not isinstance(task, str) or not task.strip() or type(api_port) is not int or not 0 < api_port < 65536:
         raise ValueError("expected a task and a loopback API port")
+    if direct_ptc:
+        ptc = streaming = True
     root = Path(root).absolute()
     if not files or fmt not in ("xml", "json") or root.resolve() != root:
         raise ValueError("expected a new, private workspace")
@@ -128,7 +132,8 @@ def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150, *,
         finally:
             conn.close()
 
-    policy = HarnessPolicy(files, snapshot, verify, fmt, generate, task=task, ptc=ptc)
+    policy = HarnessPolicy(files, snapshot, verify, fmt, generate, task=task, ptc=ptc,
+                           direct_ptc=direct_ptc, first_run_code=first_run_code)
     token = secrets.token_hex(24)
     failures = []
 
@@ -151,9 +156,8 @@ def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150, *,
                 if streaming and body.get("stream") is not True:
                     raise InvalidTurn("DSH did not request SSE")
                 reply = policy.respond(body)
-                # Preserve native SSE boundaries. PTC requires a schema
-                # translation and local verification has no upstream frames.
-                if streaming and not ptc and reply is not None:
+                # Only the P2 translation path needs new tool frames.
+                if streaming and (not ptc or direct_ptc) and reply is not None:
                     chunks = list(frames)
                 else:
                     chunks = list(stream(reply))
@@ -168,7 +172,12 @@ def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150, *,
 
     with HTTPServer(("127.0.0.1", 0), Handler) as srv:
         patch = root / "local.yml"
-        patch.write_text(json.dumps(profile(srv.server_port, ptc=ptc)), encoding="utf8")
+        config = profile(srv.server_port, ptc=ptc)
+        worker_hash = None
+        if ptc and os.name == "nt" and Path(cli).match("resources/runtime/cli/bin/dsh.cmd"):
+            launch, worker_hash = stage_worker(cli, root)
+            config.append(launch)
+        patch.write_text(json.dumps(config), encoding="utf8")
         env = environment(root, token)
         worker = threading.Thread(target=srv.serve_forever, daemon=True)
         worker.start()
@@ -192,10 +201,12 @@ def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150, *,
         finally:
             srv.shutdown()
             worker.join()
+    if worker_hash:
+        verify_worker(root / 'ptc-worker.mjs', worker_hash)
     final = {p: snapshot(p) for p in files}
     complete = (policy.completed and result.returncode == 0 and not failures and
                 all(policy.reads[p] == digest(data) for p, data in final.items()))
-    return dict(exit=result.returncode, completed=complete, failures=failures, transport=transport,
+    return dict(worker_hash=worker_hash, exit=result.returncode, completed=complete, failures=failures, transport=transport,
                 requests=policy.requests, events=stdout.decode("utf8", "replace").replace(token, "***"),
                 stderr=stderr.decode("utf8", "replace").replace(token, "***"),
                 files=final)
