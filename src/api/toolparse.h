@@ -78,9 +78,9 @@ struct Event {
 // format. The framing newlines are removed, but string values are not trimmed.
 // JSON mode accepts a single {"name": ..., "arguments": {...}} inside
 // each tool_call block. Only complete and validated calls produce events.
-// In default XML mode, declared string parameters stream before their closing tag arrives;
-// structured values wait for closure so schema coercion cannot change bytes
-// that were already sent to a client. Strict calls defer all tool events until validation.
+// Default XML can stream string parameters early for flat, closed non-edit
+// schemas. Open, composed, edit and strict calls defer all tool events until
+// the call closes and validates. Ordinary content still streams independently.
 class StreamParser {
   public:
     using IdFactory = std::function<std::string()>;

@@ -247,9 +247,14 @@ def handle(conn):
                     send_line(conn, f"T {req} {token} -0.1")
                 send_line(conn, f"D {req} {reason} {n_ids} {len(tokens)} 1.0 2.0 0 0 0 0 0")
                 continue
-            if 717230 <= seed <= 717249:
+            if 717230 <= seed <= 717251:
                 # Simulate exact edits in both model formats, one UTF-8 byte per token.
-                n = (seed - 717230) % 10
+                # 250/251 repeat custom XML/JSON case 8 with two live GENs.
+                paired = seed in (717250, 717251)
+                edit_seed = {717250: 717238, 717251: 717248}.get(seed, seed)
+                if paired:
+                    JSON_PAIR.wait(timeout=6)
+                n = (edit_seed - 717230) % 10
                 fn = "my_patch" if n == 8 else "edit_file"
                 args = {"path": "demo.txt", "old_string": "private-original", "new_string": ""}
                 if n == 1:
@@ -266,7 +271,7 @@ def handle(conn):
                     args["new_string"] = "   "
                 elif n == 9:
                     args["confirmed_empty_edit"] = True
-                if seed >= 717240:
+                if edit_seed >= 717240:
                     block = json.dumps({"name": fn, "arguments": args})
                 else:
                     params = "".join(f"<parameter={k}>\n{str(v).lower() if isinstance(v, bool) else v}\n</parameter>\n"
@@ -276,8 +281,10 @@ def handle(conn):
                 if n == 7:
                     answer += "\n" + answer
                 tokens = [1024 + b for b in answer.encode()][:int(fields[2])]
-                for token in tokens:
+                for pos, token in enumerate(tokens):
                     send_line(conn, f"T {req} {token} -0.1")
+                    if paired and pos == len(tokens) // 2:
+                        JSON_PAIR.wait(timeout=6)
                 send_line(conn, f"D {req} done {n_ids} {len(tokens)} 1.0 2.0 0 0 0 0 0")
                 continue
             # Distinct seeds let tests reconstruct raw frames independently of the

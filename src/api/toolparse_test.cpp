@@ -63,19 +63,21 @@ int main() {
           "schema coercion");
 
     ids = 0;
-    toolparse::StreamParser bytewise(tools(), make_id);
+    json closed = tools();
+    closed[0]["function"]["parameters"]["additionalProperties"] = false;
+    toolparse::StreamParser bytewise(closed, make_id);
     std::string streamed_args;
     bool opened_before_close = false;
-    for (char c : raw) {
-        for (const auto& event : bytewise.feed(std::string(1, c))) {
+    for (size_t i = 0; i < raw.size(); ++i) {
+        for (const auto& event : bytewise.feed(std::string_view(raw).substr(i, 1))) {
             if (event.type == toolparse::EventType::ArgumentsDelta) streamed_args += event.data;
             if (event.type == toolparse::EventType::CallStart &&
-                raw.find("</function>") != std::string::npos)
+                i < raw.find("</function>"))
                 opened_before_close = true;
         }
     }
     bytewise.finish();
-    check(opened_before_close, "call opens incrementally");
+    check(opened_before_close, "closed non-edit XML call opens incrementally");
     check(bytewise.calls().size() == 1 && streamed_args == bytewise.calls()[0].arguments,
           "streamed arguments equal final JSON");
 
@@ -144,7 +146,7 @@ int main() {
           "CRLF framing preserves content");
 
     ids = 0;
-    toolparse::StreamParser partial(tools(), make_id);
+    toolparse::StreamParser partial(closed, make_id);
     std::string partial_args;
     const std::string unfinished =
         "<tool_call>\n<function=write_file>\n<parameter=content>\n" +
@@ -156,6 +158,11 @@ int main() {
         if (event.type == toolparse::EventType::ArgumentsDelta) partial_args += event.data;
     check(partial.has_partial_call() && partial.calls().empty(), "incomplete call state");
     check(partial_args.size() > 150, "incomplete string streams early");
+
+    toolparse::StreamParser open_partial(tools(), make_id);
+    check(open_partial.feed(unfinished).empty() && open_partial.can_resume_call() &&
+          open_partial.finish().empty() && open_partial.has_partial_call(),
+          "open XML call withholds partial strings even when the tool has typed properties");
 
     toolparse::StreamParser empty_partial(tools(), make_id);
     empty_partial.feed("<tool_call>\n<function=write_file>\n<parameter=content>\n");
@@ -255,6 +262,22 @@ int main() {
     validate({{"type","number"}}, "9223372036854775808", true, "large number avoids signed cast overflow");
     validate({{"type","string"},{"enum",json::array({"test","replace"})}}, "delete", false, "reject bad enum");
     validate({{"type","string"},{"enum",json::array({"test","replace"})}}, "test", true, "accept enum");
+    const json literal = json::parse(R"({"a":[{"x":1,"y":false},null],"b":"ok"})");
+    for (const char* keyword : {"const", "enum"}) {
+        const json constraint = {{keyword, std::string(keyword) == "const"
+                                           ? literal : json::array({nullptr, literal})}};
+        const json schema = {{"type", "object"}, {"allOf", json::array({constraint})}};
+        validate(schema, R"({"b":"ok","a":[{"y":false,"x":1},null]})", true,
+                 "object order is irrelevant at every level");
+        validate(schema, R"({"b":"ok","a":[null,{"x":1,"y":false}]})", false,
+                 "array order remains significant");
+        validate(schema, R"({"a":[{"x":"1","y":false},null],"b":"ok"})", false,
+                 "nested string and number remain distinct");
+        validate(schema, R"({"a":[{"x":1,"y":0},null],"b":"ok"})", false,
+                 "nested boolean and number remain distinct");
+        validate(schema, R"({"a":[{"x":1,"y":false},null],"c":"ok"})", false,
+                 "different keys with identical values are not equal");
+    }
     validate({{"type","object"},{"properties",{{"n",{{"type","integer"}}}}},
               {"required",json::array({"n"})},{"additionalProperties",false}},
              "{\"n\":\"secret-value\"}", false, "reject nested wrong type");
@@ -494,6 +517,60 @@ int main() {
           blocked.error_details()["path"] == "$.new_string" &&
           blocked.error_details().dump().find("private text") == std::string::npos,
           "unconfirmed bytewise edit blocked with no events and no sensitive data");
+
+    std::string custom = erase;
+    custom.replace(custom.find("edit_file"), 9, "my_patch");
+    for (const char* schema : {
+             "null", "{}", R"({"type":"object","additionalProperties":true})",
+             R"({"additionalProperties":{"type":"string"}})",
+             R"({"properties":{"path":{"type":"string"}}})",
+             R"({"allOf":[{"type":"object"}]})", R"({"anyOf":[{}]})", R"({"oneOf":[{}]})",
+             R"({"patternProperties":{".*":{"type":"string"}},"additionalProperties":false})"}) {
+        json fn = {{"name", "my_patch"}};
+        if (std::string(schema) != "null") fn["parameters"] = json::parse(schema);
+        const json defs = json::array({{{"type", "function"}, {"function", fn}}});
+        toolparse::StreamParser denied(defs, make_id);
+        bool early_event = false;
+        for (char c : custom)
+            if (!denied.feed(std::string_view(&c, 1)).empty()) early_event = true;
+        check(!early_event && denied.finish().empty() && denied.calls().empty() &&
+              denied.error_details()["keyword"] == "emptyReplacement",
+              "unknown edit shape cannot publish any XML tool event");
+    }
+
+    // Ordinary content and a previous valid call have independent lifetimes.
+    json combined = closed;
+    combined.push_back(json::parse(R"({"type":"function","function":{"name":"my_patch"}})"));
+    toolparse::StreamParser mixed(combined, make_id);
+    auto plain = mixed.feed("ready");
+    check(plain.size() == 1 && plain[0].type == toolparse::EventType::Content,
+          "plain content streams without waiting for the next tool");
+    auto prior = mixed.feed(code_call);
+    check(!prior.empty() && mixed.calls().size() == 1 && mixed.feed(custom).empty() &&
+          mixed.finish().empty() && mixed.calls().size() == 1 &&
+          mixed.error_details()["call_index"] == 1,
+          "late rejection publishes no second call and preserves the first");
+
+    std::string safe = custom;
+    safe.insert(safe.rfind("\n</parameter>"), "updated");
+    toolparse::StreamParser delayed(combined, make_id);
+    check(delayed.feed(safe.substr(0, safe.size() - 1)).empty() && delayed.calls().empty(),
+          "open nonempty edit waits for the final delimiter byte");
+    const auto batch = delayed.feed(">");
+    check(batch.size() == 3 && batch[0].type == toolparse::EventType::CallStart &&
+          batch[1].type == toolparse::EventType::ArgumentsDelta &&
+          batch[2].type == toolparse::EventType::CallEnd && delayed.calls().size() == 1 &&
+          batch[1].data == delayed.calls()[0].arguments &&
+          json::parse(batch[1].data)["new_string"] == "updated" && delayed.finish().empty(),
+          "open nonempty edit publishes one complete validated call");
+
+    toolparse::StreamParser standalone(combined, make_id);
+    standalone.feed("<tool_call>\n<function=my_patch>\n<parameter=new_string>\n\n"
+                    "</parameter>\n</function>\n</tool_call>");
+    standalone.finish();
+    check(standalone.calls().size() == 1 &&
+          json::parse(standalone.calls()[0].arguments)["new_string"] == "",
+          "deferring an open schema must not turn standalone text into a deletion");
 
     toolparse::Validation approved;
     approved.confirmed_empty_edit = toolparse::EmptyEdit{"edit_file", "a.txt", "private text"};

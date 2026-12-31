@@ -156,8 +156,8 @@ json coerce_value(const std::string& raw, const std::vector<std::string>& types)
     return raw;
 }
 
-// A declared text-only field may legitimately be empty. Recognize file
-// edits before emitting any XML events, including callers with custom names.
+// A declared text-only field may legitimately be empty. At validation time
+// check_empty_edit also considers the actual arguments of custom tools.
 bool file_edit(const json& tools, const std::string& name) {
     if (name == "edit_file" || name == "Edit" || name == "replace_in_file") return true;
     for (const auto& t : tools) {
@@ -169,6 +169,24 @@ bool file_edit(const json& tools, const std::string& name) {
         if (props.contains("new_string") &&
             (props.contains("old_string") || props.contains("path") || props.contains("file_path")))
             return true;
+    }
+    return false;
+}
+
+// A custom tool can acquire an edit shape from its last parameter. Keep
+// incremental XML only when the flat, closed schema rules that shape out.
+// Do not classify an open schema as an edit: that would reject legitimate
+// empty text fields instead of just postponing their publication.
+bool can_stream_xml_early(const json& tools, const std::string& name) {
+    if (name == "edit" || file_edit(tools, name)) return false;
+    for (const auto& tool : tools) {
+        const auto& fn = tool["function"];
+        if (fn["name"] != name) continue;
+        if (!fn.contains("parameters")) return false;
+        const auto& schema = fn["parameters"];
+        return schema.contains("additionalProperties") && schema["additionalProperties"] == false &&
+               !schema.contains("patternProperties") && !schema.contains("allOf") &&
+               !schema.contains("anyOf") && !schema.contains("oneOf");
     }
     return false;
 }
@@ -255,6 +273,14 @@ bool supported_schema(const json& schema, int depth = 0) {
     return true;
 }
 
+// ordered_json retains model and prompt order, including inside arrays.
+// Use the library's map-backed JSON only for structured schema comparisons.
+bool schema_equal(const json& value, const json& literal) {
+    if (!value.is_structured() || !literal.is_structured()) return value == literal;
+    if (value.type() != literal.type() || value.size() != literal.size()) return false;
+    return nlohmann::json(value) == nlohmann::json(literal);
+}
+
 bool check_value(const json& value, const json& schema, const std::string& path,
                  std::string* error, json* details, int depth = 0) {
     auto fail = [&](const std::string& reason, const std::string& keyword,
@@ -294,10 +320,15 @@ bool check_value(const json& value, const json& schema, const std::string& path,
     }
     if (schema.contains("enum") && schema["enum"].is_array()) {
         bool found = false;
-        for (const auto& item : schema["enum"]) if (value == item) found = true;
+        for (const auto& item : schema["enum"]) {
+            if (schema_equal(value, item)) {
+                found = true;
+                break;
+            }
+        }
         if (!found) return fail("value is not in the declared enum", "enum");
     }
-    if (schema.contains("const") && value != schema["const"])
+    if (schema.contains("const") && !schema_equal(value, schema["const"]))
         return fail("value does not match the declared const", "const");
     for (const char* kind : {"allOf", "anyOf", "oneOf"}) {
         if (!schema.contains(kind) || !schema[kind].is_array()) continue;
@@ -800,7 +831,7 @@ void StreamParser::start_call(std::string name, std::vector<Event>* events) {
     current_.name = std::move(name);
     argument_count_ = 0;
     parameter_keys_.clear();
-    defer_xml_ = validation_.strict || current_.name == "edit" || file_edit(tools_, current_.name);
+    defer_xml_ = validation_.strict || !can_stream_xml_early(tools_, current_.name);
     if (defer_xml_) return;
     events->push_back(Event{EventType::CallStart, current_.index, current_.id,
                             current_.name, {}});
