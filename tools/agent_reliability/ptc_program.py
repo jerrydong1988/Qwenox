@@ -8,6 +8,10 @@ else:
     from read_policy import InvalidTurn, MAX_READS, _unique, _invalid_number
 
 
+class ModelAmbiguity(InvalidTurn):
+    """Rejected diagnostic-only proposal. Never an executable file operation."""
+
+
 class InvalidLiteral(InvalidTurn):
     """Closed model turn with a string quoting error. Never evaluate it."""
 
@@ -88,6 +92,12 @@ def inspect_calls(calls):
         if (not isinstance(args, dict) or set(args) != {"code", "description"}
                 or not isinstance(args["description"], str) or not args["description"].strip()):
             raise InvalidTurn("expected only code and description")
+        # DSH models sometimes wrap their refusal in inspect(). Classify only
+        # this exact marker. Never execute it or admit it as a tool result.
+        if (len(calls) == 1 and isinstance(args["code"], str)
+                and re.fullmatch(r"""\s*inspect\s*\(\s*(['"])AMBIGUOUS\1\s*\)\s*;?\s*""",
+                                 args["code"], re.ASCII)):
+            raise ModelAmbiguity("model_reported_ambiguity")
         name, fields = parse_program(args["code"])
         views.append(dict(call, function=dict(name=name, arguments=json.dumps(fields))))
     return views

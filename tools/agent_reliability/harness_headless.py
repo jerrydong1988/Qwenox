@@ -226,6 +226,16 @@ def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150, *,
                     chunks = list(stream(reply))
             except Exception as exc:
                 failures.append(str(exc) if isinstance(exc, InvalidTurn) else type(exc).__name__)
+                if policy.diagnostic is not None:
+                    # A policy rejection must not look like a verified completion.
+                    body = json.dumps({"error": {"type": "invalid_request_error",
+                                                 **policy.diagnostic}}, ensure_ascii=False).encode("utf8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 return self.send_error(400, "Local tool policy stopped the session")
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -276,7 +286,7 @@ def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150, *,
                 all(policy.reads[p] == digest(data) for p, data in final.items()))
     uncertain = not complete and (policy.unconfirmed or bool(policy.pending) or
                                   any("file_path" in r for r in policy.receipts.values()))
-    return dict(unconfirmed=uncertain, worker_hash=worker_hash, exit=result.returncode, completed=complete, failures=failures, transport=transport,
+    return dict(diagnostic=policy.diagnostic, unconfirmed=uncertain, worker_hash=worker_hash, exit=result.returncode, completed=complete, failures=failures, transport=transport,
                 requests=policy.requests, events=stdout.decode("utf8", "replace").replace(token, "***"),
                 stderr=stderr.decode("utf8", "replace").replace(token, "***"),
                 files=final)

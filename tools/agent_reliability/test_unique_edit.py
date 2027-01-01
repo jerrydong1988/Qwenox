@@ -93,6 +93,51 @@ class LiteralTests(unittest.TestCase):
             reply = guard.call("edit_file", dict(path="a", old_string="a\na", new_string=replacement))
             self.assertEqual((reply["error"], reply["matches"]), ("not_unique", 2))
 
+    def test_ambiguous_edits_close_both_adapters_without_disclosing_source(self):
+        for src, old in (("秘密秘密秘密", "秘密秘密"), ("secret secret", "secret")):
+            data = src.encode()
+            def dispatch(name, args):
+                self.assertEqual(name, "read_file")
+                return dict(ok=True, content=src)
+
+            guard = EditGuard(["a"], lambda _: data, dispatch)
+            guard.call("read_file", dict(path="a"))
+            args = dict(path="a", old_string=old, new_string="X")
+            denied = guard.call("edit_file", args)
+            self.assertEqual(guard.stop_reason, "ambiguous_edit")
+            self.assertEqual(denied["error"], "not_unique")
+            self.assertIn("AMBIGUOUS", denied["hint"])
+            self.assertFalse(denied["diagnostic"]["dispatched"])
+            self.assertNotIn(old, str(denied))
+            self.assertEqual(guard.call("edit_file", args)["error"], "task_stopped")
+            for fmt in ("xml", "json"):
+                for ptc in (False, True):
+                    host = HarnessPolicy(["a"], lambda _: data, None, fmt, None, ptc=ptc)
+                    host._stage([call("r", "read", "a")])
+                    host._settle([reading("r", src)])
+                    proposal = call("w", "edit", "a", old_string=old, new_string="X")
+                    with self.assertRaisesRegex(InvalidTurn, "^ambiguous_edit$"):
+                        host._stage([proposal])
+                    self.assertFalse(host.pending or host.completed)
+                    self.assertEqual(host.stop_reason, "ambiguous_edit")
+                    with self.assertRaisesRegex(InvalidTurn, "session closed"):
+                        host._stage([call("r2", "read", "a")])
+
+    def test_missing_literal_is_not_ambiguity(self):
+        guard = EditGuard(["a"], lambda _: b"abc",
+                          lambda *args: dict(ok=True, content="abc"))
+        guard.call("read_file", dict(path="a"))
+        denied = guard.call("edit_file", dict(path="a", old_string="z", new_string="x"))
+        self.assertEqual(denied["matches"], 0)
+        self.assertIsNone(guard.stop_reason)
+        self.assertNotIn("diagnostic", denied)
+        host = HarnessPolicy(["a"], lambda _: b"abc", None, "json", None)
+        host._stage([call("r", "read", "a")])
+        host._settle([reading("r", "abc")])
+        with self.assertRaisesRegex(InvalidTurn, "^old_string_not_found$"):
+            host._stage([call("w", "edit", "a", old_string="z", new_string="X")])
+        self.assertIsNone(host.stop_reason)
+
     def test_native_handoff_does_not_publish_ambiguous_proposal(self):
         for original, old in [("哈哈哈", "哈哈"), ("A\r\nA\r\nA", "A\r\nA")]:
             state = {"a": original.encode()}

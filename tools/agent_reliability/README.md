@@ -357,6 +357,22 @@ The adapter never forwards tool calls before the full turn has passed checks.
 A visible stream error can arrive after HTTP 200. No low latency claim
 follows from using the streaming protocol.
 
+### Ambiguous edits
+
+Count possible start positions, including overlapping matches. Multiple
+matches stop the session before dispatch. The local edit guard retains
+`error=not_unique` and the exact count. Its terminal reason is
+`ambiguous_edit`. A missing literal follows the existing recovery rules.
+
+The headless adapter returns `completed=false` and exposes a diagnostic
+with `dispatched=false`. A local `ambiguous_edit` has `minimum_matches=2`.
+A single rejected `inspect('AMBIGUOUS')` marker after a read produces
+`model_reported_ambiguity` without claiming a verified match count.
+Neither path evaluates the marker, executes the edit, or retries the turn.
+Both return a local HTTP 400 with an AMBIGUOUS message. No source, absolute
+path or proposed replacement appears in that message. Earlier confirmed
+writes are unaffected. Inspect the workspace before a new attempt.
+
 ### Windows PTC worker
 
 The installed Electron CLI can start while its confined Node worker cannot

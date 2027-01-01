@@ -221,10 +221,40 @@ class DirectTests(unittest.TestCase):
     def test_ambiguous_match_is_not_retried(self):
         self.files["a"] = b"old old\n"
         self.send([program(READ)])
-        with self.assertRaisesRegex(InvalidTurn, "ambiguous"):
+        with self.assertRaisesRegex(InvalidTurn, "^ambiguous_edit$"):
             self.send([program(EDIT, "b")], [reading("a", "old old")])
+        self.assertEqual(self.guard.stop_reason, "ambiguous_edit")
+        self.assertFalse(self.guard.completed)
+        self.assertNotIn("b", self.guard.issued)
+        with self.assertRaisesRegex(InvalidTurn, "session closed"):
+            self.send([program(READ, "c")])
+        self.assertEqual(len(self.sent), 2)
         self.assertEqual(self.guard.recovery.used, 0)
         self.assertFalse(self.guard.pending)
+
+    def test_model_refusal_is_not_a_verified_match_count(self):
+        self.send([program(READ)])
+        with self.assertRaisesRegex(InvalidTurn, "model_reported_ambiguity"):
+            self.send([program("inspect('AMBIGUOUS');", "b")], [reading("a", "old")])
+        self.assertFalse(self.guard.diagnostic["dispatched"])
+        self.assertNotIn("minimum_matches", self.guard.diagnostic)
+        self.assertFalse(self.guard.completed or self.guard.pending)
+        self.assertEqual(set(self.guard.issued), {"a"})
+        self.assertEqual(self.guard.recovery.used, 0)
+        with self.assertRaisesRegex(InvalidTurn, "session closed"):
+            self.send([program(READ, "c")])
+        self.assertEqual(len(self.sent), 2)
+
+    def test_refusal_cannot_hide_an_operation_or_skip_read(self):
+        marker = "inspect('AMBIGUOUS');"
+        with self.assertRaisesRegex(InvalidTurn, "unexpected diagnostic"):
+            self.send([program(marker)])
+        self.assertIsNone(self.guard.diagnostic)
+        for calls in ([program(marker + READ)], [program(READ), program(marker, "b")],
+                      [program("inspect('AMBIGUOUS' + '');")]):
+            with self.assertRaises(InvalidTurn):
+                self.send(calls)
+            self.assertFalse(self.guard.issued or self.guard.pending or self.guard.diagnostic)
 
     def test_two_valid_edits_blocked_before_regeneration(self):
         self.send([program(READ), program(READ.replace("'a'", "'b'"), "b")])

@@ -3,13 +3,13 @@ import json
 from types import MappingProxyType
 
 if __package__:
-    from .ptc_program import InvalidLiteral, direct_tools, inspect_calls, instruction
-    from .edit_guard import RevisionHistory, digest, literal_match_count
+    from .ptc_program import InvalidLiteral, ModelAmbiguity, direct_tools, inspect_calls, instruction
+    from .edit_guard import RevisionHistory, ambiguous_edit, digest, literal_match_count
     from .read_policy import InvalidTurn, admit, read_choice
     from .tool_recovery import ToolRecovery
 else:
-    from ptc_program import InvalidLiteral, direct_tools, inspect_calls, instruction
-    from edit_guard import RevisionHistory, digest, literal_match_count
+    from ptc_program import InvalidLiteral, ModelAmbiguity, direct_tools, inspect_calls, instruction
+    from edit_guard import RevisionHistory, ambiguous_edit, digest, literal_match_count
     from read_policy import InvalidTurn, admit, read_choice
     from tool_recovery import ToolRecovery
 
@@ -113,11 +113,21 @@ class HarnessPolicy:
         self.paths = {}
         self.requests = []
         self.completed = False
+        self.stop_reason = None
         self.workspace = workspace
         self.confirmed = {}
         self.unconfirmed = False
         self.recovery = ToolRecovery(2)
         self.ids = set()
+
+    @property
+    def diagnostic(self):
+        if self.stop_reason == "ambiguous_edit":
+            return ambiguous_edit()
+        if self.stop_reason == "model_reported_ambiguity":
+            return dict(code=self.stop_reason, dispatched=False,
+                        message="AMBIGUOUS: 模型报告原文可能有歧义，本次调用未执行。请核对原文并补充上下文。")
+        return None
 
     def _settle(self, messages):
         if self.unconfirmed:
@@ -227,6 +237,8 @@ class HarnessPolicy:
         return True
 
     def _stage(self, calls):
+        if self.stop_reason:
+            raise InvalidTurn("session closed")
         # Check otherwise valid independent proposals before reporting that
         # multiple writes must be regenerated individually. Never stage them.
         multiple = (self.direct_ptc and len(calls) > 1 and
@@ -250,7 +262,7 @@ class HarnessPolicy:
             if name == "edit":
                 old, new = args["old_string"].encode(), args["new_string"].encode()
                 if not old or not new:
-                    raise InvalidTurn("empty or ambiguous replacement")
+                    raise InvalidTurn("empty replacement")
                 op = (digest(old), digest(new))
                 # A replay is terminal. Never spend a retry or ask the model
                 # to find different text after the original was replaced.
@@ -261,8 +273,13 @@ class HarnessPolicy:
                         and self.reads.get(path) == before):
                     raise _NotDispatched("old_string_not_found",
                                          "没有执行编辑。old_string 未匹配。请从工具读回的 content 中逐字引用包含目标的完整一行作为原文，保留这一行的其他字符。")
-                if matches != 1:
-                    raise InvalidTurn("empty or ambiguous replacement")
+                if matches > 1:
+                    if self.reads.get(path) != before:
+                        raise InvalidTurn("read required")
+                    self.stop_reason = ambiguous_edit()["code"]
+                    raise InvalidTurn(self.stop_reason)
+                if matches == 0:
+                    raise InvalidTurn("old_string_not_found")
                 after = digest(data.replace(old, new, 1))
                 conflict = self.history[path].conflict(before, after, op)
                 if conflict:
@@ -293,7 +310,7 @@ class HarnessPolicy:
         return dict(call, function=dict(name="run_code", arguments=program))
 
     def respond(self, body):
-        if self.completed or self.unconfirmed:
+        if self.completed or self.unconfirmed or self.stop_reason:
             raise InvalidTurn("session closed")
         messages = list(body["messages"])
         self._settle(messages)
@@ -350,6 +367,12 @@ class HarnessPolicy:
                     # preflight, replay protection and receipt checks as P2.
                     try:
                         self._stage(inspect_calls(calls))
+                    except ModelAmbiguity:
+                        key = calls[0].get("id")
+                        if not self.reads or not isinstance(key, str) or not key or key in self.ids:
+                            raise InvalidTurn("unexpected diagnostic proposal") from None
+                        self.stop_reason = "model_reported_ambiguity"
+                        raise
                     except (_NotDispatched, InvalidLiteral) as exc:
                         # No tool or prefix was released. Share the same bounded
                         # budget as API diagnostics. Never guess or trim text.
