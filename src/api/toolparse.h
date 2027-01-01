@@ -24,7 +24,8 @@ struct ToolChoice {
 
     Mode mode = Mode::Auto;
     std::string name;
-    std::string string_key;  // trusted structural prefill, never a value
+    bool numeric_key = false;
+    std::string argument_key;  // trusted structural prefill, never a value
 
     bool tools_enabled() const { return mode != Mode::None; }
     bool forced() const { return mode == Mode::Required || mode == Mode::Named; }

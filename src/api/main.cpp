@@ -1699,10 +1699,13 @@ struct ToolSetup {
     bool enabled() const { return choice.tools_enabled() && !tools.empty(); }
 };
 
-// The full PTC registry includes sandbox options. Leave reduced adapters,
-// other tools, XML and ordinary run_code functions on their existing path.
-void guide_ptc_json(ToolSetup& setup, json& messages, chat_template::Options& opts) {
-    if (!setup.enabled() || !setup.validation.json_calls || setup.tools.size() != 1 ||
+// Match the full PTC registry by shape, not by name alone.
+void guide_tool_format(ToolSetup& setup, json& messages, chat_template::Options& opts) {
+#ifndef QWENOX_QWEN4_API
+    opts.flash_serial_json = setup.enabled() && setup.validation.strict && setup.validation.json_calls &&
+        !setup.validation.parallel && setup.prompt_tools().size() > 1;
+#endif
+    if (!setup.enabled() || setup.tools.size() != 1 ||
         messages.empty() || messages[0].value("role", "") != "system" ||
         !messages[0].contains("content") || !messages[0]["content"].is_string()) return;
     const auto& fn = setup.tools[0]["function"];
@@ -1719,9 +1722,15 @@ void guide_ptc_json(ToolSetup& setup, json& messages, chat_template::Options& op
     if (!string_property("code") || !string_property("description")) return;
     const bool full = string_property("sandbox_permissions") && string_property("justification");
     if (!full && !(setup.validation.frame.qwen4_json && props.size() == 2)) return;
+    if (!setup.validation.json_calls) {
+#ifndef QWENOX_QWEN4_API
+        opts.flash_ptc_xml = full;
+#endif
+        return;
+    }
     opts.ptc_json = true;
     if (setup.choice.mode == toolparse::ToolChoice::Mode::Named)
-        setup.choice.string_key = setup.validation.frame.qwen4_json ? "description" : "code";
+        setup.choice.argument_key = setup.validation.frame.qwen4_json ? "description" : "code";
     opts.ptc_auto_hint = full && setup.choice.mode == toolparse::ToolChoice::Mode::Auto;
     // The opt-in template owns the model-side delimiters and PTC example.
     if (setup.validation.frame.qwen4_json) return;
@@ -1732,20 +1741,29 @@ void guide_ptc_json(ToolSetup& setup, json& messages, chat_template::Options& op
 #endif
 }
 
-// A required, single string property is unambiguous. Restrict generated
-// structure to simple identifiers, never interpolate arbitrary schema text.
-std::string single_string_key(const json& fn) {
+// Only prefill an unambiguous required key. For Flash allow multiple
+// properties if every one is mandatory. Never interpolate raw schema text.
+std::string required_key(const json& fn, bool flash, bool& numeric) {
     if (!fn.contains("parameters")) return {};
     const auto& schema = fn["parameters"];
     if (!schema.contains("properties") || !schema.contains("required")) return {};
     const auto& props = schema["properties"];
-    if (!props.is_object() || props.size() != 1) return {};
-    const auto& key = props.begin().key();
-    if (key.empty() || key.size() > 64 || schema["required"] != json::array({key}) ||
-        !props[key].contains("type") || props[key]["type"] != "string") return {};
+    const auto& required = schema["required"];
+    if (!props.is_object() || props.empty() || (!flash && props.size() != 1) ||
+        !required.is_array() || required.size() != props.size() || !required[0].is_string())
+        return {};
+    for (const auto& item : required)
+        if (!item.is_string() || !props.contains(item.get_ref<const std::string&>())) return {};
+    const auto& key = required[0].get_ref<const std::string&>();
+    if (key.empty() || key.size() > 64 || !props.contains(key) || !props[key].contains("type"))
+        return {};
+    const auto& type = props[key]["type"];
+    const bool number = flash && (type == "integer" || type == "number");
+    if (!number && type != "string") return {};
     for (char c : key)
         if (!(('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
               ('0' <= c && c <= '9') || c == '_')) return {};
+    numeric = number;
     return key;
 }
 
@@ -1786,8 +1804,14 @@ ToolSetup parse_tool_setup(const json& body) {
             for (const auto& tool : result.tools) {
                 if (tool["function"]["name"] == result.choice.name) {
                     result.named_tools = json::array({tool});
-                    if (result.validation.frame.qwen4_json)
-                        result.choice.string_key = single_string_key(tool["function"]);
+                    bool guide_key = result.validation.frame.qwen4_json;
+#ifndef QWENOX_QWEN4_API
+                    // Only forced selection from a strict multi-tool registry.
+                    guide_key = result.validation.strict && result.tools.size() > 1;
+#endif
+                    if (guide_key)
+                        result.choice.argument_key = required_key(
+                            tool["function"], !result.validation.frame.qwen4_json, result.choice.numeric_key);
                     break;
                 }
             }
@@ -2814,7 +2838,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
 
     ToolSetup tool_setup = parse_tool_setup(body);
     chat_template::Options opts = model_chat_options(body);
-    guide_ptc_json(tool_setup, messages, opts);
+    guide_tool_format(tool_setup, messages, opts);
     if (tool_setup.enabled()) opts.tools = &tool_setup.prompt_tools();
     static const json kTrue = true;
     opts.add_generation_prompt = &kTrue;
@@ -3021,7 +3045,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
 
     ToolSetup tool_setup = parse_tool_setup(body);
     chat_template::Options opts = model_chat_options(body);
-    guide_ptc_json(tool_setup, messages, opts);
+    guide_tool_format(tool_setup, messages, opts);
     static const json kTrue = true;
     opts.add_generation_prompt = &kTrue;
     if (tool_setup.enabled()) opts.tools = &tool_setup.prompt_tools();

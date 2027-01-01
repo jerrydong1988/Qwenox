@@ -79,6 +79,8 @@ struct Options {
     const json* tools = nullptr;
     const json* tool_call_format = nullptr;
     bool ptc_json = false;
+    bool flash_ptc_xml = false;
+    bool flash_serial_json = false;
     bool ptc_auto_hint = false;
     const json* add_generation_prompt = nullptr;
     const json* reasoning_effort = nullptr;

@@ -289,7 +289,7 @@ def handle(conn):
                 continue
             # Distinct seeds let tests reconstruct raw frames independently of the
             # API. The barrier requires two simultaneous GENs, not just two clients.
-            if 717200 <= seed <= 717229 or 717270 <= seed <= 717279:
+            if 717200 <= seed <= 717229 or 717270 <= seed <= 717285:
                 if seed in (717212, 717213, 717274):
                     JSON_PAIR.wait(timeout=6)
                 payload = {"text": '中文 "quote" \\ </tool_call> }', "n": 7, "list": [False, None]}
@@ -338,6 +338,12 @@ def handle(conn):
                     77: xml.replace('parameter=text','parameter=flag').replace('\nxml\n','\nTrue\n'),
                     78: xml.replace('parameter=text','parameter=flag').replace('\nxml\n','\nFalse\n'),
                     79: xml.replace('parameter=text','parameter=flag').replace('\nxml\n','\n"true"\n'),
+                    80: 'Q-107"}}\n</tool_call>',
+                    81: 'Q-107","ticket":"private-value"}}\n</tool_call>',
+                    82: 'Q-107","extra":1}}\n</tool_call>',
+                    83: '3,"label":"G"}}\n</tool_call>',
+                    84: '"3","label":"G"}}\n</tool_call>',
+                    85: '3}}\n</tool_call>',
                 }[seed - 717200]
                 if seed == 717214:
                     content = content.split('"arguments": ', 1)[1]
