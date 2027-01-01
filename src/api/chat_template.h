@@ -67,6 +67,11 @@ inline constexpr char kPtcJsonGuide[] = R"ptc(For run_code use a JSON tool call.
 {"name":"run_code","arguments":{"description":"Read the selected source file","code":"inspect(await tools.example({key:'value'}));"}}
 </tool_call>)ptc";
 
+// Only a trusted tokenizer template can select this model-side protocol.
+inline bool qwen4_dual_template(const std::string& source) {
+    return source.rfind("{# qwenox:qwen4-dual-v1 #}", 0) == 0;
+}
+
 // Each pointer is nullptr when the corresponding template variable is
 // UNDEFINED (absent from the request). A JSON null value is *not* the
 // same as undefined — see note 3 above.
@@ -74,6 +79,7 @@ struct Options {
     const json* tools = nullptr;
     const json* tool_call_format = nullptr;
     bool ptc_json = false;
+    bool ptc_auto_hint = false;
     const json* add_generation_prompt = nullptr;
     const json* reasoning_effort = nullptr;
     const json* enable_thinking = nullptr;

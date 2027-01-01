@@ -56,6 +56,10 @@ RenderResult render_jinja_chat_template(const std::string& source, const json* m
         add_option(ctx, "preserve_reasoning", opts.preserve_reasoning);
         add_option(ctx, "auto_disable_thinking_with_tools", opts.auto_disable_thinking_with_tools);
         add_option(ctx, "tool_call_format", opts.tool_call_format);
+        if (json_calls && qwen4_dual_template(source)) {
+            ctx.set_val("qwenox_ptc", jinja::value_from_json(json(opts.ptc_json), jinja::MARK_INPUT));
+            ctx.set_val("qwenox_ptc_auto", jinja::value_from_json(json(opts.ptc_auto_hint), jinja::MARK_INPUT));
+        }
         add_option(ctx, "max_tool_arg_chars", opts.max_tool_arg_chars);
         add_option(ctx, "max_tool_response_chars", opts.max_tool_response_chars);
         add_option(ctx, "add_vision_id", opts.add_vision_id);
@@ -95,8 +99,10 @@ RenderResult render_jinja_chat_template(const std::string& source, const json* m
             }
         }
 
+        const bool dual = qwen4_dual_template(source);
         if (json_calls && (markup.find("<function=") != std::string::npos ||
-                           (opts.tools && markup.find("<tool_call>") == std::string::npos))) {
+                           (opts.tools && markup.find(dual ? "<json_call>" : "<tool_call>") == std::string::npos) ||
+                           (opts.tools && dual && markup.find("</json_call>") == std::string::npos))) {
             result.error = "Expected a JSON tool_call template, not XML function markup";
             return result;
         }
