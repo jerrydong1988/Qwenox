@@ -437,6 +437,19 @@ The adapter never forwards tool calls before the full turn has passed checks.
 A visible stream error can arrive after HTTP 200. No low latency claim
 follows from using the streaming protocol.
 
+### Direct PTC syntax recovery
+
+On an explicit JSON framing rejection before any dispatch, the adapter can
+request one file read instead of a batch. With verified read context, it
+asks for a single operation and minimal unique text with correctly escaped
+quotes. No rejected code or prior partial call is used as an executable
+proposal. The original bounded retry and duplicate-diagnostic limits apply.
+
+A misplaced closing brace in a single literal edit is a syntax error. It can
+trigger regeneration only after a read and with a fresh call ID. It is never
+rewritten, trimmed or evaluated. Extra statements, unsupported escapes,
+ambiguous matches and uncertain writes remain blocked.
+
 ### Ambiguous edits
 
 Count possible start positions, including overlapping matches. Multiple

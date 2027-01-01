@@ -67,6 +67,11 @@ def parse_program(text):
         if text.startswith("}", pos):
             break
     expected = {"file_path"} if op == "read" else {"file_path", "old_string", "new_string"}
+    # A misplaced closer can be diagnosed without rewriting the proposal.
+    # Keep trailing statements, comments and missing fields terminal.
+    if (op == "edit" and set(fields) == expected and all(fields.values())
+            and re.fullmatch(r"\}\s*\}\s*\)\s*;?\s*", text[pos:], re.ASCII)):
+        raise InvalidLiteral("mismatched edit delimiters")
     if set(fields) != expected or not _END.fullmatch(text, pos):
         raise InvalidTurn("unexpected arguments or trailing program")
     if not all(fields.values()):

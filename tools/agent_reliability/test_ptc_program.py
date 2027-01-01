@@ -299,6 +299,73 @@ class DirectTests(unittest.TestCase):
         self.assertNotIn("a", self.guard.reads)
         self.assertNotIn("miss", self.guard.issued)
 
+    def test_quoted_source_roundtrip_through_both_string_layers(self):
+        for value in ["f'host:{port}'", 'a = "b"', "C:\\src\\'quoted'", "x\\n\n\tend",
+                      "x'})); other(); //", '端口 "a" = 2']:
+            with self.subTest(value=value):
+                args = dict(file_path="a", old_string=value, new_string=value + "!")
+                code = "inspect(await tools.edit(" + json.dumps(args, ensure_ascii=False) + "));"
+                view, = inspect_calls([program(code)])
+                self.assertEqual(json.loads(view["function"]["arguments"]), args)
+
+    def test_wrong_closer_is_discarded_not_rewritten(self):
+        self.send([program(READ)])
+        malformed = EDIT.replace("}));", "}});")
+        queue = iter([[program(malformed, "bad")], [program(EDIT, "fresh")]])
+        def gen(body):
+            self.calls = next(queue)
+            return self.generate(body)
+        self.guard.generate = gen
+        out = self.send([], [reading("a", "old")])
+        self.assertEqual(out, [program(EDIT, "fresh")])
+        self.assertNotIn(malformed, str(self.sent[-1]))
+        self.assertNotIn("bad", self.guard.issued)
+        self.assertIn("bad", self.guard.ids)
+        self.assertEqual(self.guard.requests[-2]["rejected"], "mismatched edit delimiters")
+        self.assertEqual(self.guard.recovery.used, 1)
+        self.assertEqual(self.guard.pending[0][0], "fresh")
+
+    def test_trailing_program_and_empty_replacement_are_terminal(self):
+        self.send([program(READ)])
+        self.messages.append(reading("a", "old"))
+        malformed = EDIT.replace("}));", "}});")
+        for code in (malformed + READ, malformed + "//", malformed.replace("'new'", "''"),
+                     EDIT + "other();", EDIT.replace("'old'", r"'\x61'")):
+            with self.subTest(code=code), self.assertRaises(InvalidTurn):
+                self.send([program(code, "x")])
+            self.assertFalse(self.guard.pending)
+            self.assertEqual(self.guard.recovery.used, 0)
+
+    def test_framing_recovery_keeps_budget_and_discards_bad_output(self):
+        def fail(body):
+            self.sent.append(body)
+            return 502, dict(error=dict(code="invalid_tool_call",message="private rejected program",
+                                        details=dict(keyword="framing")))
+        self.guard.generate = fail
+        with self.assertRaises(InvalidTurn):
+            self.send([])
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(self.guard.recovery.used, 1)
+        self.assertIn("一个文件", self.sent[1]["messages"][-1]["content"])
+        self.assertNotIn("private rejected program", str(self.sent[1]))
+        self.assertTrue(self.sent[1]["strict_tool_validation"])
+        self.assertFalse(self.guard.issued or self.guard.pending)
+
+    def test_framing_after_read_preserves_the_task(self):
+        self.send([program(READ)])
+        def gen(body):
+            if len(self.sent) == 1:
+                self.sent.append(body)
+                return 502, dict(error=dict(code="invalid_tool_call",message="untrusted",
+                                            details=dict(keyword="framing")))
+            return self.generate(body)
+        self.guard.generate = gen
+        retry = program(EDIT, "fresh")
+        self.assertEqual(self.send([retry], [reading("a", "old")]), [retry])
+        self.assertIn("若需编辑", self.sent[-1]["messages"][-1]["content"])
+        self.assertNotIn("untrusted", str(self.sent[-1]))
+        self.assertEqual(self.guard.recovery.used, 1)
+
     def test_missing_quote_is_never_repaired_by_host(self):
         self.send([program(READ)])
         self.messages.append(reading("a", "old"))

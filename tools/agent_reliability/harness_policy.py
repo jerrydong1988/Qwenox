@@ -409,6 +409,16 @@ class HarnessPolicy:
                     # Regenerate the whole envelope instead of reusing a
                     # malformed named prefix. The only tool remains run_code.
                     choice = "auto"
+                if self.direct_ptc and self.fmt == "json" and rule == "framing":
+                    # Only after a complete invalid_tool_call rejection. Keep
+                    # the same retry budget and never replay partial frames.
+                    if not self.issued and len(self.history) > 1:
+                        repair = dict(role="user", content=(
+                            "本轮未执行。只生成一条 run_code 调用，先读取一个文件。不要同时读多个文件。"))
+                    elif self.reads:
+                        repair = dict(role="user", content=(
+                            "本轮未执行。按原任务只生成一条 run_code 语句。若需编辑，使用最短的唯一匹配片段，"
+                            "保留括号，逐层转义引号和反斜杠。"))
                 messages.append(repair)
                 continue
             result, = reply["choices"]
@@ -437,6 +447,8 @@ class HarnessPolicy:
                             hint = (r"字符串内禁止直接换行，请重新生成一次调用。用 JS 的 \n 表示换行，在 JSON 中写成 \\n。"
                                     if str(exc) == "unescaped line break" else
                                     "本轮未执行。字符串缺少结束引号。请重新调用一次 edit，只替换最小的唯一片段，注意引号配对。")
+                            if str(exc) == "mismatched edit delimiters":
+                                hint = "本轮未执行。用最短的唯一原文作为 old_string，避免整行代码中的引号，调用以 })); 结束。"
                         else:
                             hint = exc.hint
                         self.requests[-1]["rejected"] = str(exc)
@@ -444,7 +456,7 @@ class HarnessPolicy:
                         repair = self.recovery.feedback("invalid_tool_call", hint, tools)
                         if repair is None:
                             raise
-                        if str(exc) in {"old_string_not_found", "unterminated string", "mixed_batch"}:
+                        if str(exc) in {"old_string_not_found", "unterminated string", "mixed_batch", "mismatched edit delimiters"}:
                             # Only a fixed host instruction, never the rejected
                             # program. Avoid repeating a long source history.
                             repair = dict(role="user", content=hint)
