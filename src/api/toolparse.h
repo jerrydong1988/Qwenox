@@ -60,6 +60,7 @@ struct Validation {
     bool json_calls = false;
     std::optional<EmptyEdit> confirmed_empty_edit;
     CallFrame frame;
+    bool qwen4_xml_boolean = false;
 };
 
 // Check normalized definitions before rendering a prompt or starting inference.

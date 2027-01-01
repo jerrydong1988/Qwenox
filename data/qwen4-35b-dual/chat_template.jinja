@@ -1,4 +1,5 @@
 {# qwenox:qwen4-dual-v1 #}
+{# qwenox:xml-boolean-v1 #}
 {#- Modified for Qwenox. Optional JSON calls and typed history. See NOTICE. -#}
 {#- Qwen4 Jinja chat template for compatibility only. Deliberate omissions:
     - tool-result ordering is limited to text-only runs with explicit tool_call_id.
@@ -97,6 +98,20 @@
     {%- endfor -%}
     {{- '</tools>\n\nIf you choose to call a function, use exactly this format:\n' -}}
     {{- '<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>' -}}
+{%- set flags = namespace(boolean=false) -%}
+{%- for item in tools -%}
+    {%- set params = item.function.get('parameters') -%}
+    {%- if params is mapping and params.get('properties') is mapping -%}
+        {%- for key, field in params.properties | items -%}
+            {%- if field is mapping and field.get('type') == 'boolean' -%}
+                {%- set flags.boolean = true -%}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- if flags.boolean -%}
+    {{- '\nBoolean parameters must be lowercase JSON literals without quotes. Example:\n<parameter=flag>\ntrue\n</parameter>\nUse false for a negative boolean. Never use True, False, 1 or 0.' -}}
+{%- endif -%}
 {%- endif -%}
 {%- endmacro -%}
 {%- macro render_tool_calls(tool_calls) -%}

@@ -876,7 +876,13 @@ bool StreamParser::finish_parameter(std::string raw, std::vector<Event>* events)
             if (parameter_types_.empty() ||
                 std::find(parameter_types_.begin(), parameter_types_.end(), "string") != parameter_types_.end())
                 value = raw;
-            else
+            else if (validation_.qwen4_xml_boolean && parameter_types_.size() == 1 &&
+                     parameter_types_.front() == "boolean" && (raw == "True" || raw == "False")) {
+                // Qwen4 emits bare Python literals for scalar XML booleans.
+                // Do not unquote, fold case or coerce numbers. The normal
+                // schema and edit-safety checks still run on the typed value.
+                value = (raw == "True");
+            } else
                 value = checked_json(raw, root, &problem, &path, false);
             if (!problem.empty()) {
                 set_error("Invalid tool arguments at " + quote_json(path) + ": " + problem,

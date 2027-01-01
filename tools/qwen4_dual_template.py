@@ -42,6 +42,22 @@ HISTORY = r"""{%- if arguments is not mapping -%}
 {{- '\n</json_call>' -}}"""
 
 
+XML_BOOLEAN = r"""{%- set flags = namespace(boolean=false) -%}
+{%- for item in tools -%}
+    {%- set params = item.function.get('parameters') -%}
+    {%- if params is mapping and params.get('properties') is mapping -%}
+        {%- for key, field in params.properties | items -%}
+            {%- if field is mapping and field.get('type') == 'boolean' -%}
+                {%- set flags.boolean = true -%}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endfor -%}
+{%- if flags.boolean -%}
+    {{- '\nBoolean parameters must be lowercase JSON literals without quotes. Example:\n<parameter=flag>\ntrue\n</parameter>\nUse false for a negative boolean. Never use True, False, 1 or 0.' -}}
+{%- endif -%}"""
+
+
 def build(source):
     """Keep the model's message, reasoning, media and result ordering logic."""
     source = source.replace('\r\n', '\n')
@@ -61,6 +77,9 @@ def _compose(source):
 
     branch(r"{{- '# Tools", '{%- endmacro -%}',
            r"{{- '# Tools\n\nYou have access to these functions:\n' -}}" + '\n' + HEADER)
+    # Extend only the XML branch of the tool header.
+    end = source.index('{%- endif -%}\n{%- endmacro -%}', source.index('{%- macro render_tools('))
+    source = source[:end] + XML_BOOLEAN + '\n' + source[end:]
     branch(r"{{- '<tool_call>\n<function=' ~ name", '{%- endfor -%}\n{%- endmacro -%}', HISTORY)
     # The full PTC system prompt can be several thousand tokens. Repeat
     # the static output contract only at the last user boundary. Do not
@@ -76,7 +95,7 @@ def _compose(source):
     {{- '\n\nUse <json_call> and </json_call> around each call. Never use XML. The only allowed format is:\n<json_call>\n{"name":"example","arguments":{"key":"value"}}\n</json_call><|im_end|>\n' -}}
 {%- else -%}""" + user + "{%- endif -%}", 1)
     notice = '{#- Modified for Qwenox. Optional JSON calls and typed history. See NOTICE. -#}'
-    return MARKER + '\n' + notice + '\n' + source.rstrip('\n') + r"""
+    return MARKER + '\n{# qwenox:xml-boolean-v1 #}\n' + notice + '\n' + source.rstrip('\n') + r"""
 {%- if add_generation_prompt and qwenox_ptc is defined and qwenox_ptc and not qwenox_ptc_auto and effort == 'off' -%}
     {{- '\n\n' -}}
 {%- endif -%}""" + '\n'

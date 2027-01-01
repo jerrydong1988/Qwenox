@@ -1767,6 +1767,8 @@ ToolSetup parse_tool_setup(const json& body) {
 #ifdef QWENOX_QWEN4_API
     result.validation.frame.qwen4_json = result.validation.json_calls &&
         chat_template::qwen4_dual_template(g_tok.chat_template());
+    result.validation.qwen4_xml_boolean = !result.validation.json_calls &&
+        g_tok.chat_template().rfind("{# qwenox:qwen4-dual-v1 #}\n{# qwenox:xml-boolean-v1 #}", 0) == 0;
 #endif
     result.validation.strict = body.value("strict_tool_validation", false);
     if (result.validation.strict || result.validation.json_calls) {

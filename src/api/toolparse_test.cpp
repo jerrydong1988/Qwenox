@@ -424,6 +424,31 @@ int main() {
     reject_strict("items", std::string(70, '[') + std::string(70, ']'), "validationDepth", "$.items");
     reject_strict("mode", "01", "type", "$.mode");
     reject_strict("flag", "TRUE", "type", "$.flag");
+    reject_strict("flag", "True", "type", "$.flag");
+    auto xml35 = strict;
+    xml35.qwen4_xml_boolean = true;
+    for (const std::string raw : {"true", "false", "True", "False"}) {
+        toolparse::StreamParser p(tools(), make_id, true, xml35);
+        for (char c : wire("flag", raw)) p.feed(std::string(1, c));
+        p.finish();
+        check(p.calls().size() == 1 && json::parse(p.calls()[0].arguments)["flag"] ==
+              (raw == "True" || raw == "true"), "typed XML boolean");
+    }
+    for (const std::string raw : {"TRUE","FALSE","tRuE","1","0","\"True\"","\"true\"","yes","null","TrueX"}) {
+        toolparse::StreamParser p(tools(), make_id, true, xml35);
+        check(p.feed(wire("flag", raw)).empty() && p.finish().empty() &&
+              p.calls().empty() && p.has_partial_call(), "invalid XML boolean rejected");
+    }
+    toolparse::StreamParser literal_bool(tools(), make_id, true, xml35);
+    literal_bool.feed(wire("content", "True"));
+    literal_bool.finish();
+    check(literal_bool.calls().size() == 1 &&
+          json::parse(literal_bool.calls()[0].arguments)["content"] == "True", "preserve string");
+    auto constrained = tools();
+    constrained[0]["function"]["parameters"]["properties"]["flag"]["const"] = false;
+    toolparse::StreamParser reject_true(constrained, make_id, true, xml35);
+    check(reject_true.feed(wire("flag", "True")).empty() && reject_true.calls().empty() &&
+          reject_true.error_details()["keyword"] == "const", "boolean still checks const");
     reject_strict("flag", "1", "type", "$.flag");
     reject_strict("items", "[True]", "type", "$.items");
     toolparse::StreamParser truncated(tools(), make_id, true, strict);

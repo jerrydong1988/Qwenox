@@ -46,6 +46,17 @@ def run_dual(api, template=None):
                 check(base, path, 73, stream, error='framing', index=1)
                 check(base, path, 28, stream, tool_choice=named, error='required', strict_tool_validation=True)
                 wire(ep)
+            boolean = dict(name="write", parameters=dict(type="object", required=["flag"],
+                           properties={"flag": {"type": "boolean"}}, additionalProperties=False))
+            tool = dict(type="function", function=boolean) if path == CHAT else dict(type="function", **boolean)
+            for stream in (False, True):
+                opts = dict(tools=[tool], strict_tool_validation=True, tool_call_format="xml")
+                for case, value in [(77, True), (78, False)]:
+                    result = check(base, path, case, stream, [("write", {"flag": value})], **opts)
+                    assert result[0][2]["flag"] is value
+                    assert "Boolean parameters" in prompt(ep)
+                check(base, path, 79, stream, error="type", **opts)
+                wire(ep)
             # Auto selection with multiple schemas. Vary registry, property
             # and required order independently of the generated argument order.
             registry = payload(path, 22, False)['tools']
