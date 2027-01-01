@@ -148,7 +148,7 @@ def stream(reply):
 
 
 def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150, *,
-                 ptc=False, streaming=False, direct_ptc=False, first_run_code=None):
+                 ptc=False, streaming=False, direct_ptc=False, first_run_code=None, journal=None):
     """Create a new workspace, never accept an existing project as the run directory."""
     if not isinstance(task, str) or not task.strip() or type(api_port) is not int or not 0 < api_port < 65536:
         raise ValueError("expected a task and a loopback API port")
@@ -157,6 +157,30 @@ def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150, *,
     root = Path(root).absolute()
     if not files or fmt not in ("xml", "json") or root.resolve() != root:
         raise ValueError("expected a new, private workspace")
+    if journal is not None:
+        # DSH owns the worker and has no per-call recovery API. Fence the
+        # entire session before creating a workspace or starting a child.
+        binding = [str(root), str(cli), fmt, ptc, streaming, direct_ptc, first_run_code,
+                   {k: digest(v) for k, v in files.items()}]
+        state = journal.load(task, binding, [])
+        if state["pending"] is not None:
+            raise InvalidTurn("unconfirmed headless session; reconcile before retry")
+        if state["answer"] is not None:
+            record = state["answer"]
+            restored = {}
+            for name in files:
+                path = root / "workspace" / name
+                if (not path.is_relative_to(root / "workspace") or path.resolve() != path
+                        or not path.is_file() or path.stat().st_nlink != 1):
+                    raise InvalidTurn("unexpected recovered workspace")
+                restored[name] = path.read_bytes()
+            if ({k: digest(v) for k, v in restored.items()} != record["files"]
+                    or verify is None or verify(dict(restored)) is not True):
+                raise InvalidTurn("recovered workspace no longer verified")
+            return dict(completed=True, recovered=True, unconfirmed=False, diagnostic=None,
+                        worker_hash=record["worker"], exit=0, failures=[], transport=[], requests=[],
+                        events="", stderr="", files=restored)
+        state = journal.save(state, pending={"session": "started"})
     root.mkdir(exist_ok=False)
     box = root / "workspace"
     box.mkdir()
@@ -288,6 +312,10 @@ def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150, *,
                 all(policy.reads[p] == digest(data) for p, data in final.items()))
     uncertain = not complete and (policy.unconfirmed or bool(policy.pending) or
                                   any("file_path" in r for r in policy.receipts.values()))
+    if journal is not None and complete:
+        record = dict(files={k: digest(v) for k, v in final.items()}, worker=worker_hash,
+                      inputs=policy.input_hashes, confirmed=policy.confirmed)
+        journal.save(state, pending=None, answer=record)
     return dict(diagnostic=policy.diagnostic, unconfirmed=uncertain, worker_hash=worker_hash, exit=result.returncode, completed=complete, failures=failures, transport=transport,
                 requests=policy.requests, events=stdout.decode("utf8", "replace").replace(token, "***"),
                 stderr=stderr.decode("utf8", "replace").replace(token, "***"),

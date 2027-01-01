@@ -30,7 +30,7 @@ keep the normal client flow and supply an independent task verifier.
 - The trusted dispatcher receives call ID, name and arguments. Perform the
   operation under the existing sandbox. Return exactly `tool_call_id`, `name`,
   `ok` and `result` from the actual execution. Use the ID for persistent
-  idempotency if the caller can restart. This helper only tracks one session.
+  idempotency if the caller can restart. Without a journal, tracking is session-local.
 - Derive `expected_answer(receipts)` from independent checks of the final state.
   Only the expected nonempty string can pass, with surrounding whitespace
   ignored. Check `completed` before consuming `answer`. Unconfirmed
@@ -46,6 +46,51 @@ with `unverified_final` on ordinary text before the file verifier succeeds.
 Read-only probes without a verifier cannot issue a completion verdict.
 These checks do not authenticate a compromised host and do not modify installed
 clients or globally intercept arbitrary API requests.
+
+## Durable execution (opt in)
+
+Pass a trusted local SQLite path, a stable business operation ID and a
+contract revision to all competing workers. Never obtain these from model
+output. Reuse the same ID even if a new model turn produces another call ID.
+
+~~~python
+from pathlib import Path
+from workflow_journal import Journal
+from verified_workflow import run_verified
+
+journal = Journal(Path(private_directory).resolve() / "journal.sqlite",
+                  operation_id, "order-check-v1", resume_only=restarting)
+verdict = run_verified(task, tools, steps, generate, dispatch, expected_answer,
+                       journal=journal, lookup=lookup_committed_result)
+~~~
+
+The journal binds the task, ordered tools, step names and revision. Change the
+revision when validators or dispatcher semantics change. Store it outside
+the model workspace. Only use a private, durable local directory with reliable
+SQLite locking. It contains plaintext arguments, results and answers. The
+checksum detects accidental corruption, not tampering. Keep the database
+and its recovery files until no worker can resume that business operation.
+Use resume_only=True after restart to reject a missing database or record.
+
+A conditional transaction reserves the next step before external dispatch.
+No database lock spans model or tool I/O. A competing worker with an obsolete
+snapshot cannot dispatch. Verified receipts are saved before the next model
+request. Reentry rechecks receipts using side-effect-free callbacks. Admission
+must support replay of already committed steps. Completed runs revalidate the
+final answer without another model request.
+
+Pending means the operation may already have happened. Never expire this
+state automatically. Optional lookup(id, name, arguments) must only query
+authoritative durable evidence for this exact operation and return the original
+envelope. Without proof, stop and investigate. Do not use dispatch as lookup.
+Use external idempotency keys as well. An external side effect and a SQLite
+commit are separate operations, so exactly-once delivery cannot be guaranteed.
+
+For run_headless(..., journal=journal), the unit is the whole DSH session.
+A verified session records result and input hashes. Reentry checks the same
+workspace against the final file digests and verifier. Interrupted DSH sessions
+stay blocked for reconciliation, with no implicit replay or per-tool resumption.
+Use a separate ID for each session and keep its private workspace.
 
 ## Offline checks
 

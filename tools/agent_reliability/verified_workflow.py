@@ -10,6 +10,10 @@ else:
     from read_policy import _invalid_number, _unique
 
 
+class _InvalidResult(ValueError):
+    pass
+
+
 @dataclass(frozen=True)
 class Step:
     name: str
@@ -22,12 +26,16 @@ def _wire(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
-def run_verified(task, tools, steps, generate, dispatch, expected_answer, *, repairs=1):
+def run_verified(task, tools, steps, generate, dispatch, expected_answer, *, repairs=1,
+                 journal=None, lookup=None):
     """Run one closed session. No caller-supplied assistant or tool history.
 
     generate receives the model request and returns a complete Chat response.
     dispatch(id, name, arguments) returns a host envelope with tool_call_id,
     name, ok and result. A failed or uncertain dispatch is never retried.
+    journal optionally binds a stable execution identity to a private SQLite file.
+    lookup is read-only and must never execute an operation. It may return a
+    previously committed envelope for a pending call after a crash.
     expected_answer derives a nonempty exact string from verified receipts.
     """
     steps = tuple(steps)
@@ -48,6 +56,69 @@ def run_verified(task, tools, steps, generate, dispatch, expected_answer, *, rep
     def finish(reason, answer=None):
         return dict(completed=reason == "verified_complete", reason=reason, answer=answer,
                     receipts=receipts, attempts=attempts, unconfirmed=uncertain)
+
+    def validate(step, cid, args, receipt):
+        if (not isinstance(receipt, dict) or set(receipt) != {"tool_call_id", "name", "ok", "result"}
+                or receipt["ok"] is not True or receipt["name"] != step.name
+                or receipt["tool_call_id"] != cid or receipt["result"] is None):
+            raise ValueError("unconfirmed_dispatch")
+        value = receipt["result"]
+        if isinstance(value, dict) and (
+                value.get("error") is not None or value.get("is_error", False) is not False
+                or value.get("isError", False) is not False or value.get("ok", True) is not True
+                or value.get("success", True) is not True or value.get("status") in ("error", "failed")):
+            raise _InvalidResult()
+        if step.verify(deepcopy(args), deepcopy(value), deepcopy(receipts)) is not True:
+            raise _InvalidResult()
+        _wire(value)
+        return dict(id=cid, name=step.name, arguments=args, result=value)
+
+    def publish(record):
+        cid = record["id"]
+        seen.add(cid)
+        history.extend([dict(role="assistant", content="", tool_calls=[
+            dict(id=cid, type="function", function=dict(name=record["name"],
+                 arguments=_wire(record["arguments"])))]),
+            dict(role="tool", tool_call_id=cid, content=_wire(record["result"]))])
+        receipts.append(deepcopy(record))
+
+    if lookup is not None and journal is None:
+        raise ValueError("lookup requires a journal")
+    if journal is not None:
+        uncertain = True
+        try:
+            state = journal.load(task, tools, steps)
+            for saved in state["receipts"]:
+                step = steps[len(receipts)]
+                cid, args = saved["id"], saved["arguments"]
+                if (saved["name"] != step.name or not isinstance(cid, str) or not cid.strip()
+                        or cid in seen or step.admit(deepcopy(args), deepcopy(receipts)) is not True):
+                    return finish("invalid_checkpoint")
+                envelope = dict(tool_call_id=cid, name=step.name, ok=True, result=saved["result"])
+                publish(validate(step, cid, args, envelope))
+            pending = state["pending"]
+            if pending is not None:
+                if lookup is None:
+                    return finish("unconfirmed_dispatch")
+                step = steps[len(receipts)]
+                cid, args = pending["id"], pending["arguments"]
+                if (pending["name"] != step.name or cid in seen or state["answer"] is not None
+                        or step.admit(deepcopy(args), deepcopy(receipts)) is not True):
+                    return finish("invalid_checkpoint")
+                envelope = lookup(cid, step.name, deepcopy(args))
+                record = validate(step, cid, args, deepcopy(envelope))
+                state = journal.save(state, receipts=receipts + [record], pending=None)
+                publish(record)
+            if state["answer"] is not None:
+                answer = state["answer"]
+                if (len(receipts) != len(steps) or not isinstance(answer, str) or not answer.strip()
+                        or expected_answer(deepcopy(receipts)) != answer):
+                    return finish("invalid_checkpoint")
+                uncertain = False
+                return finish("verified_complete", answer)
+        except Exception:
+            return finish("checkpoint_error")
+        uncertain = False
 
     for _ in range(len(steps) + 1 + repairs):
         index = len(receipts)
@@ -91,6 +162,8 @@ def run_verified(task, tools, steps, generate, dispatch, expected_answer, *, rep
                         return finish("no_verified_answer")
                     value = msg.get("content")
                     if isinstance(value, str) and value.strip() == expected:
+                        if journal is not None:
+                            journal.save(state, answer=expected)
                         return finish("verified_complete", expected)
                 if not repairs:
                     return finish("wrong_final" if done else "premature_final")
@@ -112,29 +185,19 @@ def run_verified(task, tools, steps, generate, dispatch, expected_answer, *, rep
             args = json.loads(fn["arguments"], object_pairs_hook=_unique, parse_constant=_invalid_number)
             if not isinstance(args, dict) or step.admit(deepcopy(args), deepcopy(receipts)) is not True:
                 return finish("invalid_arguments")
-            canonical = _wire(args)
-            seen.add(cid)
+            _wire(args)
             attempt.update(id=cid, name=step.name)
             uncertain = True
+            if journal is not None:
+                state = journal.save(state, pending=dict(id=cid, name=step.name, arguments=args))
             receipt = deepcopy(dispatch(cid, step.name, deepcopy(args)))
-            if (not isinstance(receipt, dict) or set(receipt) != {"tool_call_id", "name", "ok", "result"}
-                    or receipt["ok"] is not True or receipt["name"] != step.name
-                    or receipt["tool_call_id"] != cid or receipt["result"] is None):
-                return finish("unconfirmed_dispatch")
-            value = receipt["result"]
-            if isinstance(value, dict) and (
-                    value.get("error") is not None or value.get("is_error", False) is not False
-                    or value.get("isError", False) is not False or value.get("ok", True) is not True
-                    or value.get("success", True) is not True or value.get("status") in ("error", "failed")):
-                return finish("invalid_result")
-            if step.verify(deepcopy(args), deepcopy(value), deepcopy(receipts)) is not True:
-                return finish("invalid_result")
-            result = _wire(value)
-            history.extend([dict(role="assistant", content="", tool_calls=[
-                dict(id=cid, type="function", function=dict(name=step.name, arguments=canonical))]),
-                dict(role="tool", tool_call_id=cid, content=result)])
-            receipts.append(dict(id=cid, name=step.name, arguments=args, result=value))
+            record = validate(step, cid, args, receipt)
+            if journal is not None:
+                state = journal.save(state, receipts=receipts + [record], pending=None)
+            publish(record)
             uncertain = False
+        except _InvalidResult:
+            return finish("invalid_result")
         except Exception:
             return finish("unconfirmed_dispatch" if uncertain else "workflow_error")
     return finish("turn_limit")
