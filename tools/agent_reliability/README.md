@@ -14,7 +14,20 @@ saved dataset rather than the evaluator process's current variant setting.
 
 ## Offline checks
 
-Python 3.10+ and the standard library are sufficient. From the repository root:
+The Agent CPU workflow runs the same offline suite on Windows and Ubuntu
+with Python 3.12. Run it in a fresh checkout with the standard library only.
+No engine, installed Harness, API key or model is needed.
+
+```text
+python -B -X utf8 tools/agent_reliability/run_offline.py
+```
+
+The runner discovers test_*.py modules, runs each in a separate process and
+also executes five standalone scripts. Register any new script-only checks
+in SCRIPTS. A missing required module, empty unittest suite, timeout or
+nonzero exit fails the job.
+
+Individual checks from the repository root:
 
 ```text
 python -B tools/agent_reliability/test_fixture_cpu.py
