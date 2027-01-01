@@ -34,6 +34,7 @@ class ToolCallRejected(FatalError):
 
 
 from tool_recovery import ToolRecovery
+from code_action_guard import CodeActionGuard
 from budget_recovery import BudgetRecovery
 
 
@@ -246,6 +247,20 @@ def checked_metrics(record, usage, mode):
             'usage_matches_reqstat': True}
 
 
+def benchmark_model(models):
+    """Qwenox advertises the base first, then its local default sampling preset."""
+    rows = models.get('data') if isinstance(models, dict) else None
+    require(isinstance(rows, list) and len(rows) in (1, 2)
+            and all(isinstance(row, dict) for row in rows), 'Expected one base model')
+    base = rows[0].get('id')
+    require(isinstance(base, str) and base.strip(), 'Missing base model')
+    if len(rows) == 2:
+        require(rows[1].get('id') == base + '-默认'
+                and all(row.get('owned_by') == 'local' and row.get('object') == 'model' for row in rows),
+                'Unexpected additional model or preset')
+    return base
+
+
 def check_server_policy(health, overrides, model):
     require(health.get('status') == 'ok' and health.get('model') == model, 'Health/model mismatch')
     require(health.get('in_flight', 0) == 0 and health.get('queued', 0) == 0,
@@ -325,7 +340,7 @@ class LocalAPI:
             conn.close()
 
 
-def tool_response(fixture, scenario, call, run_dir, allowed):
+def tool_response(fixture, scenario, call, run_dir, allowed, guard=None):
     started = time.perf_counter()
     function = call['function']
     entry = {'call': copy.deepcopy(call), 'started_utc': now(), 'error': None}
@@ -336,7 +351,10 @@ def tool_response(fixture, scenario, call, run_dir, allowed):
         entry['parsed_arguments'] = args
         if function['name'] not in allowed:
             raise ValueError(f'Unknown tool: {function["name"]}')
-        value = fixture.dispatch(scenario, function['name'], args, run_dir)
+        if guard is None:
+            value = fixture.dispatch(scenario, function['name'], args, run_dir)
+        else:
+            value = guard.dispatch(fixture, scenario, function['name'], args, run_dir)
         content = value if isinstance(value, str) else encoded(value).decode('utf-8')
         entry['result'] = value
         # Returned business/tool errors remain unchanged, even if the model recovers.
@@ -386,15 +404,14 @@ def execute(args):
                                'first_output_delta': 'First nonempty content/reasoning/tool-call delta',
                                'engine_ttft': 'Separate reqstat.ttft_ms; never substituted by client timings'},
               'fatal_error': None}
+    if hasattr(fixture, 'r23_provenance'):
+        result['r23_provenance'] = fixture.r23_provenance
     save_new(output, result)
     api = LocalAPI(args.base_url)
     active_task = None
     try:
         models = api.get_json('/v1/models', work / 'models.json')
-        require(isinstance(models.get('data'), list) and len(models['data']) == 1
-                and isinstance(models['data'][0].get('id'), str) and models['data'][0]['id'],
-                'Expected exactly one named model')
-        model = models['data'][0]['id']
+        model = benchmark_model(models)
         result['model'] = model
         health = api.get_json('/health', work / 'health-before.json')
         overrides = api.get_json('/admin/overrides', work / 'overrides-before.json')
@@ -406,6 +423,7 @@ def execute(args):
                 task_dir.mkdir()
                 run_dir = task_dir / 'fixture'
                 fixture.create_run(scenario, run_dir)
+                code_guard = CodeActionGuard(run_dir) if scenario == 'code' else None
                 setup = fixture.SCENARIOS[scenario]
                 messages = [{'role': 'system', 'content': setup['system_prompt']},
                             {'role': 'user', 'content': setup['user_prompt']}]
@@ -495,10 +513,16 @@ def execute(args):
                             agent_finished = model_completed
                             break
                         for call in calls:
-                            entry, response = tool_response(fixture, scenario, call, run_dir, allowed)
+                            entry, response = tool_response(fixture, scenario, call, run_dir, allowed, code_guard)
                             entry['turn'] = index
                             task['tool_results'].append(entry)
                             messages.append(response)
+                            if code_guard and code_guard.stop_reason:
+                                task['finish'] = code_guard.stop_reason
+                                break
+                        if code_guard and code_guard.stop_reason:
+                            agent_finished = time.perf_counter()
+                            break
                         agent_finished = time.perf_counter()
                         stop_hook = getattr(fixture, 'task_stop_reason', None)
                         if stop_hook and stop_hook(scenario, run_dir):
@@ -535,7 +559,7 @@ def execute(args):
                     require(isinstance(evaluation, dict) and type(evaluation.get('success')) is bool,
                             'Fixture evaluate must return a boolean success')
                     task['evaluation'] = evaluation
-                    task['success'] = task['finish'] == 'natural_final' and evaluation['success']
+                    task['success'] = task['finish'] in ('natural_final', 'verified_submission') and evaluation['success']
                 except Exception as error:
                     task['evaluation'] = {'success': False, 'details': {'error_type': type(error).__name__, 'error': str(error)}}
                 task.update(status='complete', finished_utc=now(), scoring_wall_s=time.perf_counter() - scoring_start,

@@ -14,7 +14,20 @@ saved dataset rather than the evaluator process's current variant setting.
 
 ## Offline checks
 
-Python 3.10+ and the standard library are sufficient. From the repository root:
+The Agent CPU workflow runs the same offline suite on Windows and Ubuntu
+with Python 3.12. Run it in a fresh checkout with the standard library only.
+No engine, installed Harness, API key or model is needed.
+
+```text
+python -B -X utf8 tools/agent_reliability/run_offline.py
+```
+
+The runner discovers test_*.py modules, runs each in a separate process and
+also executes five standalone scripts. Register any new script-only checks
+in SCRIPTS. A missing required module, empty unittest suite, timeout or
+nonzero exit fails the job.
+
+Individual checks from the repository root:
 
 ```text
 python -B tools/agent_reliability/test_fixture_cpu.py
@@ -131,5 +144,285 @@ overrides and no other clients. The Windows process-ownership driver remains
 machine-specific and is not included. `r23_report.py` reads that driver's frozen
 evidence manifest; it makes no model calls and never reruns failed cases.
 
+### R23 provenance v2
+
+Before launching any clients, run the command below from the same checkout
+and merge both JSON fields into the driver's frozen manifest. Preserve the
+manifest independently of the results. Never regenerate it from the cases.
+
+```text
+python -B tools/agent_reliability/r23_provenance.py
+python -B tools/agent_reliability/r23_report.py EVIDENCE --output report.json
+```
+
+The driver must record provenance_version=2 and the exact client_sources
+mapping. Hashes cover raw file bytes, including line endings. The client
+records the same inventory at fixture load. The report compares every case
+against the frozen inventory, including the R14 and fixture hashes. This
+checks consistency and cannot authenticate an independently replaced manifest.
+The external process driver is outside this repository.
+
+Use --legacy-v1 only to replay original unversioned raw evidence with the
+old seven-file case inventory and nine-file manifest. Its source_coverage
+is legacy-incomplete. Old published summaries stay unchanged. Mixed or
+partial inventories are invalid even with --partial. A complete campaign
+still requires all 22 registered cases. Do not use Python -O.
+
+finish_counts includes unsuccessful tasks. successful_finish_counts separates
+natural_final from verified_submission after independent grading. An early
+stop may fail hidden checks. For a passing early stop the report also binds
+the stored submission and latest passing public test to the graded revision.
+
 See [R23 protocol and results](../../docs/TASK_RELIABILITY_R23.md). Primary policy
 pairs, selected exact regressions and timing repeats have separate denominators.
+
+## File edits and completion (client side)
+
+The P0 API can reject unsafe tool arguments, but the client owns the actual
+files. Use `file_agent.run_edit_task` for a **single task** with the existing
+`read_file(path)` and `edit_file(path, old_string, new_string)` tool schemas.
+It accepts a transport callback, for example:
+
+```python
+result = run_edit_task(
+    request=chat, model=model, messages=messages, tools=tools, fmt="json",
+    targets=allowed_file_ids, snapshot=sandbox.read_bytes,
+    dispatch=sandbox.dispatch, verify=check_public_contract,
+    confirmation=sandbox.confirm_empty_edit,
+)
+```
+
+- The host supplies the allowlist, not the model. Give each target exactly one
+  stable ID. The snapshot callback returns current UTF-8 **bytes**. A read
+  returns `{"ok": true, "content": ...}` (CRLF exposed as LF). An edit replaces
+  one unique literal and keeps the original newline convention. A confirmed
+  success returns `{"ok": true}`. An error result must mean no write occurred.
+- Both file guards check every possible literal start, including overlaps.
+  For example, `aa` in `aaa` starts at offsets 0 and 1, so no edit is
+  dispatched. Repeating the last committed edit on its resulting version
+  stops with `duplicate_write`, even when the old text has disappeared.
+  This check precedes missing-text feedback and consumes no retry budget.
+- The host still enforces path and link safety, write permissions, exclusive
+  ownership or compare-and-write, size limits, and independent deletion
+  confirmation. Do not forward a confirmation from generated tool arguments.
+  The client checks snapshots, but cannot make an external filesystem write
+  atomic. Do not share a guard across conversations. Use an exclusive sandbox.
+- `request(body)` returns an HTTP status and a parsed, complete, non-streaming
+  Chat Completions envelope. The default XML profile uses automatic tool
+  choice. For JSON file tasks offering `read_file`, the first request names
+  that tool. The model supplies the path. Later turns use automatic choice.
+  Set `first_read=False` for automatic choice throughout or `True` to request
+  a named first read in either format.
+- A completed turn may contain one call or up to four distinct allowlisted
+  reads. Set `allow_read_batch=False` for single-call mode. The API flag
+  `parallel_tool_calls` lets the model propose a batch. The client validates
+  the complete turn before dispatch and executes reads serially under the
+  task lock. A partial or stale batch gives no read permits for those files.
+  The host must expose side-effect-free reads. Mixed batches, multiple writes,
+  duplicate IDs within a batch, duplicate paths, ambiguous arguments and
+  truncated responses never dispatch a prefix. Existing write checks and
+  host-owned deletion authorization still apply to every individual edit.
+- A replay of the last successful edit against its own result, or a no-op,
+  stops with `duplicate_write`. A proposal that would restore an earlier
+  recorded version of that file stops with `write_oscillation`. Unexpected
+  write outcomes stop with `write_uncertain`. Review before authorizing a
+  deliberate rollback as a new task. These stops are **not** success. A
+  rejected busy write does not enter history. A version mismatch requires
+  another read. Version checks compare exact bytes, not normalized ASTs.
+- The independent verifier takes a read-only mapping of target IDs to bytes.
+  It must use trusted acceptance criteria and return the boolean True only for
+  the complete task. Never pass a hidden grading oracle or execute arbitrary
+  model output. After every target has a current read, and again after the
+  verifier passes, all versions must still match. Then `verified_complete`
+  stops the loop immediately. No extra model confirmation is requested.
+  A bare DONE, a missing verifier, a failed test, or an exception cannot
+  certify success. Callers should retain `accepted` digests and revalidate
+  them before delivery if another process can change the files.
+
+The R14/R23 **code** runner uses the same revision history for its fixed
+`parser.py` exercise. It ends an in-flight tool batch after a duplicate,
+cycle, uncertain write, or verified submission. A verified submission
+requires the prerequisite reads, baseline test, changed source, successful
+public tests against the current version, and a stored positive submission.
+The independent final grader, including private tests, still determines task
+success. The office path is unchanged. These client checks are not installed
+automatically in external applications.
+
+```text
+python -B tools/agent_reliability/test_edit_guard.py
+python -B tools/agent_reliability/test_code_action_guard.py
+```
+
+## Disposable DeepSeek Harness checks
+
+`harness_headless.run_headless` is a Windows test adapter for DSH headless
+(tested with 0.4.1-alpha.1). Use trusted UTF-8 fixtures,
+a new directory below a private scratch root, a trusted CLI path and
+an isolated, unauthenticated Qwenox Flash Next loopback test port. Keep one
+writer per workspace. The caller owns the scratch directory and its cleanup.
+From the repository root a test can call the adapter as follows.
+
+```python
+from tools.agent_reliability.harness_headless import run_headless
+
+
+def check_client(cli_path, scratch_root, api_port, fmt):
+    outcome = run_headless(
+        cli_path, scratch_root / fmt, api_port,
+        {"src/range.py": b"def in_range(x, lo, hi):\n    return lo < x < hi\n"},
+        "Read src/range.py, make the lower bound inclusive using edit, then read it again.",
+        fmt, lambda files: b"lo <= x < hi" in files["src/range.py"],
+    )
+    assert outcome["completed"], outcome["failures"]
+    assert outcome["files"]["src/range.py"] == (
+        b"def in_range(x, lo, hi):\n    return lo <= x < hi\n"
+    )
+```
+
+The adapter creates a private profile and workspace, starts a loopback
+provider with a per-session token, and launches the CLI. It verifies the
+original task, enumerates fixture paths and checks file versions and tool
+receipts. DSH performs all file operations. An edit needs a matching full
+read and one unique nonempty replacement. No deletion authority is granted.
+Only the host verifier can send the labeled completion receipt after all
+current files have been read. Check the returned files and `completed`
+independently of CLI exit status.
+
+The adapter requires a unique receipt for each dispatched call. The file
+bytes and the path-specific DSH acknowledgement must agree. Negative flags,
+missing results and mixed read batches with a failed member close the session.
+The current DSH host warning is tolerated only as a known suffix. Source
+text such as "Error:" in a numbered file read remains data.
+
+After the CLI exits, the adapter reconciles JSONL call IDs, names, result
+hashes, turn status and the final verifier message. A CLI completion line
+alone is provisional. Require completed=true from the adapter. If unconfirmed
+is true, inspect the private workspace before retrying. An edit may have
+reached disk even though the operation failed. No rollback or replay is
+attempted. Recheck the receipt format when upgrading DSH.
+
+### Registry and transport
+
+| Call options | Model-facing functions | DSH dispatch |
+|---|---|---|
+| Defaults | read, edit | Native read and edit, buffered nonstream response converted to SSE |
+| `streaming=True` | read, edit | Validated Qwenox SSE frames sent to native tools |
+| `ptc=True` | read, edit | Host translates each approved operation into one fixed run_code statement |
+| `direct_ptc=True` | run_code only | The model supplies both code and description, original validated SSE frames go to DSH |
+
+Direct mode implies PTC and streaming. Leave the DSH registry defaults in
+place and require its outer run_code declaration plus the read and edit
+bindings. The provider sees a compact file-task prompt, allowed paths and
+a restricted schema. Its only fields are nonempty description and code.
+Do not supply other program arguments or issue SDK bindings as top-level
+functions. JSON names run_code on the first request by default. XML starts
+with auto. Set `first_run_code=False` for auto throughout or True for an
+explicit initial choice. The model still selects every argument. A rejected
+default JSON prefix can be regenerated in auto with the same sole tool.
+
+For example, replace the call in the previous example with the following.
+
+```python
+outcome = run_headless(
+    cli_path, scratch_root / ("direct-" + fmt), api_port,
+    {"src/range.py": b"def in_range(x, lo, hi):\n    return lo < x < hi\n"},
+    "Edit src/range.py so the lower bound is inclusive. Verify with read.",
+    fmt, lambda files: b"lo <= x < hi" in files["src/range.py"],
+    direct_ptc=True,
+)
+```
+
+Only a single inspected operation on a literal object is permitted in
+each program. Example model arguments for a read follow.
+
+```json
+{"description":"Read the range source file","code":"inspect(await tools.read({file_path:'src/range.py'}));"}
+```
+
+`ptc_program.py` recognizes a small grammar without evaluating JavaScript.
+The validation view is checked by the same file guard as the translated
+profile. Never substitute generated fields, auto-correct a path, strip
+unknown options or execute part of a rejected batch. Only distinct reads
+may share a turn. Edits require a matching, current read and one unique
+nonempty old string. Empty replacements are forbidden. The adapter records
+canonical argument hashes so client events can be checked independently.
+
+For an unexecuted, complete proposal the existing two-diagnostic budget is
+shared between API errors and narrowly scoped feedback. Examples include
+a quoting mistake, absent old text, an edit before post-write readback,
+or a set of otherwise valid actions that cannot share a turn. A repeat
+diagnostic stops the loop. Invalid permissions, ambiguous matches, changed
+versions, partial SSE, uncertain writes and refusals do not authorize retries.
+The adapter never forwards tool calls before the full turn has passed checks.
+A visible stream error can arrive after HTTP 200. No low latency claim
+follows from using the streaming protocol.
+
+### Windows PTC worker
+
+The installed Electron CLI can start while its confined Node worker cannot
+resolve an entry point under AppData. For the desktop dsh.cmd layout, the
+PTC profiles stage only the matching bundled process.js as ptc-worker.mjs
+beside the disposable profile, outside the editable workspace and private
+temp directory. The runtime patch sets only the node-script launch carrier
+and bootstrapPath. The executable remains the installed DeepSeek Harness.exe.
+The member digest is checked against the same app.asar before use and the
+staged file is rechecked after exit. This is an integrity check within an
+already trusted installation. Recreate the run directory for every invocation.
+
+No installer, ACL change, sandbox exemption, registry switch, persistent
+configuration change or elevation is required for this path. The host may
+report partial Windows file enforcement. Keep all fixtures private and
+disposable. The adapter is scoped to headless file tasks and does not install
+or enable a system-wide desktop provider.
+
+The JSON profile uses compact tool receipts after a verified read. It keeps
+the entire source as quoted tool data, labels its relative path and removes
+redundant field descriptions. Only display line endings are normalized.
+The user task, strict keys, allowed paths and byte comparisons are retained.
+No refusal is converted into a write or treated as successful completion.
+
+### Cooperating file writers
+
+`versioned_file.VersionedFile` is an opt-in storage primitive for trusted
+private test files. The host authorizes the operation, obtains a version
+from a prior complete read, and supplies the exact replacement bytes.
+
+```python
+from tools.agent_reliability.versioned_file import VersionedFile, version
+
+target = VersionedFile(workspace, "src/config.py")
+before = target.read()
+# Obtain approved_bytes from the authorized host edit path.
+target.replace(version(before), approved_bytes)
+```
+
+All participating processes must use this protocol. It uses a stable
+per-file OS lock in a reserved sibling `.qwenox-txn` directory and compares
+the version while holding that lock. On contention, a caller may retry
+only a known non-write. On version mismatch discard previous read permits.
+After an interrupted or uncertain operation stop the task, run `recover()`
+under the lock and re-read. `not_started` and `prior_intact` indicate that
+the previous operation was not published. `committed` means the new bytes
+are present. `clean` alone cannot prove whether an earlier write succeeded.
+Recheck the task contract before continuing. No edits are automatically
+replayed. Unknown versions or journal conflicts raise `RecoveryRequired`
+and require review. Leave the lock directory in place during use.
+
+This is a single-file protocol for disposable workspaces. Native DSH edits
+use the separate single-writer adapter. The protocol provides no isolation
+from unrelated editors, metadata preservation, directory durability after
+power failure, multi-file transactions or protection in hostile directories.
+Do not point these tests at an installed profile or a working project.
+
+Run the offline checks from the repository root.
+
+```text
+python -B tools/agent_reliability/test_read_policy.py
+python -B tools/agent_reliability/test_harness_policy.py
+python -B tools/agent_reliability/test_receipts.py
+python -B tools/agent_reliability/test_qwenox_stream.py
+python -B tools/agent_reliability/test_versioned_file.py
+python -B tools/agent_reliability/test_unique_edit.py
+python -B tools/agent_reliability/test_ptc_program.py
+python -B tools/agent_reliability/test_ptc_worker.py
+```
