@@ -289,7 +289,7 @@ def handle(conn):
                 continue
             # Distinct seeds let tests reconstruct raw frames independently of the
             # API. The barrier requires two simultaneous GENs, not just two clients.
-            if 717200 <= seed <= 717229 or 717270 <= seed <= 717274:
+            if 717200 <= seed <= 717229 or 717270 <= seed <= 717276:
                 if seed in (717212, 717213, 717274):
                     JSON_PAIR.wait(timeout=6)
                 payload = {"text": '中文 "quote" \\ </tool_call> }', "n": 7, "list": [False, None]}
@@ -333,6 +333,8 @@ def handle(conn):
                     72: 'Inspect"}}\n</json_call>',
                     73: "<json_call>\n" + obj(payload) + "\n</json_call>" + good,
                     74: "<json_call>\n" + obj(payload) + "\n</json_call>",
+                    75: "<json_call>\n" + obj({"spec":{"active":False},"batch":[3,1]}, "quote") + "\n</json_call>",
+                    76: "<json_call>\n" + obj({"batch":[3,1],"spec":{"active":"false"}}, "quote") + "\n</json_call>",
                 }[seed - 717200]
                 if seed == 717214:
                     content = content.split('"arguments": ', 1)[1]

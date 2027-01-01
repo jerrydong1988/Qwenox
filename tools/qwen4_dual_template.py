@@ -71,6 +71,9 @@ def _compose(source):
     source = source.replace(user, r"""{%- if loop.last and role == 'user' and qwenox_ptc_auto is defined and qwenox_ptc_auto -%}
     {{- '<|im_start|>user\n' + render_content(message.get('content')) -}}
     {{- '\n\nOutput format: if calling run_code, return exactly one JSON object between <json_call> and </json_call> tags. Use both code and description. Do not emit XML. Example:\n<json_call>\n{"name":"run_code","arguments":{"description":"Describe the operation","code":"inspect(await tools.example({key: 1}));"}}\n</json_call><|im_end|>\n' -}}
+{%- elif loop.last and role == 'user' and add_generation_prompt and tools and tools | length > 1 and tool_call_format is defined and tool_call_format == 'json' -%}
+    {{- '<|im_start|>user\n' + render_content(message.get('content')) -}}
+    {{- '\n\nUse <json_call> and </json_call> around each call. Never use XML. The only allowed format is:\n<json_call>\n{"name":"example","arguments":{"key":"value"}}\n</json_call><|im_end|>\n' -}}
 {%- else -%}""" + user + "{%- endif -%}", 1)
     notice = '{#- Modified for Qwenox. Optional JSON calls and typed history. See NOTICE. -#}'
     return MARKER + '\n' + notice + '\n' + source.rstrip('\n') + r"""

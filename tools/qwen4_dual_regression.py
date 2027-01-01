@@ -46,6 +46,36 @@ def run_dual(api, template=None):
                 check(base, path, 73, stream, error='framing', index=1)
                 check(base, path, 28, stream, tool_choice=named, error='required', strict_tool_validation=True)
                 wire(ep)
+            # Auto selection with multiple schemas. Vary registry, property
+            # and required order independently of the generated argument order.
+            registry = payload(path, 22, False)['tools']
+            schema = dict(type='object', properties={
+                'batch': dict(type='array', items=dict(type='integer')),
+                'spec': dict(type='object', properties={'active': dict(type='boolean')},
+                             required=['active'], additionalProperties=False)},
+                required=['spec', 'batch'], additionalProperties=False)
+            for name in ('quote', 'reserve', 'verify'):
+                fn = dict(name=name, parameters=schema)
+                registry.append(dict(type='function', function=fn) if path == CHAT
+                                else dict(type='function', **fn))
+            reminder = 'Use <json_call> and </json_call> around each call.'
+            for reverse in (False, True):
+                if reverse:
+                    registry.reverse()
+                    schema['properties'] = dict(reversed(list(schema['properties'].items())))
+                    schema['required'].reverse()
+                check(base, path, 22, reverse, [('write', ARGS)], tools=registry,
+                      tool_choice='auto', strict_tool_validation=True)
+                assert prompt(ep).count(reminder) == 1
+                expected = [('quote', {'batch': [3, 1], 'spec': {'active': False}})]
+                check(base, path, 75, reverse, expected, tools=registry, strict_tool_validation=True)
+                check(base, path, 76, reverse, error='type', tools=registry, strict_tool_validation=True)
+                wire(ep)
+                check(base, path, 9, reverse, [('write', {'text': 'xml'})],
+                      tools=registry, tool_call_format='xml')
+                assert reminder not in prompt(ep)
+                check(base, path, 9, reverse, error='framing', tools=registry)
+                wire(ep)
             system = dict(messages=[dict(role='system',content='Use allowed tools'),
                                     dict(role='user',content='probe')]) if path == CHAT else dict(instructions='Use allowed tools')
             for name, keys, continuation, answer in [
@@ -81,10 +111,21 @@ def run_dual(api, template=None):
                     dict(role='user', content='next')])
             check(base, path, 23, True, [('write', ARGS)], tool_choice=named, **history)
             text = prompt(ep)
+            assert reminder not in text
             assert text.index('receipt_A') < text.index('receipt_B')
             past = [json.loads(chunk.split('</json_call>')[0])
                     for chunk in text.split('<json_call>')[-3:-1]]
             assert past == [dict(name='write', arguments=args), dict(name='ping', arguments={})]
+            # After tool outputs the model must be able to answer normally.
+            key = 'messages' if path == CHAT else 'input'
+            turn = history[key][:-1]
+            check(base, path, 22, True, [('write', ARGS)], tools=registry, **{key: turn})
+            followup = prompt(ep)
+            assert reminder not in followup
+            assert followup.index('receipt_A') < followup.index('receipt_B')
+            # The five-function contract must reject XML, not repair or dispatch it.
+            check(base, path, 9, True, error='framing', tools=registry, strict_tool_validation=True)
+            assert len(wire(ep)) == 1
         with ThreadPoolExecutor(max_workers=2) as pool:
             for stream in (True, False):
                 first = pool.submit(check, base, CHAT, 74, stream, [('write', ARGS)])

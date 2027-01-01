@@ -226,6 +226,9 @@
         {%- if loop.last and role == 'user' and qwenox_ptc_auto is defined and qwenox_ptc_auto -%}
     {{- '<|im_start|>user\n' + render_content(message.get('content')) -}}
     {{- '\n\nOutput format: if calling run_code, return exactly one JSON object between <json_call> and </json_call> tags. Use both code and description. Do not emit XML. Example:\n<json_call>\n{"name":"run_code","arguments":{"description":"Describe the operation","code":"inspect(await tools.example({key: 1}));"}}\n</json_call><|im_end|>\n' -}}
+{%- elif loop.last and role == 'user' and add_generation_prompt and tools and tools | length > 1 and tool_call_format is defined and tool_call_format == 'json' -%}
+    {{- '<|im_start|>user\n' + render_content(message.get('content')) -}}
+    {{- '\n\nUse <json_call> and </json_call> around each call. Never use XML. The only allowed format is:\n<json_call>\n{"name":"example","arguments":{"key":"value"}}\n</json_call><|im_end|>\n' -}}
 {%- else -%}{{- '<|im_start|>' + role + '\n' + render_content(message.get('content')) + '<|im_end|>\n' -}}{%- endif -%}
     {%- elif role == 'assistant' -%}
         {%- if not preserve_thinking and loop.index0 < ns.last_user -%}
