@@ -126,6 +126,7 @@ def check_ptc(base, ep, path):
         check(base, path, 18, streaming, expected, **args)
         auto = prompt(ep)
         assert 'Preserve this policy' in auto and 'For run_code use a JSON tool call.' in auto
+        assert "inspect(await tools.example({key:'value'}));" in auto
         assert not auto.endswith(prefix)
         check(base, path, 19, streaming, expected, tool_choice=choice, **args)
         assert prompt(ep).endswith(prefix)

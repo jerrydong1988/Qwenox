@@ -64,7 +64,7 @@ using json = nlohmann::ordered_json;
 // Static template markup only. No model, user, or registry strings are interpolated.
 inline constexpr char kPtcJsonGuide[] = R"ptc(For run_code use a JSON tool call. Both description and code must be nonempty JSON strings. Keep TypeScript inside code. Use the requested operation, not the example. Do not request extra permissions.
 <tool_call>
-{"name":"run_code","arguments":{"description":"Read the selected source file","code":"<TypeScript program>"}}
+{"name":"run_code","arguments":{"description":"Read the selected source file","code":"inspect(await tools.example({key:'value'}));"}}
 </tool_call>)ptc";
 
 // Each pointer is nullptr when the corresponding template variable is
