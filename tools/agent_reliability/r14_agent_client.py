@@ -247,6 +247,20 @@ def checked_metrics(record, usage, mode):
             'usage_matches_reqstat': True}
 
 
+def benchmark_model(models):
+    """Qwenox advertises the base first, then its local default sampling preset."""
+    rows = models.get('data') if isinstance(models, dict) else None
+    require(isinstance(rows, list) and len(rows) in (1, 2)
+            and all(isinstance(row, dict) for row in rows), 'Expected one base model')
+    base = rows[0].get('id')
+    require(isinstance(base, str) and base.strip(), 'Missing base model')
+    if len(rows) == 2:
+        require(rows[1].get('id') == base + '-默认'
+                and all(row.get('owned_by') == 'local' and row.get('object') == 'model' for row in rows),
+                'Unexpected additional model or preset')
+    return base
+
+
 def check_server_policy(health, overrides, model):
     require(health.get('status') == 'ok' and health.get('model') == model, 'Health/model mismatch')
     require(health.get('in_flight', 0) == 0 and health.get('queued', 0) == 0,
@@ -397,10 +411,7 @@ def execute(args):
     active_task = None
     try:
         models = api.get_json('/v1/models', work / 'models.json')
-        require(isinstance(models.get('data'), list) and len(models['data']) == 1
-                and isinstance(models['data'][0].get('id'), str) and models['data'][0]['id'],
-                'Expected exactly one named model')
-        model = models['data'][0]['id']
+        model = benchmark_model(models)
         result['model'] = model
         health = api.get_json('/health', work / 'health-before.json')
         overrides = api.get_json('/admin/overrides', work / 'overrides-before.json')

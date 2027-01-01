@@ -316,5 +316,22 @@ class LoopTests(unittest.TestCase):
             c.check_server_policy(good | {'in_flight': 1}, {'overrides': {}}, 'model')
 
 
+class ModelListTests(unittest.TestCase):
+    def test_single_base_or_local_default_alias(self):
+        base = dict(id='flash', owned_by='local', object='model')
+        alias = dict(base, id='flash-默认')
+        self.assertEqual(c.benchmark_model({'data': [{'id': 'flash'}]}), 'flash')
+        self.assertEqual(c.benchmark_model({'data': [base, alias]}), 'flash')
+
+    def test_reject_unrelated_or_ambiguous_entries(self):
+        base = dict(id='flash', owned_by='local', object='model')
+        alias = dict(base, id='flash-默认')
+        for rows in ([], [None], [dict(id=' ')], [base, base], [alias, base],
+                     [base, dict(alias, owned_by='remote')], [base, dict(alias, id='flash-alt')],
+                     [base, dict(alias, object='other')], [base, alias, base]):
+            with self.subTest(rows=rows), self.assertRaises(c.FatalError):
+                c.benchmark_model({'data': rows})
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
