@@ -94,6 +94,19 @@ python -B tools/api_stream_schema_test.py --api build/qwenox-api-35b-win.exe
 回归入口为 `python tools/api_empty_edit_test.py --api <candidate-api-executable>`，
 以及下方的 JSON 格式回归。
 
+### 原始 PTC 的 run_code
+
+当请求显式选择 JSON、首条消息为文本系统消息、工具列表只有一个启用的
+`run_code`，且参数定义只要求 `code`、`description` 两个字符串，同时定义
+`sandbox_permissions`、`justification` 字符串时，模板会补充固定格式示例。
+自动模式仍允许模型不调用工具。指定函数模式在已有函数名前缀之后继续写入
+`{"code":"` 这段结构，实际代码、说明以及闭合符号都必须由模型生成。
+客户端继续读取原有的完整参数对象，不应再手动拼接前缀。
+
+调用格式错误、缺失说明、字段重复和参数校验失败仍按原错误协议处理。
+提示示例不授予文件权限。调用方仍须独立检查代码语法、操作、路径、审批和执行结果。
+精简工具注册表和 XML 格式不启用这一提示。
+
 ## 可选 JSON 工具格式
 
 Chat Completions 和 Responses 的请求顶层可指定 `"tool_call_format": "json"`。

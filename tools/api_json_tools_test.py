@@ -107,10 +107,45 @@ def prompt(ep):
     return bytes(t - 1024 for t in ids if 1024 <= t < 1280).decode()
 
 
+def check_ptc(base, ep, path):
+    props = {key: {'type': 'string'} for key in ('code', 'description', 'sandbox_permissions', 'justification')}
+    params = dict(type='object', properties=props, required=['code', 'description'])
+    fn = dict(name='run_code', parameters=params)
+    chat = path == CHAT
+    choice = dict(type='function', function=dict(name='run_code')) if chat else dict(type='function', name='run_code')
+    tool = dict(type='function', function=fn) if chat else dict(type='function', **fn)
+    args = dict(tools=[tool], strict_tool_validation=True)
+    if chat:
+        args['messages'] = [dict(role='system', content='Preserve this policy'), dict(role='user', content='test')]
+    else:
+        args['instructions'] = 'Preserve this policy'
+    expected = [('run_code', {'description': 'Inspect', 'code': 'inspect(1);'})]
+    prefix = '<tool_call>\n{"name":"run_code","arguments":{"code":"'
+    wire(ep)
+    for streaming in (False, True):
+        check(base, path, 18, streaming, expected, **args)
+        auto = prompt(ep)
+        assert 'Preserve this policy' in auto and 'For run_code use a JSON tool call.' in auto
+        assert not auto.endswith(prefix)
+        check(base, path, 19, streaming, expected, tool_choice=choice, **args)
+        assert prompt(ep).endswith(prefix)
+        for case, error in ((20, 'required'), (21, 'duplicateParameter')):
+            check(base, path, case, streaming, error=error, tool_choice=choice, **args)
+            assert len(wire(ep)) == 1
+    # Do not steer XML, tool_choice=none, or a different registry sharing the name.
+    for extra in [dict(tool_call_format='xml'), dict(tool_choice='none')]:
+        request(base, path, payload(path, 18, False, **args, **extra))
+        assert 'For run_code use a JSON tool call.' not in prompt(ep)
+    del props['sandbox_permissions']
+    check(base, path, 18, False, expected, **args)
+    assert 'For run_code use a JSON tool call.' not in prompt(ep)
+
+
 def checks(base, ep):
     good = [('write', ARGS)]
     xml = [('write', {'text': 'xml'})]
     for path in (CHAT, RESP):
+        check_ptc(base, ep, path)
         wire(ep)
         explicit = payload(path, 9, False, tool_call_format='xml')
         del explicit['tool_call_format']

@@ -288,6 +288,12 @@ class Renderer {
                     append_content(out, content, false);
                 }
             }
+            if (json_calls && opts_.ptc_json) {
+                // Keep caller content literal. Only the fixed protocol example
+                // uses the model's tool delimiters, like the standard example.
+                out += "\n\n";
+                out += kPtcJsonGuide;
+            }
             out += "<|im_end|>\n";
         } else if (first_is_system) {
             std::string content =

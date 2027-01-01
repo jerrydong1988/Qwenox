@@ -622,6 +622,9 @@ std::string ToolChoice::parser_prefix(bool json_calls) const {
                 else escaped += c;
             }
             prefix += "{\"name\":" + escaped + ",\"arguments\":";
+            // The forced prefix is shared by rendering and parsing. Never
+            // synthesize a value, closing quote, or missing argument.
+            if (prefill_code) prefix += "{\"code\":\"";
         }
         return prefix;
     }

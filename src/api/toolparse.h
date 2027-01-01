@@ -17,6 +17,7 @@ struct ToolChoice {
 
     Mode mode = Mode::Auto;
     std::string name;
+    bool prefill_code = false;
 
     bool tools_enabled() const { return mode != Mode::None; }
     bool forced() const { return mode == Mode::Required || mode == Mode::Named; }

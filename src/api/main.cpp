@@ -1699,6 +1699,32 @@ struct ToolSetup {
     bool enabled() const { return choice.tools_enabled() && !tools.empty(); }
 };
 
+// The full PTC registry includes sandbox options. Leave reduced adapters,
+// other tools, XML and ordinary run_code functions on their existing path.
+void guide_ptc_json(ToolSetup& setup, json& messages, chat_template::Options& opts) {
+    if (!setup.enabled() || !setup.validation.json_calls || setup.tools.size() != 1 ||
+        messages.empty() || messages[0].value("role", "") != "system" ||
+        !messages[0].contains("content") || !messages[0]["content"].is_string()) return;
+    const auto& fn = setup.tools[0]["function"];
+    if (fn["name"] != "run_code" || !fn.contains("parameters")) return;
+    const auto& schema = fn["parameters"];
+    if (!schema.contains("required") || !schema.contains("properties")) return;
+    const auto& required = schema["required"];
+    if (required != json::array({"code", "description"}) &&
+        required != json::array({"description", "code"})) return;
+    const auto& props = schema["properties"];
+    for (const char* key : {"code", "description", "sandbox_permissions", "justification"}) {
+        if (!props.contains(key) || !props[key].contains("type") || props[key]["type"] != "string") return;
+    }
+    opts.ptc_json = true;
+#ifdef QWENOX_QWEN4_API
+    // Jinja owns the header and keeps all input strings marked as data.
+    messages[0]["content"].get_ref<std::string&>() +=
+        std::string("\n\n") + chat_template::kPtcJsonGuide;
+#endif
+    setup.choice.prefill_code = setup.choice.mode == toolparse::ToolChoice::Mode::Named;
+}
+
 ToolSetup parse_tool_setup(const json& body) {
     ToolSetup result;
     std::string error;
@@ -2755,6 +2781,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
 
     ToolSetup tool_setup = parse_tool_setup(body);
     chat_template::Options opts = model_chat_options(body);
+    guide_ptc_json(tool_setup, messages, opts);
     if (tool_setup.enabled()) opts.tools = &tool_setup.prompt_tools();
     static const json kTrue = true;
     opts.add_generation_prompt = &kTrue;
@@ -2961,6 +2988,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
 
     ToolSetup tool_setup = parse_tool_setup(body);
     chat_template::Options opts = model_chat_options(body);
+    guide_ptc_json(tool_setup, messages, opts);
     static const json kTrue = true;
     opts.add_generation_prompt = &kTrue;
     if (tool_setup.enabled()) opts.tools = &tool_setup.prompt_tools();

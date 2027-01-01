@@ -61,12 +61,19 @@ namespace chat_template {
 
 using json = nlohmann::ordered_json;
 
+// Static template markup only. No model, user, or registry strings are interpolated.
+inline constexpr char kPtcJsonGuide[] = R"ptc(For run_code use a JSON tool call. Both description and code must be nonempty JSON strings. Keep TypeScript inside code. Use the requested operation, not the example. Do not request extra permissions.
+<tool_call>
+{"name":"run_code","arguments":{"description":"Read the selected source file","code":"<TypeScript program>"}}
+</tool_call>)ptc";
+
 // Each pointer is nullptr when the corresponding template variable is
 // UNDEFINED (absent from the request). A JSON null value is *not* the
 // same as undefined — see note 3 above.
 struct Options {
     const json* tools = nullptr;
     const json* tool_call_format = nullptr;
+    bool ptc_json = false;
     const json* add_generation_prompt = nullptr;
     const json* reasoning_effort = nullptr;
     const json* enable_thinking = nullptr;
