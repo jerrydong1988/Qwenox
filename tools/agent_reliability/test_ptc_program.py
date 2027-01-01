@@ -3,7 +3,7 @@ import json
 import unittest
 
 from harness_policy import HarnessPolicy
-from ptc_program import direct_tools, inspect_calls, parse_program
+from ptc_program import direct_tools, inspect_calls, instruction, parse_program
 from read_policy import InvalidTurn
 from test_harness_policy import reading, receipt
 
@@ -114,6 +114,15 @@ class DirectTests(unittest.TestCase):
         self.assertIsNone(self.send([], [reading("d", "new")]))
         self.assertEqual(len(self.sent), 3)
         self.assertTrue(self.guard.completed)
+
+    def test_direct_prompt_keeps_single_statement_contract(self):
+        for fmt in ("xml", "json"):
+            rules = instruction(fmt)
+            self.assertIn("每一轮只调用一次 run_code", rules)
+            self.assertIn("不得合并多条语句", rules)
+            self.assertIn("禁止提权或删除", rules)
+            with self.assertRaises(InvalidTurn):
+                parse_program(READ + "\\n" + READ)
 
     def test_explicit_automatic_selection(self):
         self.guard.first_run_code = False
