@@ -1,17 +1,30 @@
 """One session of the native DSH read/edit adapter. No tool execution here."""
 import json
+from copy import deepcopy
 from types import MappingProxyType
 
 if __package__:
     from .ptc_program import InvalidLiteral, ModelAmbiguity, direct_tools, inspect_calls, instruction
     from .edit_guard import RevisionHistory, ambiguous_edit, digest, literal_match_count
-    from .read_policy import InvalidTurn, admit, read_choice
+    from .read_policy import InvalidTurn, admit, read_choice, _unique, _invalid_number
     from .tool_recovery import ToolRecovery
 else:
     from ptc_program import InvalidLiteral, ModelAmbiguity, direct_tools, inspect_calls, instruction
     from edit_guard import RevisionHistory, ambiguous_edit, digest, literal_match_count
-    from read_policy import InvalidTurn, admit, read_choice
+    from read_policy import InvalidTurn, admit, read_choice, _unique, _invalid_number
     from tool_recovery import ToolRecovery
+
+
+def argument_digest(value):
+    if not isinstance(value, dict):
+        raise InvalidTurn("invalid tool input")
+    return digest(json.dumps(value, sort_keys=True, allow_nan=False, ensure_ascii=False).encode())
+
+
+def call_identity(call):
+    fn = call["function"]
+    args = json.loads(fn["arguments"], object_pairs_hook=_unique, parse_constant=_invalid_number)
+    return call["id"], fn["name"], argument_digest(args)
 
 
 class _NotDispatched(InvalidTurn):
@@ -116,12 +129,17 @@ class HarnessPolicy:
         self.stop_reason = None
         self.workspace = workspace
         self.confirmed = {}
+        self.batches = []
+        self.input_hashes = {}
         self.unconfirmed = False
         self.recovery = ToolRecovery(2)
         self.ids = set()
 
     @property
     def diagnostic(self):
+        if self.stop_reason == "unverified_final":
+            return dict(code=self.stop_reason, dispatched=False,
+                        message="任务未通过本地核验，已停止。请检查实际工具回执和文件内容。")
         if self.stop_reason == "ambiguous_edit":
             return ambiguous_edit()
         if self.stop_reason == "model_reported_ambiguity":
@@ -207,7 +225,10 @@ class HarnessPolicy:
         history = [dict(role="system", content=system), dict(role="user", content=self.task)]
         for msg in messages:
             if msg["role"] == "assistant":
-                if self.ptc:
+                if self.workspace is not None:
+                    calls = [deepcopy(self.issued[c["id"]]) for c in msg["tool_calls"]]
+                    history.append(dict(role="assistant", content="", tool_calls=calls))
+                elif self.ptc:
                     # Restore only calls previously validated for this session.
                     calls = [self.issued[c["id"]] for c in msg["tool_calls"]]
                     history.append(dict(msg, tool_calls=calls))
@@ -220,6 +241,8 @@ class HarnessPolicy:
                     # version checks always use the actual workspace bytes.
                     receipt = dict(file_path=self.paths[msg["tool_call_id"]],
                                    content=receipt["content"].replace("\r\n", "\n"))
+                if self.workspace is not None:
+                    msg = dict(role="tool", tool_call_id=msg["tool_call_id"])
                 history.append(dict(msg, content=json.dumps(
                     receipt, ensure_ascii=False, separators=(",", ":") if compact else None)))
         return history
@@ -309,10 +332,41 @@ class HarnessPolicy:
         self.issued[call["id"]] = call
         return dict(call, function=dict(name="run_code", arguments=program))
 
+    def _check_history(self, messages):
+        """Reconcile the complete transcript before accepting any new receipt."""
+        entries = iter(m for m in messages if m.get("role") in ("assistant", "tool"))
+        for batch in self.batches:
+            msg = next(entries, {})
+            if msg.get("role") != "assistant" or [call_identity(c) for c in msg.get("tool_calls", [])] != batch:
+                raise InvalidTurn("changed or missing call history")
+            remaining = {cid: name for cid, name, _ in batch}
+            for _ in batch:
+                row = next(entries, {})
+                check_status(row)
+                cid = row.get("tool_call_id")
+                if row.get("role") != "tool" or not isinstance(cid, str) or cid not in remaining:
+                    raise InvalidTurn("unlinked receipt history")
+                name = remaining.pop(cid)
+                if row.get("name", name) != name:
+                    raise InvalidTurn("wrong tool in receipt history")
+                if cid in self.confirmed:
+                    text = receipt_text(row.get("content"))
+                    if self.confirmed[cid] != (name, digest(text.encode())):
+                        raise InvalidTurn("changed receipt history")
+        if next(entries, None) is not None:
+            raise InvalidTurn("unexpected tool history")
+
     def respond(self, body):
         if self.completed or self.unconfirmed or self.stop_reason:
             raise InvalidTurn("session closed")
         messages = list(body["messages"])
+        if self.workspace is not None:
+            self.unconfirmed = True
+            try:
+                self._check_history(messages)
+            except (KeyError, ValueError, TypeError, AttributeError, RecursionError):
+                raise InvalidTurn("untrusted tool history") from None
+            self.unconfirmed = False
         self._settle(messages)
         if self._verified():
             self.completed = True
@@ -406,7 +460,16 @@ class HarnessPolicy:
                 self.requests[-1]["ids"] = [c["id"] for c in calls]
                 if self.ptc and not self.direct_ptc:
                     msg["tool_calls"] = [self._program(c) for c in calls]
+                if self.workspace is not None:
+                    if not self.ptc:
+                        self.issued.update((c["id"], deepcopy(c)) for c in calls)
+                    batch = [call_identity(c) for c in msg["tool_calls"]]
+                    self.batches.append(batch)
+                    self.input_hashes.update((cid, fingerprint) for cid, _, fingerprint in batch)
             elif result.get("finish_reason") != "stop" or calls:
                 raise InvalidTurn("incomplete response")
+            elif self.verify is not None:
+                self.stop_reason = "unverified_final"
+                raise InvalidTurn(self.stop_reason)
             return reply
         raise InvalidTurn("generation limit")

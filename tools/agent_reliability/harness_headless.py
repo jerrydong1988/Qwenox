@@ -17,18 +17,18 @@ if __package__:
     from .ptc_worker import stage_worker, verify_worker
     from .qwenox_stream import collect
     from .read_policy import _unique, _invalid_number
-    from .harness_policy import HarnessPolicy, InvalidTurn, check_status, digest, receipt_text
+    from .harness_policy import HarnessPolicy, InvalidTurn, argument_digest, check_status, digest, receipt_text
 else:
     from ptc_worker import stage_worker, verify_worker
     from qwenox_stream import collect
     from read_policy import _unique, _invalid_number
-    from harness_policy import HarnessPolicy, InvalidTurn, check_status, digest, receipt_text
+    from harness_policy import HarnessPolicy, InvalidTurn, argument_digest, check_status, digest, receipt_text
 
 
 VERIFIED = "[local verifier] verified_complete"
 
 
-def check_events(stdout, confirmed):
+def check_events(stdout, confirmed, inputs=None):
     """Check actual headless JSONL independently of the provider messages."""
     started, finished = set(), set()
     session = None
@@ -56,6 +56,8 @@ def check_events(stdout, confirmed):
             if kind == "tool_call":
                 if cid in started or event.get("tool") != name:
                     raise InvalidTurn("conflicting headless call")
+                if inputs is not None and inputs.get(cid) != argument_digest(event.get("input")):
+                    raise InvalidTurn("headless arguments differ from dispatch")
                 started.add(cid)
             else:
                 if cid not in started or cid in finished or event.get("status") != "completed":
@@ -279,7 +281,7 @@ def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150, *,
     final = {p: snapshot(p) for p in files}
     if policy.completed and not failures:
         try:
-            check_events(stdout, policy.confirmed)
+            check_events(stdout, policy.confirmed, policy.input_hashes)
         except InvalidTurn as exc:
             failures.append(str(exc))
     complete = (policy.completed and result.returncode == 0 and not failures and

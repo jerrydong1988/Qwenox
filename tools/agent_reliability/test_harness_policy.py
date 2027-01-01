@@ -136,7 +136,10 @@ class NativeTests(unittest.TestCase):
         reply = dict(id="r", model="m", choices=[dict(finish_reason="stop",
                                                        message=dict(content="DONE"))])
         self.policy.generate = lambda _: (200, reply)
-        self.assertIs(self.send([], [reading("1", "A")]), reply)
+        with self.assertRaisesRegex(InvalidTurn, "^unverified_final$"):
+            self.send([], [reading("1", "A")])
+        self.assertEqual(self.policy.stop_reason, "unverified_final")
+        self.assertFalse(self.policy.diagnostic["dispatched"])
         self.assertFalse(self.policy.completed)
         self.assertEqual(self.files["a"], b"A\n")
         self.assertFalse(self.policy.pending)

@@ -12,6 +12,41 @@ separate recomputed oracle. No reference answer is returned to the model.
 Each new ledger run stores its variant in `run.json` so later rescoring uses the
 saved dataset rather than the evaluator process's current variant setting.
 
+## Verified multi-tool workflows
+
+Use `verified_workflow.run_verified` only for bounded tasks with an explicit
+ordered plan. The host owns the plan, schema registry, dispatcher and final
+oracle. Never take any of these from a model message. For open-ended tasks
+keep the normal client flow and supply an independent task verifier.
+
+- Pass the original task string and a sequence of `Step(name, admit, verify)`.
+  The admission callback receives arguments and a copy of committed receipts.
+  It must validate types, permissions, source versions and dependencies.
+  The verifier receives those arguments, the returned value and prior receipts.
+  Both callbacks must explicitly return True.
+- The generator takes a fresh Chat Completions payload. Return one fully
+  assembled response including its finish reason. Never dispatch tools in the
+  generator or stream provisional output as a successful result.
+- The trusted dispatcher receives call ID, name and arguments. Perform the
+  operation under the existing sandbox. Return exactly `tool_call_id`, `name`,
+  `ok` and `result` from the actual execution. Use the ID for persistent
+  idempotency if the caller can restart. This helper only tracks one session.
+- Derive `expected_answer(receipts)` from independent checks of the final state.
+  Only the expected nonempty string can pass, with surrounding whitespace
+  ignored. Check `completed` before consuming `answer`. Unconfirmed
+  operations require reconciliation before starting a new session.
+- One shared repair is available for a missing call, selected pre-dispatch
+  protocol failures, or an incorrect final answer. Use `repairs=0` to disable.
+  Never resubmit an uncertain dispatch. A failed final answer never triggers
+  a second write.
+
+The workspace-backed DSH adapter also checks the complete request and receipt
+sequence, the actual CLI tool inputs and the final file state. It stops
+with `unverified_final` on ordinary text before the file verifier succeeds.
+Read-only probes without a verifier cannot issue a completion verdict.
+These checks do not authenticate a compromised host and do not modify installed
+clients or globally intercept arbitrary API requests.
+
 ## Offline checks
 
 The Agent CPU workflow runs the same offline suite on Windows and Ubuntu
