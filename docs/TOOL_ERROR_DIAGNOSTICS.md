@@ -121,6 +121,10 @@ python -B tools/api_stream_schema_test.py --api build/qwenox-api-35b-win.exe
 语句的提示。权限不变，调用方必须继续校验语法、路径、批准范围和实际执行结果。
 35B 的 Jinja 模板和单槽配置不启用这些 Flash 专用提示。
 
+Flash 完整 PTC 注册表的 XML 系统提示说明如何产生真实工具调用。
+自动、指定和带回执的轮次保留同一份格式说明。Markdown 中的代码不视为可执行操作。
+自动模式仍允许直接回答。精简工具注册表保持原路径。
+
 ## 可选 JSON 工具格式
 
 Chat Completions 和 Responses 的请求顶层可指定 `"tool_call_format": "json"`。

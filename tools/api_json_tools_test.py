@@ -214,6 +214,27 @@ def flash_checks(base, ep):
             request(base,path,b | dict(tool_call_format='xml'))
             assert implicit == prompt(ep)
             assert ('preserve it verbatim' in implicit) == full
+            assert ('Do not show a Markdown example' in implicit) == full
+            prior = dict(name='run_code', arguments='{"code":"inspect(1);","description":"Inspect"}')
+            if chat:
+                follow = dict(messages=b['messages'] + [
+                    dict(role='assistant', content='', tool_calls=[dict(id='x', type='function', function=prior)]),
+                    dict(role='tool', tool_call_id='x', content='1')])
+            else:
+                follow = dict(input=[dict(role='user', content='test'),
+                    dict(type='function_call', call_id='x', **prior),
+                    dict(type='function_call_output', call_id='x', output='1')])
+            request(base, path, b | follow)
+            after = prompt(ep)
+            assert ('Do not show a Markdown example' in after) == full
+            assert ('preserve it verbatim' in after) == full
+            forced = dict(type='function', name='run_code')
+            if chat:
+                forced = dict(type='function', function=dict(name='run_code'))
+            request(base, path, b | dict(tool_choice=forced))
+            assert ('Do not show a Markdown example' in prompt(ep)) == full
+            request(base, path, b | dict(tool_choice='none'))
+            assert 'Do not show a Markdown example' not in prompt(ep)
 
 
 def checks(base, ep):
