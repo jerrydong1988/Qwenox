@@ -246,6 +246,19 @@ Only the host verifier can send the labeled completion receipt after all
 current files have been read. Check the returned files and `completed`
 independently of CLI exit status.
 
+The adapter requires a unique receipt for each dispatched call. The file
+bytes and the path-specific DSH acknowledgement must agree. Negative flags,
+missing results and mixed read batches with a failed member close the session.
+The current DSH host warning is tolerated only as a known suffix. Source
+text such as "Error:" in a numbered file read remains data.
+
+After the CLI exits, the adapter reconciles JSONL call IDs, names, result
+hashes, turn status and the final verifier message. A CLI completion line
+alone is provisional. Require completed=true from the adapter. If unconfirmed
+is true, inspect the private workspace before retrying. An edit may have
+reached disk even though the operation failed. No rollback or replay is
+attempted. Recheck the receipt format when upgrading DSH.
+
 ### Registry and transport
 
 | Call options | Model-facing functions | DSH dispatch |
@@ -364,6 +377,7 @@ Run the offline checks from the repository root.
 ```text
 python -B tools/agent_reliability/test_read_policy.py
 python -B tools/agent_reliability/test_harness_policy.py
+python -B tools/agent_reliability/test_receipts.py
 python -B tools/agent_reliability/test_qwenox_stream.py
 python -B tools/agent_reliability/test_versioned_file.py
 python -B tools/agent_reliability/test_unique_edit.py

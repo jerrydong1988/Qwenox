@@ -16,11 +16,74 @@ import time
 if __package__:
     from .ptc_worker import stage_worker, verify_worker
     from .qwenox_stream import collect
-    from .harness_policy import HarnessPolicy, InvalidTurn, digest
+    from .read_policy import _unique, _invalid_number
+    from .harness_policy import HarnessPolicy, InvalidTurn, check_status, digest, receipt_text
 else:
     from ptc_worker import stage_worker, verify_worker
     from qwenox_stream import collect
-    from harness_policy import HarnessPolicy, InvalidTurn, digest
+    from read_policy import _unique, _invalid_number
+    from harness_policy import HarnessPolicy, InvalidTurn, check_status, digest, receipt_text
+
+
+VERIFIED = "[local verifier] verified_complete"
+
+
+def check_events(stdout, confirmed):
+    """Check actual headless JSONL independently of the provider messages."""
+    started, finished = set(), set()
+    session = None
+    ended = final = False
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        try:
+            event = json.loads(line, object_pairs_hook=_unique, parse_constant=_invalid_number)
+        except (ValueError, RecursionError):
+            raise InvalidTurn("malformed headless event") from None
+        if final or not isinstance(event, dict) or not isinstance(event.get("type"), str):
+            raise InvalidTurn("unexpected headless event")
+        kind = event["type"]
+        if kind == "session":
+            if session is not None or not isinstance(event.get("sessionId"), str) or not event["sessionId"]:
+                raise InvalidTurn("invalid headless session")
+            session = event["sessionId"]
+        elif kind in ("tool_call", "tool_result"):
+            check_status(event)
+            cid = event.get("callId")
+            if not session or ended or not isinstance(cid, str) or cid not in confirmed:
+                raise InvalidTurn("unknown headless call")
+            name, expected = confirmed[cid]
+            if kind == "tool_call":
+                if cid in started or event.get("tool") != name:
+                    raise InvalidTurn("conflicting headless call")
+                started.add(cid)
+            else:
+                if cid not in started or cid in finished or event.get("status") != "completed":
+                    raise InvalidTurn("unconfirmed headless result")
+                try:
+                    actual = digest(receipt_text(event.get("result")).encode("utf8"))
+                except UnicodeError:
+                    raise InvalidTurn("invalid headless receipt encoding") from None
+                if actual != expected:
+                    raise InvalidTurn("headless receipt mismatch")
+                finished.add(cid)
+        elif kind == "error":
+            raise InvalidTurn("headless error")
+        elif kind == "final" or (kind == "status" and event.get("phase") == "turn_end"):
+            check_status(event)
+            reason = event.get("reason")
+            if not isinstance(reason, dict) or reason.get("kind") != "completed" or finished != confirmed.keys():
+                raise InvalidTurn("incomplete headless turn")
+            if kind == "final":
+                if not ended or not session or event.get("sessionId") != session or event.get("text") != VERIFIED:
+                    raise InvalidTurn("unverified headless final")
+                final = True
+            elif ended:
+                raise InvalidTurn("duplicate headless turn")
+            else:
+                ended = True
+    if not final:
+        raise InvalidTurn("missing headless final")
 
 
 def profile(port, *, ptc=False):
@@ -63,7 +126,7 @@ def stream(reply):
     if reply is None:
         # Explicitly identify this as a client-side termination receipt.
         reply = dict(id="chatcmpl-local-verified", model="qwen3.8-flash-next", choices=[
-            dict(message=dict(role="assistant", content="[local verifier] verified_complete"),
+            dict(message=dict(role="assistant", content=VERIFIED),
                  finish_reason="stop")])
     choice = reply["choices"][0]
     msg = choice["message"]
@@ -133,7 +196,7 @@ def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150, *,
             conn.close()
 
     policy = HarnessPolicy(files, snapshot, verify, fmt, generate, task=task, ptc=ptc,
-                           direct_ptc=direct_ptc, first_run_code=first_run_code)
+                           direct_ptc=direct_ptc, first_run_code=first_run_code, workspace=box)
     token = secrets.token_hex(24)
     failures = []
 
@@ -152,7 +215,7 @@ def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150, *,
                 size = int(self.headers["Content-Length"])
                 if failures or not 0 < size <= 2**20:
                     raise InvalidTurn("invalid request or session closed")
-                body = json.loads(self.rfile.read(size))
+                body = json.loads(self.rfile.read(size), object_pairs_hook=_unique, parse_constant=_invalid_number)
                 if streaming and body.get("stream") is not True:
                     raise InvalidTurn("DSH did not request SSE")
                 reply = policy.respond(body)
@@ -204,9 +267,16 @@ def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150, *,
     if worker_hash:
         verify_worker(root / 'ptc-worker.mjs', worker_hash)
     final = {p: snapshot(p) for p in files}
+    if policy.completed and not failures:
+        try:
+            check_events(stdout, policy.confirmed)
+        except InvalidTurn as exc:
+            failures.append(str(exc))
     complete = (policy.completed and result.returncode == 0 and not failures and
                 all(policy.reads[p] == digest(data) for p, data in final.items()))
-    return dict(worker_hash=worker_hash, exit=result.returncode, completed=complete, failures=failures, transport=transport,
+    uncertain = not complete and (policy.unconfirmed or bool(policy.pending) or
+                                  any("file_path" in r for r in policy.receipts.values()))
+    return dict(unconfirmed=uncertain, worker_hash=worker_hash, exit=result.returncode, completed=complete, failures=failures, transport=transport,
                 requests=policy.requests, events=stdout.decode("utf8", "replace").replace(token, "***"),
                 stderr=stderr.decode("utf8", "replace").replace(token, "***"),
                 files=final)

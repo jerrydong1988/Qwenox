@@ -57,13 +57,33 @@ def file_tools(tools, targets, *, ptc=False):
     return out
 
 
+def check_status(msg):
+    """A positive text result never overrides contradictory metadata."""
+    if (not isinstance(msg, dict) or msg.get("is_error", False) is not False
+            or msg.get("isError", False) is not False or msg.get("error") is not None
+            or msg.get("ok", True) is not True or msg.get("success", True) is not True
+            or msg.get("status", "completed") not in ("completed", "success", "ok")):
+        raise InvalidTurn("negative or ambiguous tool receipt")
+
+
+def receipt_text(text):
+    if not isinstance(text, str) or not text.strip():
+        raise InvalidTurn("empty or malformed tool receipt")
+    # DSH separates the host warning with one LF in JSONL and two in chat.
+    warning = "File sandbox enforcement is partial on this host."
+    for separator in ("\n\n", "\n"):
+        if text.endswith(separator + warning):
+            return text.removesuffix(separator + warning)
+    return text
+
+
 def check_read(text, data):
     # Native headless read returns numbered lines, not a plain string.
     if not isinstance(text, str) or "(End of file - total " not in text:
         return False
     lines = data.decode("utf8").splitlines()
     body = "\n".join(f"{i}: {line}" for i, line in enumerate(lines, 1))
-    return f"<content>\n{body}\n\n(End of file - total {len(lines)} lines)\n</content>" in text
+    return f"<content>\n{body}\n\n(End of file - total {len(lines)} lines)\n</content>" == text
 
 
 class HarnessPolicy:
@@ -73,7 +93,7 @@ class HarnessPolicy:
     workspace must agree. Only for a private, single-writer scratch workspace.
     """
     def __init__(self, targets, snapshot, verify, fmt, generate, *, task=None, max_requests=12, ptc=False,
-                 direct_ptc=False, first_run_code=None):
+                 direct_ptc=False, first_run_code=None, workspace=None):
         self.snapshot = snapshot
         self.verify = verify
         self.fmt = fmt
@@ -93,32 +113,59 @@ class HarnessPolicy:
         self.paths = {}
         self.requests = []
         self.completed = False
+        self.workspace = workspace
+        self.confirmed = {}
+        self.unconfirmed = False
         self.recovery = ToolRecovery(2)
         self.ids = set()
 
     def _settle(self, messages):
+        if self.unconfirmed:
+            raise InvalidTurn("session closed after unconfirmed receipt")
         if not self.pending:
             return
+        # Latch before validation. Even a snapshot exception must not reopen
+        # an already dispatched operation for recovery or another generation.
+        self.unconfirmed = True
+        self._confirm_batch(messages)
+        self.unconfirmed = False
+
+    def _confirm_batch(self, messages):
+        ids = {item[0] for item in self.pending}
+        if sum(isinstance(m, dict) and m.get("role") == "tool" and
+               isinstance(m.get("tool_call_id"), str) and m["tool_call_id"] in ids
+               for m in messages) != len(ids):
+            raise InvalidTurn("missing or duplicate receipts")
         receipts = messages[-len(self.pending):]
         if len(receipts) != len(self.pending):
             raise InvalidTurn("missing receipts")
         linked = {}
         for msg in receipts:
+            check_status(msg)
             key = msg.get("tool_call_id")
-            if msg.get("role") != "tool" or not key or key in linked:
+            if msg.get("role") != "tool" or not isinstance(key, str) or not key or key in linked:
                 raise InvalidTurn("expected unique native receipts")
-            linked[key] = msg.get("content")
+            linked[key] = receipt_text(msg.get("content"))
         snapshots = {}
         for cid, name, path, before, after, op in self.pending:
             data = snapshots[path] = self.snapshot(path)
             if cid not in linked or digest(data) != after:
                 raise InvalidTurn("unconfirmed result or version change")
-            if name == "read" and not check_read(linked[cid], data):
-                raise InvalidTurn("incomplete read")
+            target = str(self.workspace / path) if self.workspace is not None else path
+            if name == "read":
+                text = linked[cid].removeprefix(f"<path>{target}</path>\n<type>file</type>\n")
+                if not check_read(text, data):
+                    raise InvalidTurn("incomplete read")
+            elif linked[cid] != f"The file {target} has been updated successfully.":
+                # Legacy in-memory adapters supply a fixed acknowledgement.
+                # A real workspace always requires DSH's path-bound result.
+                if self.workspace is not None or linked[cid] != "written":
+                    raise InvalidTurn("unconfirmed edit receipt")
         if any(self.snapshot(p) != data for p, data in snapshots.items()):
             raise InvalidTurn("workspace changed during handoff")
         # Expose receipts only after checking the entire batch.
         for cid, name, path, before, after, op in self.pending:
+            self.confirmed[cid] = ("run_code" if self.ptc else name, digest(linked[cid].encode("utf8")))
             if name == "read":
                 self.paths[cid] = path
                 self.reads[path] = after
@@ -246,7 +293,7 @@ class HarnessPolicy:
         return dict(call, function=dict(name="run_code", arguments=program))
 
     def respond(self, body):
-        if self.completed:
+        if self.completed or self.unconfirmed:
             raise InvalidTurn("session closed")
         messages = list(body["messages"])
         self._settle(messages)
