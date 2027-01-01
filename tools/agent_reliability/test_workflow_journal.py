@@ -62,7 +62,7 @@ class DurableTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.path = Path(tmp.name)
+        self.path = Path(tmp.name).resolve()
         self.writes = self.path / "writes"
 
     def launch(self, mode):
