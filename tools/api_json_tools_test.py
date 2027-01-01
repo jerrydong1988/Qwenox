@@ -226,6 +226,8 @@ if __name__ == '__main__':
         with server(args.api, 2) as (base, ep):
             assert request(base, CHAT, payload(CHAT, 0, False))[0] == 400
             assert not wire(ep)
+        from qwen4_dual_regression import run_dual
+        run_dual(args.api)
         xml_only = '{# tool_call_format #}<tool_call><function=write></function></tool_call>'
         with server(args.api, 2, template=xml_only) as (base, ep):
             assert request(base, RESP, payload(RESP, 0, False))[0] == 400

@@ -2,6 +2,8 @@
 
 自维护启动器按 HGN 或 GGUF 的模型维度选择引擎与 API。Windows 版本化安装读取根目录的 `runtime.json`。Flash 与 35B 共用 [Qwenox c44d39d4](https://github.com/IIIIIllllIIIIIlllll/Qwenox/commit/c44d39d49ccbf22ca0eabd2be4d2f9ee6d16fc2e) 的 gfx1151 引擎，分别配套原有两种定制 API。保留原服务地址、认证设置和各自的快照目录。
 
+工具调用仍默认使用 XML。独立测试用的 [35B 双格式模板](QWEN4_35B_DUAL.md) 需要匹配版本的 API 和单独的分词器副本，日用配置不会自动加载。
+
 ## 已验证的启动方案
 
 | 启动器中的方案 | 主权重 | MTP 草稿 | 视觉投影 |
