@@ -293,7 +293,7 @@ class Renderer {
             if (opts_.flash_ptc_xml) {
                 // Keep this static contract identical across automatic,
                 // named and result turns. A code block is never a dispatch.
-                out += "\n\nUse run_code for an actual tool invocation. Do not show a Markdown example.";
+                out += "\n\nInvoke run_code directly with exactly the requested statement. Do not show a Markdown example.";
                 out += "\n\nWhen the task specifies a single inspect statement, preserve it verbatim in code. "
                        "Do not use print or Python. Do not add other statements.";
             }

@@ -215,6 +215,7 @@ def flash_checks(base, ep):
             assert implicit == prompt(ep)
             assert ('preserve it verbatim' in implicit) == full
             assert ('Do not show a Markdown example' in implicit) == full
+            assert ('exactly the requested statement' in implicit) == full
             prior = dict(name='run_code', arguments='{"code":"inspect(1);","description":"Inspect"}')
             if chat:
                 follow = dict(messages=b['messages'] + [
