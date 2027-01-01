@@ -131,6 +131,35 @@ overrides and no other clients. The Windows process-ownership driver remains
 machine-specific and is not included. `r23_report.py` reads that driver's frozen
 evidence manifest; it makes no model calls and never reruns failed cases.
 
+### R23 provenance v2
+
+Before launching any clients, run the command below from the same checkout
+and merge both JSON fields into the driver's frozen manifest. Preserve the
+manifest independently of the results. Never regenerate it from the cases.
+
+```text
+python -B tools/agent_reliability/r23_provenance.py
+python -B tools/agent_reliability/r23_report.py EVIDENCE --output report.json
+```
+
+The driver must record provenance_version=2 and the exact client_sources
+mapping. Hashes cover raw file bytes, including line endings. The client
+records the same inventory at fixture load. The report compares every case
+against the frozen inventory, including the R14 and fixture hashes. This
+checks consistency and cannot authenticate an independently replaced manifest.
+The external process driver is outside this repository.
+
+Use --legacy-v1 only to replay original unversioned raw evidence with the
+old seven-file case inventory and nine-file manifest. Its source_coverage
+is legacy-incomplete. Old published summaries stay unchanged. Mixed or
+partial inventories are invalid even with --partial. A complete campaign
+still requires all 22 registered cases. Do not use Python -O.
+
+finish_counts includes unsuccessful tasks. successful_finish_counts separates
+natural_final from verified_submission after independent grading. An early
+stop may fail hidden checks. For a passing early stop the report also binds
+the stored submission and latest passing public test to the graded revision.
+
 See [R23 protocol and results](../../docs/TASK_RELIABILITY_R23.md). Primary policy
 pairs, selected exact regressions and timing repeats have separate denominators.
 

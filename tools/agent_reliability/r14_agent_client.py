@@ -390,6 +390,8 @@ def execute(args):
                                'first_output_delta': 'First nonempty content/reasoning/tool-call delta',
                                'engine_ttft': 'Separate reqstat.ttft_ms; never substituted by client timings'},
               'fatal_error': None}
+    if hasattr(fixture, 'r23_provenance'):
+        result['r23_provenance'] = fixture.r23_provenance
     save_new(output, result)
     api = LocalAPI(args.base_url)
     active_task = None

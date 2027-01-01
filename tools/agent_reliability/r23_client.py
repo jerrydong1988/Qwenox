@@ -1,6 +1,6 @@
 """R23 bounded budget policy and optional pre-delivery source reconciliation."""
 import argparse
-import hashlib
+from r23_provenance import VERSION, client_sources
 import json
 from pathlib import Path
 import r14_agent_client as client
@@ -19,15 +19,11 @@ def main():
     p.add_argument('--work-dir', type=Path, required=True)
     a=p.parse_args()
     original=client.load_fixture
-    provenance={}
 
     def load():
         f, sha=original()
-        provenance.update(configure(f,a.variant))
-        provenance['base_fixture_sha256']=sha
-        provenance['implementation_sha256']={name:hashlib.sha256((Path(__file__).parent/name).read_bytes()).hexdigest()
-            for name in ('r23_client.py','r23_variants.py','r22_variants.py','r14_agent_client.py',
-                         'budget_recovery.py','ledger_verifier.py','delivery_guard.py')}
+        f.r23_provenance = dict(configure(f, a.variant), base_fixture_sha256=sha,
+                                provenance_version=VERSION, implementation_sha256=client_sources())
         if a.delivery_guard:
             install(f)
         return f,sha
@@ -41,12 +37,9 @@ def main():
         max_task_output_tokens=65536,task_wall_limit_s=1800,delivery_guard=a.delivery_guard,
         policy=a.policy)
     try:
-        result=client.execute(args)
+        result = client.execute(args)
     finally:
-        if a.output.exists():
-            current=json.loads(a.output.read_text(encoding='utf-8'))
-            current['r23_provenance']=provenance
-            client.update_owned(a.output,current)
+        client.load_fixture = original
     print(json.dumps(dict(success=result['all_tasks_success'],status=result['status'],
         records=len(result['records']),variant=a.variant,policy=a.policy),ensure_ascii=False),flush=True)
 

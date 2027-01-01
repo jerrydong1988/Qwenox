@@ -4,10 +4,18 @@ import hashlib
 import json
 from pathlib import Path
 import statistics
+from collections import Counter
+from r23_provenance import completion, require, validate_manifest, validate_result
+
+
+def unique_fields(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), 'Duplicate evidence key')
+    return result
 
 
 def read(path):
-    return json.loads(path.read_text(encoding='utf-8'))
+    return json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique_fields)
 
 
 def digest(value):
@@ -69,11 +77,16 @@ def retry_audit(task):
     return audits
 
 
-def public_case(root, item):
+def public_case(root, item, manifest, legacy):
     path = root/item['tag']/'result.json'
     result = read(path)
-    assert result['status'] == 'complete', 'Incomplete or infrastructure-fatal case'
+    validate_result(result, manifest, legacy)
+    require(result['status'] == 'complete' and len(result['tasks']) == 1, 'Expected one complete task')
     task = result['tasks'][0]
+    require(task['status'] == 'complete' and task['scenario'] == item['scenario']
+            and result['r23_provenance']['variant'] == item['variant']
+            and result['configuration']['policy'] == item['policy'], 'Case identity mismatch')
+    verdict = completion(task, legacy)
     records = records_for(task)
     retries = retry_audit(task)
     evaluation = task.get('evaluation', {})
@@ -127,7 +140,7 @@ def public_case(root, item):
     else:
         failure = 'independent_grading_or_delivery_failure'
     false_acceptance = bool(guard and guard[-1]['accepted'] and checks.get('exact_structured_ground_truth') is False)
-    return item | dict(success=task['success'],finish=task['finish'],failure_category=failure,
+    return item | verdict | dict(success=task['success'],finish=task['finish'],failure_category=failure,
         task_wall_s=task['task_wall_s'],hidden_scoring_wall_s=task['scoring_wall_s'],
         requests=len(task['turns']),tools=len(task['tool_results']),output_tokens=output,
         processed_prompt_tokens=fresh,total_prompt_tokens=sum(r['prompt_tokens'] for r in records),
@@ -161,6 +174,8 @@ def aggregate(cases):
     pp = sum(c['prefill_s'] for c in cases)
     tg = sum(c['decode_s'] for c in cases)
     return dict(tasks=len(cases),success=len(successful),
+        finish_counts=dict(Counter(c['finish'] for c in cases)),
+        successful_finish_counts=dict(Counter(c['finish'] for c in successful)),
         success_without_policy_recovery=sum(c['success_without_policy_recovery'] for c in cases),
         median_attempt_wall_s=statistics.median(c['task_wall_s'] for c in cases),
         median_successful_wall_s=statistics.median(c['task_wall_s'] for c in successful) if successful else None,
@@ -194,14 +209,20 @@ def compare_pair(fixed, adaptive):
         adaptive_length_retries=adaptive['length_retries'])
 
 
-def summarize(root, allow_partial=False):
+def summarize(root, allow_partial=False, *, legacy=False):
+    if not __debug__:
+        raise RuntimeError('Evidence checks require Python without -O')
     manifest = read(root/'manifest.json')
+    validate_manifest(manifest, legacy)
     complete = 'completed_utc' in manifest
     assert complete or allow_partial, 'Use --partial for unfinished evidence'
-    cases = [public_case(root,item) for item in manifest['records']]
+    tags = [row['tag'] for row in manifest['records']]
+    require(len(set(tags)) == len(tags), 'Duplicate evidence tag')
+    cases = [public_case(root, item, manifest, legacy) for item in manifest['records']]
     if complete:
         assert len(cases) == len(manifest['cases']) == 22 and manifest['weights_unchanged']
         identity_keys=('variant','scenario','arm','policy','repeat','phase')
+        require(len({tuple(c[k] for k in identity_keys) for c in cases}) == 22, 'Duplicate case')
         assert {tuple(c[k] for k in identity_keys) for c in cases} == {
             tuple(c[k] for k in identity_keys) for c in manifest['cases']}, 'Registered matrix mismatch'
     environments = {}
@@ -214,8 +235,6 @@ def summarize(root, allow_partial=False):
         if case['arm'] in environments:
             assert environments[case['arm']] == env, 'Arithmetic profile changed'
         environments[case['arm']] = env
-        for name,checksum in case['fixture_provenance']['implementation_sha256'].items():
-            assert manifest['client_sources'][name] == checksum, 'Client changed'
         case['engine_ready_s'] = identity['ready_s']
     pairs = []
     groups = {}
@@ -248,7 +267,11 @@ def summarize(root, allow_partial=False):
           'client_sources','runner_sha256','context_capacity','mtp_gamma','kv','thinking','temperature','seed',
           'max_turns','max_task_output_tokens','task_wall_admission_limit_s','hard_client_timeout_s',
           'max_delivery_rejections','primary_scope','separate_scope','weights_unchanged')
-    return dict(schema='r23-task-reliability-v1',complete=complete,experiment={k:manifest[k] for k in keys if k in manifest},
+    return dict(schema='r23-task-reliability-v1' if legacy else 'r23-task-reliability-v2',
+        source_coverage='legacy-incomplete' if legacy else 'v2', complete=complete,
+        finish_counts=dict(Counter(c['finish'] for c in cases)),
+        successful_finish_counts=dict(Counter(c['finish'] for c in cases if c['success'])),
+        experiment={k:manifest[k] for k in keys if k in manifest},
         weights=[dict(filename=w['path'].replace('\\','/').rsplit('/',1)[-1],
                       **{k:v for k,v in w.items() if k!='path'}) for w in manifest['weights']],
         profile_env=environments,cases=cases,pairs=pairs,aggregates=aggregates,code_a_repeats=repeats,
@@ -270,12 +293,14 @@ def summarize(root, allow_partial=False):
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('evidence',type=Path)
+    parser.add_argument('--legacy-v1', action='store_true', help='Read old, incomplete source inventories only')
     parser.add_argument('--partial',action='store_true')
     parser.add_argument('--output',type=Path)
     args=parser.parse_args()
-    report=summarize(args.evidence.resolve(),args.partial)
+    report=summarize(args.evidence.resolve(),args.partial,legacy=args.legacy_v1)
     if args.output:
         with args.output.open('x',encoding='utf-8') as stream:
             json.dump(report,stream,ensure_ascii=False,indent=2)
-    print(json.dumps(dict(complete=report['complete'],cases=len(report['cases']),
+    print(json.dumps(dict(source_coverage=report["source_coverage"],finish_counts=report["finish_counts"],
+                         complete=report['complete'],cases=len(report['cases']),
                          aggregates=report['aggregates'],repeats=report['code_a_repeats']),ensure_ascii=False,indent=2))
