@@ -8,7 +8,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 SCRIPTS = {'test_cte', 'test_fixture_cpu', 'test_r22_variants', 'test_recovery', 'test_variant'}
 REQUIRED = SCRIPTS | {'test_r23_provenance', 'test_r23_report', 'test_code_action_guard',
-                      'test_unique_edit', 'test_receipts', 'test_versioned_file'}
+                      'test_verified_workflow', 'test_unique_edit', 'test_receipts', 'test_versioned_file'}
 
 
 def main():
