@@ -12,16 +12,25 @@ namespace toolparse {
 
 using json = nlohmann::ordered_json;
 
+// These tags exist only between the renderer, model and parser.
+struct CallFrame {
+    bool qwen4_json = false;
+    const char* open() const { return qwen4_json ? "<json_call>" : "<tool_call>"; }
+    const char* close() const { return qwen4_json ? "</json_call>" : "</tool_call>"; }
+};
+
 struct ToolChoice {
     enum class Mode { Auto, None, Required, Named };
 
     Mode mode = Mode::Auto;
     std::string name;
+    bool numeric_key = false;
+    std::string argument_key;  // trusted structural prefill, never a value
 
     bool tools_enabled() const { return mode != Mode::None; }
     bool forced() const { return mode == Mode::Required || mode == Mode::Named; }
-    std::string parser_prefix(bool json_calls = false) const;
-    std::string prompt_suffix(bool thinking_enabled, bool json_calls = false) const;
+    std::string parser_prefix(bool json_calls = false, CallFrame frame = {}) const;
+    std::string prompt_suffix(bool thinking_enabled, bool json_calls = false, CallFrame frame = {}) const;
 };
 
 // Convert Chat Completions or Responses tool definitions to the canonical
@@ -51,6 +60,8 @@ struct Validation {
     std::string named;
     bool json_calls = false;
     std::optional<EmptyEdit> confirmed_empty_edit;
+    CallFrame frame;
+    bool qwen4_xml_boolean = false;
 };
 
 // Check normalized definitions before rendering a prompt or starting inference.

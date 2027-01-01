@@ -1699,6 +1699,74 @@ struct ToolSetup {
     bool enabled() const { return choice.tools_enabled() && !tools.empty(); }
 };
 
+// Match the full PTC registry by shape, not by name alone.
+void guide_tool_format(ToolSetup& setup, json& messages, chat_template::Options& opts) {
+#ifndef QWENOX_QWEN4_API
+    opts.flash_serial_json = setup.enabled() && setup.validation.strict && setup.validation.json_calls &&
+        !setup.validation.parallel && setup.prompt_tools().size() > 1;
+#endif
+    if (!setup.enabled() || setup.tools.size() != 1 ||
+        messages.empty() || messages[0].value("role", "") != "system" ||
+        !messages[0].contains("content") || !messages[0]["content"].is_string()) return;
+    const auto& fn = setup.tools[0]["function"];
+    if (fn["name"] != "run_code" || !fn.contains("parameters")) return;
+    const auto& schema = fn["parameters"];
+    if (!schema.contains("required") || !schema.contains("properties")) return;
+    const auto& required = schema["required"];
+    if (required != json::array({"code", "description"}) &&
+        required != json::array({"description", "code"})) return;
+    const auto& props = schema["properties"];
+    const auto string_property = [&](const char* key) {
+        return props.contains(key) && props[key].contains("type") && props[key]["type"] == "string";
+    };
+    if (!string_property("code") || !string_property("description")) return;
+    const bool full = string_property("sandbox_permissions") && string_property("justification");
+    if (!full && !(setup.validation.frame.qwen4_json && props.size() == 2)) return;
+    if (!setup.validation.json_calls) {
+#ifndef QWENOX_QWEN4_API
+        opts.flash_ptc_xml = full;
+#endif
+        return;
+    }
+    opts.ptc_json = true;
+    if (setup.choice.mode == toolparse::ToolChoice::Mode::Named)
+        setup.choice.argument_key = setup.validation.frame.qwen4_json ? "description" : "code";
+    opts.ptc_auto_hint = full && setup.choice.mode == toolparse::ToolChoice::Mode::Auto;
+    // The opt-in template owns the model-side delimiters and PTC example.
+    if (setup.validation.frame.qwen4_json) return;
+#ifdef QWENOX_QWEN4_API
+    // Jinja owns the header and keeps all input strings marked as data.
+    messages[0]["content"].get_ref<std::string&>() +=
+        std::string("\n\n") + chat_template::kPtcJsonGuide;
+#endif
+}
+
+// Only prefill an unambiguous required key. For Flash allow multiple
+// properties if every one is mandatory. Never interpolate raw schema text.
+std::string required_key(const json& fn, bool flash, bool& numeric) {
+    if (!fn.contains("parameters")) return {};
+    const auto& schema = fn["parameters"];
+    if (!schema.contains("properties") || !schema.contains("required")) return {};
+    const auto& props = schema["properties"];
+    const auto& required = schema["required"];
+    if (!props.is_object() || props.empty() || (!flash && props.size() != 1) ||
+        !required.is_array() || required.size() != props.size() || !required[0].is_string())
+        return {};
+    for (const auto& item : required)
+        if (!item.is_string() || !props.contains(item.get_ref<const std::string&>())) return {};
+    const auto& key = required[0].get_ref<const std::string&>();
+    if (key.empty() || key.size() > 64 || !props.contains(key) || !props[key].contains("type"))
+        return {};
+    const auto& type = props[key]["type"];
+    const bool number = flash && (type == "integer" || type == "number");
+    if (!number && type != "string") return {};
+    for (char c : key)
+        if (!(('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') ||
+              ('0' <= c && c <= '9') || c == '_')) return {};
+    numeric = number;
+    return key;
+}
+
 ToolSetup parse_tool_setup(const json& body) {
     ToolSetup result;
     std::string error;
@@ -1714,6 +1782,12 @@ ToolSetup parse_tool_setup(const json& body) {
         body["tool_call_format"] != "json")
         http::fail(400, "tool_call_format must be xml or json");
     result.validation.json_calls = body.contains("tool_call_format") && body["tool_call_format"] == "json";
+#ifdef QWENOX_QWEN4_API
+    result.validation.frame.qwen4_json = result.validation.json_calls &&
+        chat_template::qwen4_dual_template(g_tok.chat_template());
+    result.validation.qwen4_xml_boolean = !result.validation.json_calls &&
+        g_tok.chat_template().rfind("{# qwenox:qwen4-dual-v1 #}\n{# qwenox:xml-boolean-v1 #}", 0) == 0;
+#endif
     result.validation.strict = body.value("strict_tool_validation", false);
     if (result.validation.strict || result.validation.json_calls) {
         json details;
@@ -1730,6 +1804,14 @@ ToolSetup parse_tool_setup(const json& body) {
             for (const auto& tool : result.tools) {
                 if (tool["function"]["name"] == result.choice.name) {
                     result.named_tools = json::array({tool});
+                    bool guide_key = result.validation.frame.qwen4_json;
+#ifndef QWENOX_QWEN4_API
+                    // Only forced selection from a strict multi-tool registry.
+                    guide_key = result.validation.strict && result.tools.size() > 1;
+#endif
+                    if (guide_key)
+                        result.choice.argument_key = required_key(
+                            tool["function"], !result.validation.frame.qwen4_json, result.choice.numeric_key);
                     break;
                 }
             }
@@ -2648,10 +2730,11 @@ GenOutcome run_tool_generation(GenSpec& spec, const ToolSetup& tools, bool think
                                const std::string& log_tag,
                                const std::function<bool()>& on_wait = {},
                                const gdec::PrefillFn& on_prefill = {}) {
+    const std::string closer = tools.validation.frame.close();
     // Vision payloads are consumed by the first generation. Forced tool choices
     // have an artificial parser prefix; neither is part of this narrow backport.
     if (!tools.enabled() || tools.choice.forced() || !spec.mrope_grids.empty() ||
-        std::find(spec.stop.begin(), spec.stop.end(), "</tool_call>") != spec.stop.end())
+        std::find(spec.stop.begin(), spec.stop.end(), closer) != spec.stop.end())
         return run_generation(spec, on_delta, log_tag, on_wait, nullptr, on_prefill);
 
     SlotGuard slot(on_wait);
@@ -2697,7 +2780,7 @@ GenOutcome run_tool_generation(GenSpec& spec, const ToolSetup& tools, bool think
             if (existing == resume.bias.end()) resume.bias.emplace_back(id, -100.0f);
         }
     }
-    resume.stop.push_back("</tool_call>");
+    resume.stop.push_back(closer);
     fprintf(stderr, "REQ %s tool-call resume start max=%d\n", log_tag.c_str(), resume.max_tokens);
     // Exactly one attempt: streamed bytes cannot be taken back or replayed.
     // A greedy early EOS can fail again; the existing explicit error is retained.
@@ -2716,12 +2799,12 @@ GenOutcome run_tool_generation(GenSpec& spec, const ToolSetup& tools, bool think
     out.stop_hit = rest.stop_hit;
     out.client_gone = rest.client_gone;
     if (out.client_gone) return out;
-    const bool closed = rest.hit_stop && rest.stop_hit == "</tool_call>";
+    const bool closed = rest.hit_stop && rest.stop_hit == closer;
     if (closed) {
         // The internal stop stripped the closer. Restore it through the same
         // streaming parser, then let normal schema validation decide success.
-        out.text += "</tool_call>";
-        if (on_delta && !on_delta("</tool_call>")) out.client_gone = true;
+        out.text += closer;
+        if (on_delta && !on_delta(closer)) out.client_gone = true;
         out.hit_stop = false;  // this was not a caller-supplied stop_sequence
         out.stop_hit.clear();
     } else if (rest.reason == "length" && resume_cap < remaining &&
@@ -2755,6 +2838,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
 
     ToolSetup tool_setup = parse_tool_setup(body);
     chat_template::Options opts = model_chat_options(body);
+    guide_tool_format(tool_setup, messages, opts);
     if (tool_setup.enabled()) opts.tools = &tool_setup.prompt_tools();
     static const json kTrue = true;
     opts.add_generation_prompt = &kTrue;
@@ -2774,7 +2858,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
     chat_template::RenderResult rr = chat_template::render_chat_template(&messages, opts);
     if (!rr.ok) http::fail(400, rr.error);
     const bool thinking_enabled = rr.thinking_enabled;
-    rr.text += tool_setup.choice.prompt_suffix(thinking_enabled, tool_setup.validation.json_calls);
+    rr.text += tool_setup.choice.prompt_suffix(thinking_enabled, tool_setup.validation.json_calls, tool_setup.validation.frame);
 
     GenSpec spec;
     std::vector<size_t> starts;
@@ -2823,7 +2907,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
             split_reasoning(o.text, thinking_enabled, &reasoning, &answer);
         toolparse::StreamParser parser(
             tool_setup.tools, []() { return make_id("call_"); }, tool_setup.enabled(), tool_setup.validation);
-        parser.feed(tool_setup.choice.parser_prefix(tool_setup.validation.json_calls));
+        parser.feed(tool_setup.choice.parser_prefix(tool_setup.validation.json_calls, tool_setup.validation.frame));
         parser.feed(answer);
         parser.finish();
         // A malformed call after a normal model stop is not token exhaustion.
@@ -2891,7 +2975,7 @@ void handle_chat(const http::Request& q, http::Response* r, http::Stream* st) {
         }
         return true;
     };
-    if (!dispatch_tool_events(parser.feed(tool_setup.choice.parser_prefix(tool_setup.validation.json_calls)))) return;
+    if (!dispatch_tool_events(parser.feed(tool_setup.choice.parser_prefix(tool_setup.validation.json_calls, tool_setup.validation.frame)))) return;
     auto on_wait = [&]() {
         if (st->disconnected()) return false;
         return send_frame(st, text_chunk("content", ""));
@@ -2961,6 +3045,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
 
     ToolSetup tool_setup = parse_tool_setup(body);
     chat_template::Options opts = model_chat_options(body);
+    guide_tool_format(tool_setup, messages, opts);
     static const json kTrue = true;
     opts.add_generation_prompt = &kTrue;
     if (tool_setup.enabled()) opts.tools = &tool_setup.prompt_tools();
@@ -2986,7 +3071,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
     chat_template::RenderResult rr = chat_template::render_chat_template(&messages, opts);
     if (!rr.ok) http::fail(400, rr.error);
     const bool thinking_enabled = rr.thinking_enabled;
-    rr.text += tool_setup.choice.prompt_suffix(thinking_enabled, tool_setup.validation.json_calls);
+    rr.text += tool_setup.choice.prompt_suffix(thinking_enabled, tool_setup.validation.json_calls, tool_setup.validation.frame);
 
     GenSpec spec;
     std::vector<size_t> starts;
@@ -3081,7 +3166,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
             split_reasoning(o.text, thinking_enabled, &reasoning, &answer);
         toolparse::StreamParser parser(
             tool_setup.tools, []() { return make_id("call_"); }, tool_setup.enabled(), tool_setup.validation);
-        parser.feed(tool_setup.choice.parser_prefix(tool_setup.validation.json_calls));
+        parser.feed(tool_setup.choice.parser_prefix(tool_setup.validation.json_calls, tool_setup.validation.frame));
         parser.feed(answer);
         parser.finish();
 
@@ -3314,7 +3399,7 @@ void handle_responses(const http::Request& q, http::Response* r, http::Stream* s
     ThinkSplitter splitter(thinking_enabled);
     toolparse::StreamParser parser(
         tool_setup.tools, []() { return make_id("call_"); }, tool_setup.enabled(), tool_setup.validation);
-    if (!dispatch_tool_events(parser.feed(tool_setup.choice.parser_prefix(tool_setup.validation.json_calls)))) return;
+    if (!dispatch_tool_events(parser.feed(tool_setup.choice.parser_prefix(tool_setup.validation.json_calls, tool_setup.validation.frame)))) return;
     auto on_wait = [&]() {
         if (st->disconnected()) return false;
         // No response item exists until generation starts, so use a standard

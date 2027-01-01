@@ -107,10 +107,142 @@ def prompt(ep):
     return bytes(t - 1024 for t in ids if 1024 <= t < 1280).decode()
 
 
+def check_ptc(base, ep, path):
+    props = {key: {'type': 'string'} for key in ('code', 'description', 'sandbox_permissions', 'justification')}
+    params = dict(type='object', properties=props, required=['code', 'description'])
+    fn = dict(name='run_code', parameters=params)
+    chat = path == CHAT
+    choice = dict(type='function', function=dict(name='run_code')) if chat else dict(type='function', name='run_code')
+    tool = dict(type='function', function=fn) if chat else dict(type='function', **fn)
+    args = dict(tools=[tool], strict_tool_validation=True)
+    if chat:
+        args['messages'] = [dict(role='system', content='Preserve this policy'), dict(role='user', content='test')]
+    else:
+        args['instructions'] = 'Preserve this policy'
+    expected = [('run_code', {'description': 'Inspect', 'code': 'inspect(1);'})]
+    prefix = '<tool_call>\n{"name":"run_code","arguments":{"code":"'
+    wire(ep)
+    for streaming in (False, True):
+        check(base, path, 18, streaming, expected, **args)
+        auto = prompt(ep)
+        assert 'Preserve this policy' in auto and 'For run_code use a JSON tool call.' in auto
+        assert "inspect(await tools.example({key:'value'}));" in auto
+        assert not auto.endswith(prefix)
+        check(base, path, 19, streaming, expected, tool_choice=choice, **args)
+        assert prompt(ep).endswith(prefix)
+        for case, error in ((20, 'required'), (21, 'duplicateParameter')):
+            check(base, path, case, streaming, error=error, tool_choice=choice, **args)
+            assert len(wire(ep)) == 1
+    # Do not steer XML, tool_choice=none, or a different registry sharing the name.
+    for extra in [dict(tool_call_format='xml'), dict(tool_choice='none')]:
+        request(base, path, payload(path, 18, False, **args, **extra))
+        assert 'For run_code use a JSON tool call.' not in prompt(ep)
+    del props['sandbox_permissions']
+    check(base, path, 18, False, expected, **args)
+    assert 'For run_code use a JSON tool call.' not in prompt(ep)
+
+
+def flash_checks(base, ep):
+    for path in (CHAT, RESP):
+        wire(ep)
+        chat = path == CHAT
+        def tool(name, keys):
+            schema = dict(type='object', properties={k:dict(type='string') for k in keys},
+                          required=keys, additionalProperties=False)
+            fn = dict(name=name, parameters=schema)
+            return dict(type='function', function=fn) if chat else dict(type='function', **fn)
+
+        choice = dict(type='function', function=dict(name='verify')) if chat else dict(type='function', name='verify')
+        registry = [tool('fetch', ['code']), tool('verify', ['ticket'])]
+        previous = dict(name='fetch', arguments='{"code":"X"}')
+        result = '{"ticket":"Q-107"}'
+        if chat:
+            history = dict(messages=[dict(role='user', content='verify'),
+                dict(role='assistant', content='', tool_calls=[dict(id='1', type='function', function=previous)]),
+                dict(role='tool', tool_call_id='1', content=result)])
+        else:
+            history = dict(input=[dict(role='user', content='verify'),
+                dict(type='function_call', call_id='1', **previous),
+                dict(type='function_call_output', call_id='1', output=result)])
+        options = dict(history, tools=registry, strict_tool_validation=True, tool_choice=choice)
+        for stream in (False, True):
+            check(base, path, 80, stream, [('verify', {'ticket':'Q-107'})], **options)
+            text = prompt(ep)
+            assert text.endswith('{"name":"verify","arguments":{"ticket":"') and result in text
+            for case, error in [(81, 'duplicateParameter'), (82, 'additionalProperties')]:
+                check(base, path, case, stream, error=error, **options)
+                assert len(wire(ep)) == 1
+        pair = tool('verify', ['label', 'qty'])
+        schema = (pair['function'] if chat else pair)['parameters']
+        schema['properties']['qty']['type'] = 'integer'
+        schema['required'].reverse()
+        args = options | dict(tools=[pair, registry[0]])
+        for stream in (False, True):
+            check(base, path, 83, stream, [('verify', {'qty':3, 'label':'G'})], **args)
+            assert prompt(ep).endswith('{"name":"verify","arguments":{"qty":')
+            for bad, reason in [(84,'type'), (85,'required')]:
+                check(base, path, bad, stream, error=reason, **args)
+                assert len(wire(ep)) == 1
+        for other in [dict(strict_tool_validation=False), dict(tools=registry[1:]),
+                      dict(tools=[registry[0],tool('verify',['unsafe<key'])])]:
+            request(base, path, payload(path, 80, False, **(options | other)))
+            assert prompt(ep).endswith('{"name":"verify","arguments":')
+        # Compact schema serialization must not lose fields, change order,
+        # or alter the bytes of the preceding result.
+        six = payload(path, 0, False)['tools'] + registry + [tool('quote', ['item']), tool('audit', ['id'])]
+        for serial in (True, False, True):
+            check(base, path, 0, serial, [('write', ARGS)], tools=six, strict_tool_validation=True,
+                  parallel_tool_calls=not serial, **history)
+            rendered = prompt(ep)
+            definitions = rendered.split('<tools>')[1].split('</tools>')[0].strip().splitlines()
+            assert len(definitions) == 6 and result in rendered
+            assert [json.loads(line)['function']['name'] for line in definitions] == [
+                'write','ping','fetch','verify','quote','audit']
+            assert ('"name":"write"' in definitions[0]) == serial
+            assert json.loads(definitions[0])['function']['parameters'] == WRITE['parameters']
+        ptc = tool('run_code', ['description','code'])
+        props = (ptc['function'] if chat else ptc)['parameters']['properties']
+        props.update(sandbox_permissions=dict(type='string'), justification=dict(type='string'))
+        messages = dict(messages=[dict(role='system',content='policy'),dict(role='user',content='read')]) if chat else dict(instructions='policy')
+        for full in (True,False):
+            if not full:
+                del props['justification']
+            b = payload(path, 9, False, tools=[ptc], **messages)
+            del b['tool_call_format']
+            request(base,path,b)
+            implicit = prompt(ep)
+            request(base,path,b | dict(tool_call_format='xml'))
+            assert implicit == prompt(ep)
+            assert ('preserve it verbatim' in implicit) == full
+            assert ('Do not show a Markdown example' in implicit) == full
+            assert ('exactly the requested statement' in implicit) == full
+            prior = dict(name='run_code', arguments='{"code":"inspect(1);","description":"Inspect"}')
+            if chat:
+                follow = dict(messages=b['messages'] + [
+                    dict(role='assistant', content='', tool_calls=[dict(id='x', type='function', function=prior)]),
+                    dict(role='tool', tool_call_id='x', content='1')])
+            else:
+                follow = dict(input=[dict(role='user', content='test'),
+                    dict(type='function_call', call_id='x', **prior),
+                    dict(type='function_call_output', call_id='x', output='1')])
+            request(base, path, b | follow)
+            after = prompt(ep)
+            assert ('Do not show a Markdown example' in after) == full
+            assert ('preserve it verbatim' in after) == full
+            forced = dict(type='function', name='run_code')
+            if chat:
+                forced = dict(type='function', function=dict(name='run_code'))
+            request(base, path, b | dict(tool_choice=forced))
+            assert ('Do not show a Markdown example' in prompt(ep)) == full
+            request(base, path, b | dict(tool_choice='none'))
+            assert 'Do not show a Markdown example' not in prompt(ep)
+
+
 def checks(base, ep):
     good = [('write', ARGS)]
     xml = [('write', {'text': 'xml'})]
     for path in (CHAT, RESP):
+        check_ptc(base, ep, path)
         wire(ep)
         explicit = payload(path, 9, False, tool_call_format='xml')
         del explicit['tool_call_format']
@@ -190,9 +322,13 @@ if __name__ == '__main__':
         with server(args.api, 2) as (base, ep):
             assert request(base, CHAT, payload(CHAT, 0, False))[0] == 400
             assert not wire(ep)
+        from qwen4_dual_regression import run_dual
+        run_dual(args.api)
         xml_only = '{# tool_call_format #}<tool_call><function=write></function></tool_call>'
         with server(args.api, 2, template=xml_only) as (base, ep):
             assert request(base, RESP, payload(RESP, 0, False))[0] == 400
             assert not wire(ep)
     with server(args.api, 2, template=TEMPLATE if args.jinja else None) as (base, ep):
         checks(base, ep)
+        if not args.jinja:
+            flash_checks(base, ep)

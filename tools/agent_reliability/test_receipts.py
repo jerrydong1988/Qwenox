@@ -60,6 +60,42 @@ class Receipts(unittest.TestCase):
                             policy.respond(dict(messages=messages, tools=TOOLS))
                         self.assertEqual(len(policy.requests), 2)
 
+    def test_history_must_match_dispatch_before_acceptance(self):
+        for mode in ("direct", "native", "translated"):
+            for violation in ("prior", "order", "receipt", "call", "extra", "missing", "flag"):
+                with self.subTest(mode=mode, violation=violation):
+                    p, messages = self.staged("json", mode)
+                    p.workspace = Path("safe")
+                    messages.append(receipt("w", f"The file {p.workspace / 'a'} has been updated successfully."))
+                    if violation == "prior":
+                        messages[3]["content"] += "forged"
+                    elif violation == "order":
+                        messages[3], messages[4] = messages[4], messages[3]
+                    elif violation == "receipt":
+                        messages[-1]["tool_call_id"] = "r"
+                    elif violation == "call":
+                        messages[2]["tool_calls"][0]["function"]["arguments"] = "{}"
+                    elif violation == "extra":
+                        messages.insert(2, receipt("unknown", "ok"))
+                    elif violation == "missing":
+                        del messages[2:4]
+                    else:
+                        messages[3]["is_error"] = True
+                    with self.assertRaisesRegex(InvalidTurn, "untrusted tool history"):
+                        p.respond(dict(messages=messages))
+                    self.assertTrue(p.unconfirmed)
+                    self.assertFalse(p.completed)
+                    self.assertNotIn("w", p.receipts)
+
+    def test_premature_text_not_forwarded(self):
+        for text in ("done", VERIFIED, '{"result":"written"}'):
+            p = HarnessPolicy(["a"], lambda _: b"unchanged", lambda _: True, "xml",
+                              lambda _: (200, dict(id="test", choices=[dict(finish_reason="stop",
+                                  message=dict(role="assistant", content=text))])))
+            with self.assertRaisesRegex(InvalidTurn, "unverified_final"):
+                p.respond(dict(messages=[],tools=TOOLS))
+            self.assertFalse(p.completed)
+
     def test_duplicate_does_not_mask_first_failure(self):
         policy, messages = self.staged()
         with self.assertRaises(InvalidTurn):
@@ -130,6 +166,15 @@ class Events(unittest.TestCase):
                 rows[idx] = dict(rows[idx], **change)
                 with self.assertRaises(InvalidTurn):
                     check_events(self.wire(rows), self.expected)
+
+    def test_tool_input_is_bound_to_the_event(self):
+        from harness_policy import argument_digest
+        self.rows[1]["input"] = {"code":"read", "description":"test"}
+        hashes = {"c":argument_digest({"description":"test", "code":"read"})}
+        check_events(self.wire(self.rows), self.expected, hashes)
+        self.rows[1]["input"]["code"] = "other"
+        with self.assertRaises(InvalidTurn):
+            check_events(self.wire(self.rows), self.expected, hashes)
 
     def test_incomplete_duplicate_or_malformed_stream(self):
         rows = self.rows

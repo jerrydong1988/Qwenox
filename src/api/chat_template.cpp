@@ -243,7 +243,9 @@ class Renderer {
             if (tools->is_array()) {
                 for (const auto& tool : *tools) {
                     out += "\n";
-                    append_content(out, json_py::dumps(tool, /*spaced=*/true), false);
+                    // Keep serial JSON histories compact without dropping any
+                    // schema fields or changing literal control-token masking.
+                    append_content(out, json_py::dumps(tool, !opts_.flash_serial_json), false);
                 }
             } else {
                 // A string is iterable too: `for tool in tools` yields its
@@ -287,6 +289,19 @@ class Renderer {
                     out += "\n\n";
                     append_content(out, content, false);
                 }
+            }
+            if (opts_.flash_ptc_xml) {
+                // Keep this static contract identical across automatic,
+                // named and result turns. A code block is never a dispatch.
+                out += "\n\nInvoke run_code directly with exactly the requested statement. Do not show a Markdown example.";
+                out += "\n\nWhen the task specifies a single inspect statement, preserve it verbatim in code. "
+                       "Do not use print or Python. Do not add other statements.";
+            }
+            if (json_calls && opts_.ptc_json) {
+                // Keep caller content literal. Only the fixed protocol example
+                // uses the model's tool delimiters, like the standard example.
+                out += "\n\n";
+                out += kPtcJsonGuide;
             }
             out += "<|im_end|>\n";
         } else if (first_is_system) {

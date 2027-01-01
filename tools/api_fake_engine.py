@@ -289,8 +289,8 @@ def handle(conn):
                 continue
             # Distinct seeds let tests reconstruct raw frames independently of the
             # API. The barrier requires two simultaneous GENs, not just two clients.
-            if 717200 <= seed <= 717217:
-                if seed in (717212, 717213):
+            if 717200 <= seed <= 717229 or 717270 <= seed <= 717285:
+                if seed in (717212, 717213, 717274):
                     JSON_PAIR.wait(timeout=6)
                 payload = {"text": '中文 "quote" \\ </tool_call> }', "n": 7, "list": [False, None]}
                 def obj(args, name="write"):
@@ -315,13 +315,42 @@ def handle(conn):
                     15: wrap('{"name":"ping","arguments":{}} trailing'),
                     16: "</tool_call>" if prompt.endswith(open_call) else open_call,
                     17: good.split('中文')[0],
+                    18: wrap(obj({"description": "Inspect", "code": "inspect(1);"}, "run_code")),
+                    19: 'inspect(1);","description":"Inspect"}}\n</tool_call>',
+                    20: 'inspect(1);"}}\n</tool_call>',
+                    21: 'inspect(1);","description":"Inspect","code":"private-value"}}\n</tool_call>',
+                    22: "<json_call>\n" + obj(payload) + "\n</json_call>",
+                    23: json.dumps(payload, ensure_ascii=False) + "}\n</json_call>",
+                    24: '<json_call>{"name":"write","arguments":{"text":"private-value","text":"x"}}</json_call>',
+                    25: '<json_call>{"name":"write","arguments":{"text":"private-value"}}</tool_call>',
+                    26: '<json_call>{"name":"write","arguments":{"text":"private-value"}',
+                    28: '{"wrong":"private-value"}}\n</json_call>',
+                    29: '<json_call>{"name":"write","arguments":{"text":"</json_call>"}}</json_call>',
+                    27: '<json_call>{"name":"write","arguments":{"text":"hello"}}</json_call>\n'
+                        '<json_call>{"name":"ping","arguments":{}}</json_call>',
+                    70: 'notes 1.txt"}}\n</json_call>',
+                    71: 'Inspect","code":"inspect(1);"}}\n</json_call>',
+                    72: 'Inspect"}}\n</json_call>',
+                    73: "<json_call>\n" + obj(payload) + "\n</json_call>" + good,
+                    74: "<json_call>\n" + obj(payload) + "\n</json_call>",
+                    75: "<json_call>\n" + obj({"spec":{"active":False},"batch":[3,1]}, "quote") + "\n</json_call>",
+                    76: "<json_call>\n" + obj({"batch":[3,1],"spec":{"active":"false"}}, "quote") + "\n</json_call>",
+                    77: xml.replace('parameter=text','parameter=flag').replace('\nxml\n','\nTrue\n'),
+                    78: xml.replace('parameter=text','parameter=flag').replace('\nxml\n','\nFalse\n'),
+                    79: xml.replace('parameter=text','parameter=flag').replace('\nxml\n','\n"true"\n'),
+                    80: 'Q-107"}}\n</tool_call>',
+                    81: 'Q-107","ticket":"private-value"}}\n</tool_call>',
+                    82: 'Q-107","extra":1}}\n</tool_call>',
+                    83: '3,"label":"G"}}\n</tool_call>',
+                    84: '"3","label":"G"}}\n</tool_call>',
+                    85: '3}}\n</tool_call>',
                 }[seed - 717200]
                 if seed == 717214:
                     content = content.split('"arguments": ', 1)[1]
                 tokens = [1024 + b for b in content.encode()][:int(fields[2])]
                 for pos, token in enumerate(tokens):
                     send_line(conn, f"T {req} {token} -0.1")
-                    if seed in (717212, 717213) and pos == len(tokens) // 2:
+                    if seed in (717212, 717213, 717274) and pos == len(tokens) // 2:
                         JSON_PAIR.wait(timeout=6)  # neither lane can finish before the other is mid-call
                 reason = "length" if seed == 717210 else "done"
                 send_line(conn, f"D {req} {reason} {n_ids} {len(tokens)} 1.0 2.0 0 0 0 0 0")

@@ -19,6 +19,12 @@ def digest(data):
     return sha256(data).hexdigest()
 
 
+def ambiguous_edit():
+    """Host verdict about this proposal only. Never include paths or source."""
+    return dict(code="ambiguous_edit", dispatched=False, minimum_matches=2,
+                message="AMBIGUOUS: 原文存在多个匹配位置（包括可能的重叠匹配），本次编辑未执行。请提供包含唯一上下文的原文。")
+
+
 def literal_match_count(data, old, *, limit=None):
     """Count all literal start offsets, including overlapping occurrences."""
     if not old:
@@ -185,7 +191,12 @@ class EditGuard:
             self._read.pop(k)
             return {"error": "version_changed", "hint": "请重新读取并保留并发修改。"}
         matches = literal_match_count(data, old)
-        if matches != 1:
+        if matches > 1:
+            self._stop("ambiguous_edit")
+            diagnostic = ambiguous_edit()
+            # Preserve the established error and exact match count.
+            return dict(error="not_unique", matches=matches, hint=diagnostic["message"], diagnostic=diagnostic)
+        if matches == 0:
             return {"error": "not_unique", "matches": matches, "hint": "没有写入，请核对文件并用唯一的原文片段。"}
         proposed = data.replace(old, new, 1)
         after = digest(proposed)

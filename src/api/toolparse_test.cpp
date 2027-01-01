@@ -424,6 +424,31 @@ int main() {
     reject_strict("items", std::string(70, '[') + std::string(70, ']'), "validationDepth", "$.items");
     reject_strict("mode", "01", "type", "$.mode");
     reject_strict("flag", "TRUE", "type", "$.flag");
+    reject_strict("flag", "True", "type", "$.flag");
+    auto xml35 = strict;
+    xml35.qwen4_xml_boolean = true;
+    for (const std::string raw : {"true", "false", "True", "False"}) {
+        toolparse::StreamParser p(tools(), make_id, true, xml35);
+        for (char c : wire("flag", raw)) p.feed(std::string(1, c));
+        p.finish();
+        check(p.calls().size() == 1 && json::parse(p.calls()[0].arguments)["flag"] ==
+              (raw == "True" || raw == "true"), "typed XML boolean");
+    }
+    for (const std::string raw : {"TRUE","FALSE","tRuE","1","0","\"True\"","\"true\"","yes","null","TrueX"}) {
+        toolparse::StreamParser p(tools(), make_id, true, xml35);
+        check(p.feed(wire("flag", raw)).empty() && p.finish().empty() &&
+              p.calls().empty() && p.has_partial_call(), "invalid XML boolean rejected");
+    }
+    toolparse::StreamParser literal_bool(tools(), make_id, true, xml35);
+    literal_bool.feed(wire("content", "True"));
+    literal_bool.finish();
+    check(literal_bool.calls().size() == 1 &&
+          json::parse(literal_bool.calls()[0].arguments)["content"] == "True", "preserve string");
+    auto constrained = tools();
+    constrained[0]["function"]["parameters"]["properties"]["flag"]["const"] = false;
+    toolparse::StreamParser reject_true(constrained, make_id, true, xml35);
+    check(reject_true.feed(wire("flag", "True")).empty() && reject_true.calls().empty() &&
+          reject_true.error_details()["keyword"] == "const", "boolean still checks const");
     reject_strict("flag", "1", "type", "$.flag");
     reject_strict("items", "[True]", "type", "$.items");
     toolparse::StreamParser truncated(tools(), make_id, true, strict);
@@ -592,6 +617,34 @@ int main() {
     check(misplaced.feed(frame(R"({"name":"edit_file","arguments":{},"path":"a.txt","old_string":"x","new_string":"y"})")).empty() &&
           misplaced.error_details()["keyword"] == "additionalProperties" && misplaced.calls().empty(),
           "never flatten misplaced sibling arguments into an executable edit");
+    // Only the optional Qwen4 renderer uses json_call. Keep the same
+    // validation boundary even when the closer or a UTF-8 value is split.
+    auto dual = json_edit;
+    dual.strict = true;
+    dual.frame.qwen4_json = true;
+    const std::string envelope =
+        R"({"name":"write_file","arguments":{"path":"中</json_call>","items":[1,true,null]}})";
+    const std::string block = "<json_call>\n" + envelope + "\n</json_call>";
+    for (size_t cut = 1; cut < block.size(); ++cut) {
+        toolparse::StreamParser p(closed, make_id, true, dual);
+        check(p.feed(block.substr(0, cut)).empty() && p.calls().empty(), "dual JSON premature event");
+        p.feed(block.substr(cut));
+        p.finish();
+        check(p.error().empty() && p.calls().size() == 1 &&
+              json::parse(p.calls()[0].arguments) == json::parse(envelope)["arguments"],
+              "dual JSON split frame");
+    }
+    toolparse::StreamParser dual_partial(closed, make_id, true, dual);
+    dual_partial.feed("<json_call>\n" + envelope);
+    check(dual_partial.can_resume_call() && dual_partial.calls().empty(), "dual JSON resume");
+    toolparse::StreamParser legacy_tag(closed, make_id, true, dual);
+    for (char c : frame(envelope))
+        check(legacy_tag.feed(std::string(1, c)).empty(), "legacy delimiter exposed");
+    check(!legacy_tag.error().empty() && legacy_tag.calls().empty(), "wrong protocol");
+    toolparse::StreamParser dual_empty(edits, make_id, true, dual);
+    dual_empty.feed(R"(<json_call>{"name":"edit_file","arguments":{"path":"a.txt","old_string":"x","new_string":""}}</json_call>)");
+    check(dual_empty.error_details()["keyword"] == "emptyReplacement" && dual_empty.calls().empty(),
+          "dual JSON deletion guard");
     toolparse::StreamParser empty_object(edits, make_id, true, json_edit);
     check(empty_object.feed(frame(R"({"name":"edit_file","arguments":{"path":"a.txt","old_string":"x","new_string":""}})")).empty() &&
           empty_object.error_details()["keyword"] == "emptyReplacement" && !empty_object.can_resume_call(),

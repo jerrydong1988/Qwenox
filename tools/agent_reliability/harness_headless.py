@@ -17,18 +17,18 @@ if __package__:
     from .ptc_worker import stage_worker, verify_worker
     from .qwenox_stream import collect
     from .read_policy import _unique, _invalid_number
-    from .harness_policy import HarnessPolicy, InvalidTurn, check_status, digest, receipt_text
+    from .harness_policy import HarnessPolicy, InvalidTurn, argument_digest, check_status, digest, receipt_text
 else:
     from ptc_worker import stage_worker, verify_worker
     from qwenox_stream import collect
     from read_policy import _unique, _invalid_number
-    from harness_policy import HarnessPolicy, InvalidTurn, check_status, digest, receipt_text
+    from harness_policy import HarnessPolicy, InvalidTurn, argument_digest, check_status, digest, receipt_text
 
 
 VERIFIED = "[local verifier] verified_complete"
 
 
-def check_events(stdout, confirmed):
+def check_events(stdout, confirmed, inputs=None):
     """Check actual headless JSONL independently of the provider messages."""
     started, finished = set(), set()
     session = None
@@ -56,6 +56,8 @@ def check_events(stdout, confirmed):
             if kind == "tool_call":
                 if cid in started or event.get("tool") != name:
                     raise InvalidTurn("conflicting headless call")
+                if inputs is not None and inputs.get(cid) != argument_digest(event.get("input")):
+                    raise InvalidTurn("headless arguments differ from dispatch")
                 started.add(cid)
             else:
                 if cid not in started or cid in finished or event.get("status") != "completed":
@@ -146,7 +148,7 @@ def stream(reply):
 
 
 def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150, *,
-                 ptc=False, streaming=False, direct_ptc=False, first_run_code=None):
+                 ptc=False, streaming=False, direct_ptc=False, first_run_code=None, journal=None):
     """Create a new workspace, never accept an existing project as the run directory."""
     if not isinstance(task, str) or not task.strip() or type(api_port) is not int or not 0 < api_port < 65536:
         raise ValueError("expected a task and a loopback API port")
@@ -155,6 +157,30 @@ def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150, *,
     root = Path(root).absolute()
     if not files or fmt not in ("xml", "json") or root.resolve() != root:
         raise ValueError("expected a new, private workspace")
+    if journal is not None:
+        # DSH owns the worker and has no per-call recovery API. Fence the
+        # entire session before creating a workspace or starting a child.
+        binding = [str(root), str(cli), fmt, ptc, streaming, direct_ptc, first_run_code,
+                   {k: digest(v) for k, v in files.items()}]
+        state = journal.load(task, binding, [])
+        if state["pending"] is not None:
+            raise InvalidTurn("unconfirmed headless session; reconcile before retry")
+        if state["answer"] is not None:
+            record = state["answer"]
+            restored = {}
+            for name in files:
+                path = root / "workspace" / name
+                if (not path.is_relative_to(root / "workspace") or path.resolve() != path
+                        or not path.is_file() or path.stat().st_nlink != 1):
+                    raise InvalidTurn("unexpected recovered workspace")
+                restored[name] = path.read_bytes()
+            if ({k: digest(v) for k, v in restored.items()} != record["files"]
+                    or verify is None or verify(dict(restored)) is not True):
+                raise InvalidTurn("recovered workspace no longer verified")
+            return dict(completed=True, recovered=True, unconfirmed=False, diagnostic=None,
+                        worker_hash=record["worker"], exit=0, failures=[], transport=[], requests=[],
+                        events="", stderr="", files=restored)
+        state = journal.save(state, pending={"session": "started"})
     root.mkdir(exist_ok=False)
     box = root / "workspace"
     box.mkdir()
@@ -226,6 +252,16 @@ def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150, *,
                     chunks = list(stream(reply))
             except Exception as exc:
                 failures.append(str(exc) if isinstance(exc, InvalidTurn) else type(exc).__name__)
+                if policy.diagnostic is not None:
+                    # A policy rejection must not look like a verified completion.
+                    body = json.dumps({"error": {"type": "invalid_request_error",
+                                                 **policy.diagnostic}}, ensure_ascii=False).encode("utf8")
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 return self.send_error(400, "Local tool policy stopped the session")
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -269,14 +305,18 @@ def run_headless(cli, root, api_port, files, task, fmt, verify, timeout=150, *,
     final = {p: snapshot(p) for p in files}
     if policy.completed and not failures:
         try:
-            check_events(stdout, policy.confirmed)
+            check_events(stdout, policy.confirmed, policy.input_hashes)
         except InvalidTurn as exc:
             failures.append(str(exc))
     complete = (policy.completed and result.returncode == 0 and not failures and
                 all(policy.reads[p] == digest(data) for p, data in final.items()))
     uncertain = not complete and (policy.unconfirmed or bool(policy.pending) or
                                   any("file_path" in r for r in policy.receipts.values()))
-    return dict(unconfirmed=uncertain, worker_hash=worker_hash, exit=result.returncode, completed=complete, failures=failures, transport=transport,
+    if journal is not None and complete:
+        record = dict(files={k: digest(v) for k, v in final.items()}, worker=worker_hash,
+                      inputs=policy.input_hashes, confirmed=policy.confirmed)
+        journal.save(state, pending=None, answer=record)
+    return dict(diagnostic=policy.diagnostic, unconfirmed=uncertain, worker_hash=worker_hash, exit=result.returncode, completed=complete, failures=failures, transport=transport,
                 requests=policy.requests, events=stdout.decode("utf8", "replace").replace(token, "***"),
                 stderr=stderr.decode("utf8", "replace").replace(token, "***"),
                 files=final)

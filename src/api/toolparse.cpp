@@ -23,7 +23,6 @@ constexpr const char* kParameterOpen = "<parameter=";
 constexpr const char* kParameterClose = "\n</parameter>\n";
 constexpr const char* kParameterCloseCrlf = "\r\n</parameter>\r\n";
 constexpr const char* kFunctionClose = "</function>";
-constexpr const char* kToolClose = "</tool_call>";
 
 bool ascii_space(char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
@@ -610,10 +609,10 @@ bool validate_schemas(const json& tools, json* details, bool check_parameters) {
     return true;
 }
 
-std::string ToolChoice::parser_prefix(bool json_calls) const {
+std::string ToolChoice::parser_prefix(bool json_calls, CallFrame frame) const {
     if (!forced()) return {};
     if (json_calls) {
-        std::string prefix = "<tool_call>\n";
+        std::string prefix = std::string(frame.open()) + "\n";
         if (!name.empty()) {
             // Keep user-supplied names out of the control-token alphabet.
             std::string escaped;
@@ -622,6 +621,10 @@ std::string ToolChoice::parser_prefix(bool json_calls) const {
                 else escaped += c;
             }
             prefix += "{\"name\":" + escaped + ",\"arguments\":";
+            // The forced prefix is shared by rendering and parsing. Never
+            // synthesize a value, closing quote, or missing argument.
+            if (!argument_key.empty())
+                prefix += "{" + quote_json(argument_key) + (numeric_key ? ":" : ":\"");
         }
         return prefix;
     }
@@ -630,11 +633,11 @@ std::string ToolChoice::parser_prefix(bool json_calls) const {
     return result;
 }
 
-std::string ToolChoice::prompt_suffix(bool thinking_enabled, bool json_calls) const {
+std::string ToolChoice::prompt_suffix(bool thinking_enabled, bool json_calls, CallFrame frame) const {
     if (!forced()) return {};
     std::string result;
     if (thinking_enabled) result = "</think>\n\n";
-    result += parser_prefix(json_calls);
+    result += parser_prefix(json_calls, frame);
     return result;
 }
 
@@ -874,7 +877,13 @@ bool StreamParser::finish_parameter(std::string raw, std::vector<Event>* events)
             if (parameter_types_.empty() ||
                 std::find(parameter_types_.begin(), parameter_types_.end(), "string") != parameter_types_.end())
                 value = raw;
-            else
+            else if (validation_.qwen4_xml_boolean && parameter_types_.size() == 1 &&
+                     parameter_types_.front() == "boolean" && (raw == "True" || raw == "False")) {
+                // Qwen4 emits bare Python literals for scalar XML booleans.
+                // Do not unquote, fold case or coerce numbers. The normal
+                // schema and edit-safety checks still run on the typed value.
+                value = (raw == "True");
+            } else
                 value = checked_json(raw, root, &problem, &path, false);
             if (!problem.empty()) {
                 set_error("Invalid tool arguments at " + quote_json(path) + ": " + problem,
@@ -1046,6 +1055,7 @@ bool StreamParser::can_resume_call() const {
 
 std::vector<Event> StreamParser::pump(bool final) {
     std::vector<Event> events;
+    const auto frame = validation_.frame;
     if (!enabled_) {
         emit_content(std::move(buffer_), &events);
         buffer_.clear();
@@ -1103,13 +1113,21 @@ std::vector<Event> StreamParser::pump(bool final) {
         }
 
         if (state_ == State::Text) {
-            const size_t marker = buffer_.find(kToolOpen);
+            const size_t marker = buffer_.find(frame.open());
+            // A legacy tool proposal in this mode is not ordinary text.
+            if (frame.qwen4_json && buffer_.find(kToolOpen) < marker) {
+                set_error("Expected a JSON call frame", "framing");
+                state_ = State::Broken;
+                break;
+            }
             if (marker == std::string::npos) {
                 if (final) {
                     emit_content(std::move(buffer_), &events);
                     buffer_.clear();
                 } else {
-                    const size_t partial = suffix_prefix_len(buffer_, kToolOpen);
+                    size_t partial = suffix_prefix_len(buffer_, frame.open());
+                    if (frame.qwen4_json)
+                        partial = std::max(partial, suffix_prefix_len(buffer_, kToolOpen));
                     size_t keep_at = buffer_.size() - partial;
                     while (keep_at > 0 && ascii_space(buffer_[keep_at - 1])) --keep_at;
                     emit_content(buffer_.substr(0, keep_at), &events);
@@ -1123,7 +1141,7 @@ std::vector<Event> StreamParser::pump(bool final) {
             emit_content(buffer_.substr(0, content_end), &events);
             buffer_.erase(0, content_end);
             const size_t open_at = marker - content_end;
-            size_t at = open_at + std::char_traits<char>::length(kToolOpen);
+            size_t at = open_at + std::char_traits<char>::length(frame.open());
             if (validation_.json_calls) {
                 if (next_index_ >= 64) {
                     set_error("Too many JSON tool calls", "callLimit");
@@ -1258,12 +1276,12 @@ std::vector<Event> StreamParser::pump(bool final) {
             size_t ws = 0;
             while (ws < buffer_.size() && ascii_space(buffer_[ws])) ++ws;
             buffer_.erase(0, ws);
-            if (buffer_.rfind(kToolClose, 0) == 0) {
-                buffer_.erase(0, std::char_traits<char>::length(kToolClose));
+            if (buffer_.rfind(frame.close(), 0) == 0) {
+                buffer_.erase(0, std::char_traits<char>::length(frame.close()));
                 state_ = finish_call(&events) ? State::Text : State::Broken;
                 continue;
             }
-            if (!final && is_prefix_of(buffer_, kToolClose)) break;
+            if (!final && is_prefix_of(buffer_, frame.close())) break;
             state_ = State::Broken;
             continue;
         }
